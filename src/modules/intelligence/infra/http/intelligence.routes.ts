@@ -107,6 +107,7 @@ export async function intelligenceRoutes(
       aiAdapter,
       hybridGateway,
       planQuotaGuard,
+      app.log,
     );
 
   const analyzeModuleUseCase =

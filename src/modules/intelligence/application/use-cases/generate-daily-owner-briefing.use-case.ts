@@ -1,6 +1,7 @@
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
 import type { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
 import type { WhatsAppGatewayPort } from "../../../whatsapp/application/ports/whatsapp-gateway.port.js";
+import { InvalidWhatsAppPhoneError } from "../../../whatsapp/domain/errors/whatsapp-errors.js";
 import type { DailyBriefingSnapshot } from "../../domain/entities/proactive-insight.types.js";
 import type { IntelligenceDataRepository } from "../../domain/repositories/intelligence-data.repository.js";
 
@@ -43,6 +44,7 @@ export class GenerateDailyOwnerBriefingUseCase {
     private readonly dataRepository: IntelligenceDataRepository,
     private readonly whatsappGateway: WhatsAppGatewayPort,
     private readonly planQuotaGuard: PlanQuotaGuardUseCase,
+    private readonly logger?: { warn: (msg: string) => void },
   ) {}
 
   public async executeForTenant(
@@ -69,17 +71,32 @@ export class GenerateDailyOwnerBriefingUseCase {
     let normalizedPhone: string;
     try {
       normalizedPhone = Phone.create(snapshot.ownerPhone).value;
-    } catch {
+    } catch (error) {
+      this.logger?.warn(
+        `[DailyBriefing] Telefone do proprietário inválido no tenant ${tenantId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
       return { tenantId, status: "SKIPPED_NO_PHONE" };
     }
 
     const message = formatDailyOwnerBriefingMessage(snapshot);
-    await this.whatsappGateway.sendText({
-      tenantId,
-      to: normalizedPhone,
-      text: message,
-      purpose: "RECEPTION",
-    });
+    try {
+      await this.whatsappGateway.sendText({
+        tenantId,
+        to: normalizedPhone,
+        text: message,
+        purpose: "RECEPTION",
+      });
+    } catch (error) {
+      if (error instanceof InvalidWhatsAppPhoneError) {
+        this.logger?.warn(
+          `[DailyBriefing] Briefing ignorado no tenant ${tenantId}: telefone do proprietário inválido para WhatsApp (${error.message}).`,
+        );
+        return { tenantId, status: "SKIPPED_NO_PHONE" };
+      }
+      throw error;
+    }
 
     await this.planQuotaGuard.recordAiUsage({
       tenantId,

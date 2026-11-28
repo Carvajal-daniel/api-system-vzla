@@ -109,11 +109,13 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
     aiAdapter,
     hybridGateway,
     planQuotaGuard,
+    app.log,
   );
   const dailyBriefingUseCase = new GenerateDailyOwnerBriefingUseCase(
     dataRepository,
     hybridGateway,
     planQuotaGuard,
+    app.log,
   );
   const retentionClassifierUseCase = new RetentionClassifierUseCase(
     dataRepository,
