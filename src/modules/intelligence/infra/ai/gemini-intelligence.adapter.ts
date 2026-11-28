@@ -504,7 +504,7 @@ export class GeminiIntelligenceAdapter implements IntelligenceAiPort {
   ): AsyncGenerator<CopilotStreamEvent> {
     const aiEnv = getAiEnv();
     const systemInstruction = [
-      `Você é o Copiloto IA de Gestão da empresa "${input.globalMetrics.companyName}".`,
+      `Você é o Assistente de Gestão da empresa "${input.globalMetrics.companyName}".`,
       "Responda em português do Brasil de forma objetiva, prática e baseada EXCLUSIVAMENTE nos dados reais do tenant abaixo.",
       input.currentModule
         ? `O dono está visualizando agora o módulo: ${input.currentModule}. Priorize os indicadores desse módulo na sua resposta.`
