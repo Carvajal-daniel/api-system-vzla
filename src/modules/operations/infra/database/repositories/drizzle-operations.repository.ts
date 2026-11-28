@@ -62,6 +62,28 @@ export class DrizzleOperationsRepository
     PostVisitSurveyRepositoryPort,
     ChurnRadarRepositoryPort
 {
+  async createAiHandoffAlertIfAbsent(input: {
+    companyId: string;
+    conversationId: string;
+    phone: string;
+  }): Promise<void> {
+    const [existing] = await db.select({ id: OwnerAlertTable.id }).from(OwnerAlertTable)
+      .where(and(
+        eq(OwnerAlertTable.companyId, input.companyId),
+        eq(OwnerAlertTable.type, "AI_HANDOFF"),
+        eq(OwnerAlertTable.isRead, false),
+        sql`${OwnerAlertTable.metadata}->>'conversationId' = ${input.conversationId}`,
+      )).limit(1);
+    if (existing) return;
+    await this.createOwnerAlert({
+      companyId: input.companyId,
+      type: "AI_HANDOFF",
+      title: "Cliente respondeu após atendimento da IA",
+      description: `Nova mensagem recebida no WhatsApp de ${input.phone}; a conversa aguarda atendimento da equipe.`,
+      metadata: { conversationId: input.conversationId, phone: input.phone },
+    });
+  }
+
   private readonly availabilityUseCase: GetAvailabilityUseCase;
 
   constructor() {

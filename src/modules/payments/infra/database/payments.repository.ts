@@ -8,6 +8,7 @@ import { db } from "../../../../shared/database/database.js";
 import { PaymentError } from "../../domain/payment-policy.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import { CompanySettingsTable } from "../../../Company/infra/database/schema/company-settings-schema.js";
+import { WhatsAppConversationsTable } from "../../../whatsapp/infra/database/schema/whatsapp-conversations-schema.js";
 import { ServiceTable } from "../../../services/infra/database/schema/services-schema.js";
 import { ClientTable } from "../../../clients/infra/database/schema/clients-schema.js";
 import { AppointmentTable } from "../../../appointments/infra/database/schema/appointments-schema.js";
@@ -927,7 +928,17 @@ export class PaymentsRepository {
     const [appointment] = await tx.update(AppointmentTable).set({ status: "CONFIRMED", updatedAt: paidAt }).where(and(
       eq(AppointmentTable.companyId, companyId), eq(AppointmentTable.id, id),
       eq(AppointmentTable.status, "PENDING"), sql`${AppointmentTable.startsAt} > now()`,
-    )).returning({ id: AppointmentTable.id });
+    )).returning({ id: AppointmentTable.id, clientPhone: AppointmentTable.clientPhone });
     if (!appointment) throw paymentConflict("DEPOSIT_APPOINTMENT_CHANGED", "A pré-reserva não está mais disponível.");
+    const [settings] = await tx.select({ preferences: CompanySettingsTable.preferences })
+      .from(CompanySettingsTable).where(eq(CompanySettingsTable.companyId, companyId)).limit(1);
+    if (settings?.preferences?.pauseAiAfterBooking === false) return;
+    const phoneDigits = appointment.clientPhone.replace(/\D/g, "");
+    await tx.update(WhatsAppConversationsTable)
+      .set({ assignedMode: "HUMAN", aiPausedUntil: null, updatedAt: paidAt })
+      .where(and(
+        eq(WhatsAppConversationsTable.companyId, companyId),
+        sql`regexp_replace(${WhatsAppConversationsTable.phone}, '[^0-9]', '', 'g') = ${phoneDigits}`,
+      ));
   }
 }

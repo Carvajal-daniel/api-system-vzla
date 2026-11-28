@@ -46,6 +46,12 @@ export interface AiBookingOperationalRules {
   paymentMethods?: string | null;
   delayPolicy?: string | null;
   packageNotes?: string | null;
+  companySchedule?: string | null;
+  collaboratorSchedules?: string | null;
+  upcomingBlocks?: string | null;
+  storeKnowledge?: string | null;
+  offerClubToNewClients?: boolean;
+  pauseAiAfterBooking?: boolean;
 }
 
 export interface AiBookingCustomerSubscription {
@@ -65,6 +71,7 @@ export interface AiBookingCustomerSubscription {
 }
 
 export interface AiBookingCustomerContext {
+  clientSegment?: "HAS_ACTIVE_APPOINTMENT" | "CLUB_SUBSCRIBER" | "FREQUENT_FIXED_DAY" | "FREQUENT_FLEXIBLE" | "NEW_CLIENT";
   isNewCustomer?: boolean;
   totalVisits?: number;
   registeredName: string | null;
@@ -166,6 +173,7 @@ export type AiBookingCreateAppointmentResult =
       servicePriceInCents?: number;
       coveredByClub?: boolean;
       requiresDeposit?: boolean;
+      pauseAiAfterBooking?: boolean;
       depositAmountCents?: number;
       payment?: AiBookingPaymentLinkInfo | null;
     }
