@@ -115,6 +115,14 @@ describe("EvolutionWhatsAppAdapter (REST API v2)", () => {
     expect(formatEvolutionPhoneNumber("5511988887777@s.whatsapp.net")).toBe(
       "5511988887777",
     );
+    // Celular BR sem 9º dígito (com e sem DDI 55) recebe o 9 na frente
+    expect(formatEvolutionPhoneNumber("1188887777")).toBe("5511988887777");
+    expect(formatEvolutionPhoneNumber("551188887777")).toBe("5511988887777");
+    // Telefone fixo BR (início 2-5) é rejeitado com erro claro
+    expect(() => formatEvolutionPhoneNumber("1132224444")).toThrow(/fixo/i);
+    expect(() => formatEvolutionPhoneNumber("551132224444")).toThrow(/fixo/i);
+    // Internacional fora do Brasil permanece inalterado
+    expect(formatEvolutionPhoneNumber("+584121234567")).toBe("584121234567");
     expect(() => formatEvolutionPhoneNumber("123")).toThrow();
   });
 
