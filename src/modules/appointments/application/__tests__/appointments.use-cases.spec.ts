@@ -443,17 +443,10 @@ describe("Appointments & Availability Use Cases", () => {
       appointmentId: created.id,
       status: "COMPLETED",
       now: new Date(Date.parse(rescheduled.startsAt) - 1),
-    })).rejects.toThrow("Cannot complete an appointment before it ends.");
-
-    await expect(updateStatus.execute({
-      actor: collabA1,
-      appointmentId: created.id,
-      status: "COMPLETED",
-      now: new Date(Date.parse(rescheduled.endsAt) - 1),
-    })).rejects.toThrow("Cannot complete an appointment before it ends.");
+    })).rejects.toThrow("Cannot complete an appointment before it starts.");
 
     const completed = await updateStatus.execute({
-      now: new Date(rescheduled.endsAt),
+      now: new Date(rescheduled.startsAt),
       actor: collabA1,
       appointmentId: created.id,
       status: "COMPLETED",

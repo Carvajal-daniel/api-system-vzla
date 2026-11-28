@@ -93,3 +93,14 @@ export const updateCommissionBodySchema = z.object({
 export const publicCompanyIdParamSchema = z.object({
   companyId: z.string().uuid("Invalid company identifier."),
 });
+
+export const aiServiceDescriptionBodySchema = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(3, "Service title must have at least 3 characters.")
+    .max(120, "Service title must be at most 120 characters."),
+  durationMinutes: z.number().int().min(5).max(480).optional(),
+  price: z.number().min(0).optional(),
+  category: z.string().trim().max(80).optional(),
+});

@@ -743,6 +743,7 @@ export class DrizzleAiBookingContextProvider
       .select({
         id: CompanyTable.id,
         companyName: CompanyTable.companyName,
+        slug: CompanyTable.slug,
         timezone: CompanyTable.timezone,
         isActive: CompanyTable.isActive,
       })
@@ -753,6 +754,13 @@ export class DrizzleAiBookingContextProvider
     if (!companyRow || !companyRow.isActive) {
       return null;
     }
+
+    const frontendBase = (
+      process.env.FRONTEND_URL?.trim() || "http://localhost:3000"
+    ).replace(/\/+$/, "");
+    const publicPortalUrl = companyRow.slug
+      ? `${frontendBase}/${companyRow.slug}`
+      : `${frontendBase}/book/${companyRow.id}`;
 
     const now = new Date();
     const [catalog, operationalRules, depositPolicy] = await Promise.all([
@@ -881,7 +889,7 @@ export class DrizzleAiBookingContextProvider
 
       checkAvailability: async ({ serviceId, date, collaboratorId }) => {
         const normalizedCollaboratorId = collaboratorId?.trim() || undefined;
-        const result = await this.getAvailabilityUseCase.execute({
+        let result = await this.getAvailabilityUseCase.execute({
           companyId,
           serviceId,
           date,
@@ -890,10 +898,64 @@ export class DrizzleAiBookingContextProvider
           actorSource: "WHATSAPP_AI",
         });
 
+        let fallbackAllProfessionals = false;
+        // Se o profissional específico não tiver vaga no dia, consulta automaticamente toda a equipe.
+        if (result.slots.length === 0 && normalizedCollaboratorId) {
+          const allProsResult = await this.getAvailabilityUseCase.execute({
+            companyId,
+            serviceId,
+            date,
+            timezone: companyRow.timezone,
+            actorSource: "WHATSAPP_AI",
+          });
+          if (allProsResult.slots.length > 0) {
+            result = allProsResult;
+            fallbackAllProfessionals = true;
+          }
+        }
+
+        // Se ainda não houver vaga na data pedida, busca automaticamente até 3 próximos dias livres
+        // para que a IA nunca fique em loop repetindo "agenda lotada" sem oferecer alternativas reais.
+        const nextAvailableDates: Array<{
+          date: string;
+          slots: Array<
+            typeof result.slots[number] & { localDate: string; localTime: string }
+          >;
+        }> = [];
+        if (result.slots.length === 0) {
+          const baseDate = new Date(`${date}T12:00:00Z`);
+          if (!Number.isNaN(baseDate.getTime())) {
+            for (let offset = 1; offset <= 5 && nextAvailableDates.length < 3; offset++) {
+              const candidate = new Date(baseDate.getTime() + offset * 86_400_000);
+              const candidateIso = candidate.toISOString().slice(0, 10);
+              const nextRes = await this.getAvailabilityUseCase
+                .execute({
+                  companyId,
+                  serviceId,
+                  date: candidateIso,
+                  timezone: companyRow.timezone,
+                  actorSource: "WHATSAPP_AI",
+                })
+                .catch(() => null);
+              if (nextRes && nextRes.slots.length > 0) {
+                nextAvailableDates.push({
+                  date: nextRes.date,
+                  slots: nextRes.slots.slice(0, 6).map((slot) => ({
+                    ...slot,
+                    ...formatLocalSlot(slot.startsAt),
+                  })),
+                });
+              }
+            }
+          }
+        }
+
         return {
           date: result.date,
           timezone: result.timezone,
           serviceDurationMinutes: result.serviceDurationMinutes,
+          ...(fallbackAllProfessionals ? { fallbackAllProfessionals: true } : {}),
+          ...(nextAvailableDates.length > 0 ? { nextAvailableDates } : {}),
           slots: result.slots.map((slot) => ({
             ...slot,
             ...formatLocalSlot(slot.startsAt),
@@ -1316,6 +1378,7 @@ export class DrizzleAiBookingContextProvider
         companyId: companyRow.id,
         companyName: companyRow.companyName,
         timezone: companyRow.timezone,
+        publicPortalUrl,
         aiSystemPrompt,
         services: catalog.services,
         collaborators: catalog.collaborators,

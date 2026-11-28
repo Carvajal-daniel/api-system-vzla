@@ -397,37 +397,51 @@ export async function appointmentsRoutes(
     appointmentsController.updateStatus.bind(appointmentsController),
   );
 
+  const rescheduleRouteSchema = {
+    tags: ["Appointments (Owner)"],
+    summary:
+      "Reschedule an active appointment (PENDING or CONFIRMED) atomically; rejects started appointments with HTTP 422 unless OWNER provides overrideReason",
+    security: [{ bearerAuth: [] }],
+    params: {
+      type: "object",
+      required: ["appointmentId"],
+      properties: { appointmentId: { type: "string", format: "uuid" } },
+    },
+    body: {
+      type: "object",
+      required: ["startsAt"],
+      properties: {
+        startsAt: { type: "string", format: "date-time" },
+        payFullPrice: { type: "boolean" },
+        collaboratorId: { type: "string", format: "uuid" },
+        overrideReason: { type: "string", minLength: 5, maxLength: 500 },
+      },
+    },
+    response: {
+      200: staffAppointmentOpenApiSchema,
+      400: errorOpenApiSchema,
+      401: errorOpenApiSchema,
+      403: errorOpenApiSchema,
+      404: errorOpenApiSchema,
+      409: errorOpenApiSchema,
+      422: errorOpenApiSchema,
+    },
+  };
+
   app.patch(
     "/appointments/:appointmentId/reschedule",
     {
       preHandler: ownerGuard,
-      schema: {
-        tags: ["Appointments (Owner)"],
-        summary: "Reschedule an active appointment (PENDING or CONFIRMED) atomically",
-        security: [{ bearerAuth: [] }],
-        params: {
-          type: "object",
-          required: ["appointmentId"],
-          properties: { appointmentId: { type: "string", format: "uuid" } },
-        },
-        body: {
-          type: "object",
-          required: ["startsAt"],
-          properties: {
-            startsAt: { type: "string", format: "date-time" },
-            payFullPrice: { type: "boolean" },
-            collaboratorId: { type: "string", format: "uuid" },
-          },
-        },
-        response: {
-          200: staffAppointmentOpenApiSchema,
-          400: errorOpenApiSchema,
-          401: errorOpenApiSchema,
-          403: errorOpenApiSchema,
-          404: errorOpenApiSchema,
-          409: errorOpenApiSchema,
-        },
-      },
+      schema: rescheduleRouteSchema,
+    },
+    appointmentsController.reschedule.bind(appointmentsController),
+  );
+
+  app.patch(
+    "/appointments/:appointmentId",
+    {
+      preHandler: ownerGuard,
+      schema: rescheduleRouteSchema,
     },
     appointmentsController.reschedule.bind(appointmentsController),
   );

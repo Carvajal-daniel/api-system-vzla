@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CreateClientUseCase } from "../application/use-cases/create-client.use-case.js";
+import { DeleteClientUseCase } from "../application/use-cases/delete-client.use-case.js";
 import { GetClientByIdUseCase } from "../application/use-cases/get-client-by-id.use-case.js";
 import { ListClientsUseCase } from "../application/use-cases/list-clients.use-case.js";
 import { UpdateClientUseCase } from "../application/use-cases/update-client.use-case.js";
@@ -50,6 +51,12 @@ class InMemoryClientsRepository implements ClientsRepository {
   async update(client: Client): Promise<Client> {
     this.items.set(client.id, client);
     return client;
+  }
+
+  async delete(companyId: string, id: string): Promise<boolean> {
+    const found = this.items.get(id);
+    if (!found || found.companyId !== companyId) return false;
+    return this.items.delete(id);
   }
 }
 
@@ -111,5 +118,15 @@ describe("Clients Hexagonal Use Cases (multi-tenant)", () => {
 
     expect(updatedA.notes).toBe("Prefere corte degradê navalhado.");
     expect(updatedA.tags).toEqual(["vip", "recorrente"]);
+
+    // Exclusão isolada por tenant
+    const deleteClient = new DeleteClientUseCase(repo);
+    await expect(
+      deleteClient.execute(companyB, createdA.id),
+    ).rejects.toBeInstanceOf(ClientNotFoundError);
+
+    await deleteClient.execute(companyA, createdA.id);
+    expect((await listClients.execute(companyA)).length).toBe(0);
+    expect((await listClients.execute(companyB)).length).toBe(1);
   });
 });

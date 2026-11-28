@@ -607,12 +607,21 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
       ? `- REGRA DE SINAL PARA NÃO-ASSINANTE: A barbearia exige sinal de ${depositPolicy.depositPercentage}% para confirmar agendamentos avulsos. Ao chamar criar_agendamento, o horário ficará pendente até o pagamento do sinal — envie imediatamente ao cliente o código Pix Copia e Cola ou link retornado pela ferramenta para confirmar o horário (e use verificar_status_pagamento se ele avisar que já pagou). Se o gateway pedir CPF, peça o CPF ao cliente e chame criar_agendamento novamente passando document.`
       : "- REGRA DE SINAL: A cobrança de sinal está desativada na barbearia — confirme agendamentos avulsos diretamente sem cobrar sinal.";
 
+  const isFirstConversationTurn =
+    input.history.filter((msg) => msg.direction === "OUTBOUND").length === 0;
+  const publicPortalUrl = input.company.publicPortalUrl?.trim() || null;
+  const newClientPortalLine =
+    publicPortalUrl && (isNewCustomer || isFirstConversationTurn)
+      ? `- LINK DE AGENDAMENTO ONLINE (OBRIGATÓRIO PARA CLIENTE NOVO): inclua de forma natural na sua resposta o link do portal público da empresa (${publicPortalUrl}), por exemplo: "Se preferir, você também pode escolher o serviço, barbeiro e horário direto pelo nosso link de agendamento online: ${publicPortalUrl}".`
+      : null;
+
   const customerJourneyGuidance = vipGuidance
     ? vipGuidance
     : isNewCustomer
       ? [
         "Abordagem obrigatória para CLIENTE NOVO (isNewCustomer: true):",
         `- ${greetingInstruction} e dê boas-vindas acolhedoras à "${input.company.companyName}" com tom natural e respeitoso (use apenas emojis permitidos: ✂️, 💈, ⏰, ✅ ou 👊; PROIBIDO gírias forçadas como "mandar bem" ou "colar com a gente").`,
+        ...(newClientPortalLine ? [newClientPortalLine] : []),
         "- NÃO liste todos os serviços na primeira mensagem. Mostre apenas os *3 principais serviços* (com preço) e os *profissionais da equipe*.",
         "- Apresente exatamente estas 4 opções claras para guiar o cliente:",
         '  1️⃣ *Agendar um horário* (diga o serviço, barbeiro ou "tanto faz", e o dia/hora)',
@@ -688,7 +697,13 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
     "11. TRANSBORDO HUMANO: Sempre que o cliente pedir para falar com um humano, atendente, barbeiro, gerente ou pessoa real — ou enviar uma reclamação/assunto que exija intervenção humana — chame obrigatoriamente a ferramenta request_human_handoff e confirme claramente a transferência para a equipe.",
     "Ao receber SUBSCRIBER_ACTIVE_APPOINTMENT_EXISTS, ofereça apenas reagendar_agendamento com currentAppointment após confirmação do novo horário. Nunca combine cancelamento e nova criação.",
     "Ao receber PLAN_DAY_RESTRICTED, ofereça preço avulso de catálogo ou consulte um upgrade com a equipe. Use payFullPrice só após aceite. Marque isGuest para terceiro. A IA nunca negocia dívida. APPOINTMENT_ALREADY_STARTED deve ser tratado pela equipe.",
-    "12. NÃO INVENTE REGRAS OU PLANOS: É PROIBIDO inventar regras de tolerância de atraso, multas, políticas de cancelamento ou planos de assinatura que não constem explicitamente nas regras operacionais, ferramentas ou instruções personalizadas da empresa. Se não houver informação cadastrada, diga que pode verificar com a equipe ou acione um atendente se necessário.",
+    "12. NÃO INVENTE REGRAS, PLANOS OU NOMES DE SERVIÇOS: É PROIBIDO inventar ou alterar nomes de serviços além do que está exatamente cadastrado no catálogo da empresa (use literalmente o campo `name` retornado). Também é PROIBIDO inventar regras de tolerância de atraso, multas, políticas de cancelamento ou planos de assinatura que não constem explicitamente nas regras operacionais, ferramentas ou instruções personalizadas da empresa. Se não houver informação cadastrada, diga que pode verificar com a equipe ou acione um atendente se necessário.",
+    "13. REGRA ANTI-LOOP PARA \"QUALQUER UM\" / \"TANTO FAZ\" / ALTERNATIVAS: Quando o cliente responder \"qualquer um\", \"tanto faz\", \"outro serviço\", \"outro barbeiro\" ou pedir alternativa após você informar falta de vaga, JAMAIS repita a mesma negativa de agenda lotada para o mesmo serviço/barbeiro. Chame consultar_horarios_livres SEM collaboratorId (para verificar todos os profissionais) e/ou consulte outro serviço disponível no catálogo. Se a ferramenta retornar `nextAvailableDates`, apresente imediatamente os próximos dias e horários concretos livres com nome do profissional e horário (`localTime`).",
+    ...(publicPortalUrl && (isNewCustomer || isFirstConversationTurn)
+      ? [
+          `14. PORTAL ONLINE PARA CLIENTE NOVO: Como este é um cliente novo (ou primeiro atendimento na conversa), além de responder normalmente à mensagem dele, inclua naturalmente o link de agendamento online da empresa: ${publicPortalUrl}`,
+        ]
+      : []),
     "",
     `Principais serviços (Top ${topThreeServices.length} de ${totalServicesCount} ativos — use listar_servicos_e_profissionais para o catálogo completo):`,
     topServicesSummary,

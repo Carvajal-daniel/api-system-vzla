@@ -93,9 +93,9 @@ describe("GET /v1/billing/usage (HTTP + Auth + OpenAPI)", () => {
 
     const body = response.json();
     expect(body).toMatchObject({
-      planName: "Trial",
-      aiSessions: { used: 5, limit: 20, percentage: 25 },
-      outboundMessages: { used: 60, limit: 300, percentage: 20 },
+      planName: "Starter",
+      aiSessions: { used: 5, limit: 50, percentage: 10 },
+      outboundMessages: { used: 60, limit: 500, percentage: 12 },
       isBlocked: false,
     });
 

@@ -45,6 +45,11 @@ class InMemoryClientsRepository implements ClientsRepository {
     this.items = this.items.map((c) => (c.id === client.id ? client : c));
     return client;
   }
+  async delete(companyId: string, id: string) {
+    const before = this.items.length;
+    this.items = this.items.filter((c) => !(c.companyId === companyId && c.id === id));
+    return this.items.length < before;
+  }
 }
 
 class InMemoryConnectionsRepository implements CompanyWhatsAppConnectionRepository {

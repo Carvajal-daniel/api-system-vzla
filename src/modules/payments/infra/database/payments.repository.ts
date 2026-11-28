@@ -663,11 +663,18 @@ export class PaymentsRepository {
       }
       if (pending && !expirable) {
         if (pending.clientId !== client.id || pending.amountCents !== ref.amountCents) {
-          throw paymentConflict("PAYMENT_CHARGE_EXISTS", "Já existe uma cobrança para esta referência.");
+          // Para comandas, permite regenerar Pix caso o operador tenha editado cliente ou itens/valor da comanda
+          if (input.referenceType === "ORDER") {
+            await tx.update(PaymentChargeTable).set({ status: "CANCELED" }).where(eq(PaymentChargeTable.id, pending.id));
+          } else {
+            throw paymentConflict("PAYMENT_CHARGE_EXISTS", "Já existe uma cobrança para esta referência.");
+          }
+        } else {
+          return { charge: pending, company, config, client, ref };
         }
-        return { charge: pending, company, config, client, ref };
+      } else if (pending) {
+        await tx.update(PaymentChargeTable).set({ status: "EXPIRED" }).where(eq(PaymentChargeTable.id, pending.id));
       }
-      if (pending) await tx.update(PaymentChargeTable).set({ status: "EXPIRED" }).where(eq(PaymentChargeTable.id, pending.id));
       if (config.paymentProvider === "NONE" && (!config.staticPixKey || input.referenceType !== "ORDER")) {
         throw paymentConflict("PAYMENT_PROVIDER_UNAVAILABLE", "Configure um provedor de pagamentos ativo.");
       }
@@ -709,16 +716,12 @@ export class PaymentsRepository {
     if (input.referenceType === "ORDER") {
       const [order] = await tx.select().from(FinanceOrderTable).where(and(eq(FinanceOrderTable.companyId, companyId), eq(FinanceOrderTable.id, input.referenceId))).for("update");
       if (!order) throw missingPaymentResource("FINANCE_ORDER_NOT_FOUND");
-      if (order.status !== "OPEN" || order.totalCents <= order.paidCents ||
-        (order.clientPhone && order.clientPhone.replace(/\D/g, "") !== phone.replace(/\D/g, ""))) {
-        throw paymentConflict("ORDER_NOT_PAYABLE", "A comanda não está disponível para cobrança deste cliente.");
+      // Valida apenas que a comanda pertence à empresa, está aberta e tem saldo restante > 0.
+      // Permite gerar Pix normalmente mesmo que o operador tenha editado dados do cliente ou vinculado outro cadastro na comanda.
+      if (order.status !== "OPEN" || order.totalCents <= order.paidCents) {
+        throw paymentConflict("ORDER_NOT_PAYABLE", "A comanda não está disponível para cobrança.");
       }
       if (order.appointmentId) {
-        const [appointment] = await tx.select({ clientPhone: AppointmentTable.clientPhone }).from(AppointmentTable)
-          .where(and(eq(AppointmentTable.companyId, companyId), eq(AppointmentTable.id, order.appointmentId))).for("update");
-        if (!appointment || appointment.clientPhone.replace(/\D/g, "") !== phone.replace(/\D/g, "")) {
-          throw paymentConflict("ORDER_CLIENT_MISMATCH", "O cliente não corresponde ao agendamento da comanda.");
-        }
         const [state] = await tx.select({
           linkedCharge: hasOnlineOrderForAppointment(companyId, order.appointmentId, true, order.id),
           legacyReceipt: sql<boolean>`exists (
@@ -729,7 +732,7 @@ export class PaymentsRepository {
                 group by r.document_id having sum(case when r.reverses_receipt_id is null then r.amount_in_cents else -r.amount_in_cents end) > 0
               ))
           )`,
-        }).from(AppointmentTable).where(eq(AppointmentTable.id, order.appointmentId));
+        }).from(AppointmentTable).where(and(eq(AppointmentTable.companyId, companyId), eq(AppointmentTable.id, order.appointmentId)));
         if (state?.linkedCharge || state?.legacyReceipt) {
           throw paymentConflict("APPOINTMENT_ALREADY_COLLECTED", "Já há recebimento ou outra cobrança para este agendamento.");
         }

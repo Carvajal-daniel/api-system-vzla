@@ -351,7 +351,7 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
     });
     expect(earlyCompletion.statusCode).toBe(400);
     expect(earlyCompletion.json().message).toBe(
-      "Cannot complete an appointment before it ends.",
+      "Cannot complete an appointment before it starts.",
     );
 
     // 5. Isolamento multi-tenant: OWNER da Venezuela não vê nem altera agendamento do Brasil

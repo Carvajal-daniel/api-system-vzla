@@ -166,6 +166,14 @@ export class GetWhatsAppIntelligenceSummaryUseCase {
         const greetingName = conversation.contactName?.trim().split(/\s+/)[0];
         const defaultReply = `Olá${greetingName ? `, ${greetingName}` : ""}! Tudo bem? Posso te ajudar a reservar um horário para o seu próximo atendimento?`;
 
+        const fallbackSummary = isConverted
+          ? "Agendamento confirmado automaticamente via WhatsApp."
+          : lastMessagePreview
+            ? `Última mensagem: "${lastMessagePreview.length > 105 ? `${lastMessagePreview.slice(0, 102)}...` : lastMessagePreview}"`
+            : isStalled
+              ? `Contato sem resposta há ${hoursSinceLastMessage}h — pronto para retomada.`
+              : `Atendimento em andamento com ${greetingName || "cliente"} no Inbox.`;
+
         return {
           conversationId: conversation.id,
           clientId: conversation.clientId,
@@ -181,11 +189,7 @@ export class GetWhatsAppIntelligenceSummaryUseCase {
           hasInsight: Boolean(insight),
           leadTemperature,
           leadScore,
-          summary:
-            insight?.summary ??
-            (isConverted
-              ? "Conversa concluída com agendamento confirmado."
-              : "Conversa ativa aguardando análise detalhada."),
+          summary: insight?.summary?.trim() || fallbackSummary,
           detectedObjection,
           recommendedNextAction:
             insight?.recommendedNextAction ??

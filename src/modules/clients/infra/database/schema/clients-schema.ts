@@ -31,6 +31,12 @@ export const ClientTable = pgTable(
     totalSpentCents: bigint("total_spent_cents", { mode: "number" })
       .default(0)
       .notNull(),
+    // Etapa 8: Rastreamento de origem e atribuição de marketing (Meta / TikTok / Google / UTM).
+    acquisitionSource: text("acquisition_source"),
+    utmCampaign: text("utm_campaign"),
+    utmContent: text("utm_content"),
+    clickId: text("click_id"),
+    sourceConfidence: text("source_confidence"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

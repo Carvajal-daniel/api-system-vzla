@@ -24,6 +24,8 @@ import { orderRoutes } from "../../modules/finance/infra/http/routes/order.route
 import { outflowRoutes } from "../../modules/finance/infra/http/routes/outflow.routes.js";
 import { inventoryRoutes } from "../../modules/inventory/infra/http/inventory.routes.js";
 import { intelligenceRoutes } from "../../modules/intelligence/infra/http/intelligence.routes.js";
+import { loyaltyRoutes } from "../../modules/loyalty/infra/http/loyalty.routes.js";
+import { notificationsRoutes } from "../../modules/notifications/infra/http/notifications.routes.js";
 import { operationsRoutes } from "../../modules/operations/infra/http/operations.routes.js";
 import { publicPortalRoutes } from "../../modules/public-portal/infra/http/routes/public-portal.routes.js";
 import { servicesRoutes } from "../../modules/services/infra/http/routes/services.routes.js";
@@ -118,6 +120,8 @@ app.register(clientRecoveryRoutes);
 app.register(clientsRoutes);
 app.register(whatsappRoutes);
 app.register(billingRoutes);
+app.register(loyaltyRoutes);
+app.register(notificationsRoutes);
 app.register(intelligenceRoutes);
 app.register(operationsRoutes);
 app.register(publicPortalRoutes);

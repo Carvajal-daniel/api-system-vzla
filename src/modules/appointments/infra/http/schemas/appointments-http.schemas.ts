@@ -111,6 +111,12 @@ export const rescheduleAppointmentBodySchema = z.object({
   startsAt: isoDateTimeSchema,
   payFullPrice: z.boolean().optional(),
   collaboratorId: z.string().uuid("Invalid collaboratorId.").optional(),
+  overrideReason: z
+    .string()
+    .trim()
+    .min(5, "O motivo do override deve conter pelo menos 5 caracteres.")
+    .max(500)
+    .optional(),
 });
 
 export const revertCompletedAppointmentBodySchema = z.object({

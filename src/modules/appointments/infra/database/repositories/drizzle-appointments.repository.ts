@@ -409,6 +409,8 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
           authorizedById: audit.authorizedById,
           authorizedByName: audit.authorizedByName,
           authorizedByRole: audit.authorizedByRole,
+          beforeSnapshot: audit.beforeSnapshot ?? null,
+          afterSnapshot: audit.afterSnapshot ?? null,
         })
         .returning();
 
@@ -423,9 +425,50 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         authorizedById: inserted!.authorizedById,
         authorizedByName: inserted!.authorizedByName,
         authorizedByRole: inserted!.authorizedByRole,
+        beforeSnapshot: inserted!.beforeSnapshot ?? null,
+        afterSnapshot: inserted!.afterSnapshot ?? null,
         createdAt: inserted!.createdAt,
       };
     }).catch(rethrowSlotConflict);
+  }
+
+  async recordAuditLog(
+    companyId: string,
+    appointmentId: string,
+    audit: CreateAppointmentAuditLogInput,
+  ): Promise<AppointmentAuditLogRecord> {
+    const [inserted] = await db
+      .insert(AppointmentAuditLogTable)
+      .values({
+        companyId,
+        appointmentId,
+        action: audit.action,
+        previousStatus: audit.previousStatus,
+        newStatus: audit.newStatus,
+        reason: audit.reason,
+        authorizedById: audit.authorizedById,
+        authorizedByName: audit.authorizedByName,
+        authorizedByRole: audit.authorizedByRole,
+        beforeSnapshot: audit.beforeSnapshot ?? null,
+        afterSnapshot: audit.afterSnapshot ?? null,
+      })
+      .returning();
+
+    return {
+      id: inserted!.id,
+      companyId: inserted!.companyId,
+      appointmentId: inserted!.appointmentId,
+      action: inserted!.action,
+      previousStatus: inserted!.previousStatus as AppointmentStatusValue,
+      newStatus: inserted!.newStatus as AppointmentStatusValue,
+      reason: inserted!.reason,
+      authorizedById: inserted!.authorizedById,
+      authorizedByName: inserted!.authorizedByName,
+      authorizedByRole: inserted!.authorizedByRole,
+      beforeSnapshot: inserted!.beforeSnapshot ?? null,
+      afterSnapshot: inserted!.afterSnapshot ?? null,
+      createdAt: inserted!.createdAt,
+    };
   }
 
   async listAuditLogs(
@@ -454,6 +497,8 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
       authorizedById: row.authorizedById,
       authorizedByName: row.authorizedByName,
       authorizedByRole: row.authorizedByRole,
+      beforeSnapshot: row.beforeSnapshot ?? null,
+      afterSnapshot: row.afterSnapshot ?? null,
       createdAt: row.createdAt,
     }));
   }

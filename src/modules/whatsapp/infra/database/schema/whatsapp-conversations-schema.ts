@@ -53,6 +53,11 @@ export const WhatsAppConversationsTable = pgTable(
     hourlyWindowStartAt: timestamp("hourly_window_start_at", {
       withTimezone: true,
     }),
+    // Estado da pesquisa pós-atendimento (+10 min) válido por 24h na conversa.
+    awaitingReviewForAppointmentId: uuid("awaiting_review_for_appointment_id"),
+    awaitingReviewExpiresAt: timestamp("awaiting_review_expires_at", {
+      withTimezone: true,
+    }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

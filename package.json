@@ -9,6 +9,7 @@
     "dev": "tsx watch src/shared/http/server.ts",
     "lint": "eslint src drizzle.config.ts vitest.config.ts",
     "seed:demo": "tsx src/shared/database/seeds/demo-seed.ts",
+    "seed:correo": "tsx src/shared/database/seeds/seed-correo-demo.ts",
     "backfill:clients": "tsx src/shared/database/scripts/backfill-clients-from-appointments.ts"
   },
   "keywords": [],
@@ -26,6 +27,7 @@
     "drizzle-orm": "^0.45.2",
     "fastify": "^5.8.5",
     "jsonwebtoken": "^9.0.3",
+    "libphonenumber-js": "^1.13.17",
     "pg": "^8.21.0",
     "qrcode": "^1.5.4",
     "zod": "^4.4.3"
