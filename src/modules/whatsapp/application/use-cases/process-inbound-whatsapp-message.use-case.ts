@@ -73,6 +73,7 @@ export interface ProcessInboundWhatsAppMessageInput {
   providerMessageId?: string | null | undefined;
   sentAt?: Date | undefined;
   source?: "WEBHOOK" | "SIMULATOR" | undefined;
+  inputKind?: "TEXT" | "AUDIO" | undefined;
   // Janela de debounce em ms (1500ms padrão no webhook para agrupar mensagens seguidas; 0ms no simulador/testes).
   debounceMs?: number | undefined;
   // Delay humanizado "Digitando..." em ms (1200ms padrão no webhook; 0ms no simulador/testes).
@@ -95,6 +96,7 @@ export interface ProcessInboundWhatsAppMessageOptions {
   turnOrchestrator?: WhatsAppAiTurnOrchestrator | undefined;
   proactiveInsightsWriter?: ProactiveInsightsWriterPort | undefined;
   npsReplyHandler?: InboundNpsReplyHandlerPort | undefined;
+  onHumanModeInbound?: ((input: { companyId: string; conversationId: string; phone: string }) => Promise<void>) | undefined;
 }
 
 // Adapta o router legado para a porta hexagonal WhatsAppGatewayPort quando testes antigos não injetam o gateway novo.
@@ -125,6 +127,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
   private readonly planQuotaGuard?: PlanQuotaGuardUseCase | undefined;
   private readonly proactiveInsightsWriter?: ProactiveInsightsWriterPort | undefined;
   private readonly npsReplyHandler?: InboundNpsReplyHandlerPort | undefined;
+  private readonly onHumanModeInbound?: ProcessInboundWhatsAppMessageOptions["onHumanModeInbound"];
 
   constructor(
     private readonly clientsRepository: ClientsRepository,
@@ -140,6 +143,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
     this.planQuotaGuard = options?.planQuotaGuard;
     this.proactiveInsightsWriter = options?.proactiveInsightsWriter;
     this.npsReplyHandler = options?.npsReplyHandler;
+    this.onHumanModeInbound = options?.onHumanModeInbound;
 
     if (options?.turnOrchestrator) {
       this.turnOrchestrator = options.turnOrchestrator;
@@ -302,6 +306,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
       content: trimmedContent,
       metadata: {
         source: input.source ?? "WEBHOOK",
+        inputKind: input.inputKind ?? "TEXT",
       },
       sentAt,
     });
@@ -349,6 +354,17 @@ export class ProcessInboundWhatsAppMessageUseCase {
       }
     }
 
+    const requestsAppointmentAction = /\b(cancelar|cancela|desmarcar|remarcar|reagendar|reagendamento|novo agendamento|agendar novamente)\b/i.test(trimmedContent);
+    if (requestsAppointmentAction && this.conversationsRepository.updateAiPauseState) {
+      conversation =
+        (await this.conversationsRepository.updateAiPauseState({
+          companyId: input.companyId,
+          conversationId: conversation.id,
+          aiPausedUntil: null,
+          assignedMode: "AI_AUTOPILOT",
+        })) ?? conversation;
+    }
+
     // 5. Trava de pausa (aiPausedUntil): se a IA estiver pausada no futuro, apenas mantém na inbox
     if (
       conversation.aiPausedUntil &&
@@ -377,6 +393,13 @@ export class ProcessInboundWhatsAppMessageUseCase {
     const aiAutopilotEnabled = connection?.aiAutopilotEnabled ?? true;
 
     if (conversation.assignedMode !== "AI_AUTOPILOT" || !aiAutopilotEnabled) {
+      if (conversation.assignedMode === "HUMAN") {
+        await this.onHumanModeInbound?.({
+          companyId: input.companyId,
+          conversationId: conversation.id,
+          phone: normalizedPhone,
+        }).catch(() => undefined);
+      }
       this.analyzeConversationUseCase?.triggerAsync({
         companyId: input.companyId,
         conversationId: conversation.id,
@@ -691,6 +714,11 @@ export class ProcessInboundWhatsAppMessageUseCase {
     }
 
     let currentConversation = params.conversation;
+    const confirmedAppointment = aiOutput.actions.some((action) => {
+      if (!action.ok || action.tool !== "criar_agendamento") return false;
+      const data = action.data as { status?: string; requiresDeposit?: boolean; pauseAiAfterBooking?: boolean } | undefined;
+      return data?.status === "CONFIRMED" && !data.requiresDeposit && data.pauseAiAfterBooking !== false;
+    });
 
     // Se concluiu agendamento, zera contador horário anti-spam da conversa
     if (aiOutput.converted && this.conversationsRepository.updateHourlyRateLimit) {
@@ -714,7 +742,28 @@ export class ProcessInboundWhatsAppMessageUseCase {
           assignedMode: "HUMAN",
         })) ?? currentConversation;
     }
+    if (confirmedAppointment && this.conversationsRepository.updateAiPauseState) {
+      currentConversation =
+        (await this.conversationsRepository.updateAiPauseState({
+          companyId: params.companyId,
+          conversationId: currentConversation.id,
+          aiPausedUntil: null,
+          assignedMode: "HUMAN",
+        })) ?? currentConversation;
+    }
 
+    const paymentAction = [...aiOutput.actions].reverse().find((action) =>
+      action.ok && (action.tool === "criar_agendamento" || action.tool === "gerar_pagamento_clube"));
+    const paymentData = paymentAction?.data as {
+      payment?: { amountCents?: number; status?: string; pixCopyPaste?: string | null; checkoutUrl?: string | null; expiresAt?: string | null };
+      serviceName?: string; date?: string; localTime?: string;
+    } | undefined;
+    const payment = paymentData?.payment;
+    const deterministicPayment = Boolean(payment && payment.status === "PENDING" && payment.pixCopyPaste);
+    const amount = ((payment?.amountCents ?? 0) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+    const paymentSummary = deterministicPayment
+      ? `${paymentAction?.tool === "criar_agendamento" ? `Sinal do agendamento ${paymentData?.serviceName ?? ""}${paymentData?.date ? ` em ${paymentData.date}` : ""}${paymentData?.localTime ? ` às ${paymentData.localTime}` : ""}` : "Assinatura do Clube"}: ${amount}.${payment?.expiresAt ? ` Validade: ${new Date(payment.expiresAt).toLocaleString("pt-BR")}.` : ""}${payment?.checkoutUrl ? ` Link para pagar com cartão ou Pix: ${payment.checkoutUrl}.` : ""} Para pagar no Pix agora, copie o código da mensagem abaixo 👇`
+      : aiOutput.replyText;
     const sentAt = new Date();
     let externalReferenceId: string | null = null;
     let deliveryError: string | null = null;
@@ -723,7 +772,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
       const dispatchResult = await this.turnOrchestrator.sendHumanizedReply({
         tenantId: params.companyId,
         to: params.phone,
-        text: aiOutput.replyText,
+        text: paymentSummary,
         purpose: "RECEPTION",
         typingDelayMs: params.typingDelayMs,
         skipInitialComposing: true,
@@ -740,7 +789,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
       externalMessageId: externalReferenceId,
       direction: "OUTBOUND",
       senderType: "AI_AGENT",
-      content: aiOutput.replyText,
+      content: paymentSummary,
       metadata: {
         aiProvider: aiOutput.provider,
         actions: aiOutput.actions,
@@ -755,12 +804,36 @@ export class ProcessInboundWhatsAppMessageUseCase {
     const { message: savedOutbound } =
       await this.messagesRepository.createIdempotent(outboundEntity);
 
+    if (deterministicPayment && payment?.pixCopyPaste) {
+      try {
+        const pixSent = await this.turnOrchestrator.sendImmediateText({
+          tenantId: params.companyId,
+          to: params.phone,
+          text: payment.pixCopyPaste,
+          purpose: "RECEPTION",
+        });
+        const pixMessage = WhatsAppMessage.create({
+          companyId: params.companyId,
+          conversationId: currentConversation.id,
+          externalMessageId: pixSent.externalMessageId ?? null,
+          direction: "OUTBOUND",
+          senderType: "AI_AGENT",
+          content: payment.pixCopyPaste,
+          metadata: { aiProvider: aiOutput.provider, paymentPayload: true },
+          sentAt: new Date(sentAt.getTime() + 1),
+        });
+        await this.messagesRepository.createIdempotent(pixMessage);
+      } catch {
+        // O resumo/link já foi enviado; falha na segunda mensagem fica registrada sem interromper a conversa.
+      }
+    }
+
     const updatedConversation =
       (await this.conversationsRepository.touchAfterOutbound({
         companyId: params.companyId,
         conversationId: currentConversation.id,
         sentAt,
-        ...(aiOutput.handoffRequested ? { assignedMode: "HUMAN" as const } : {}),
+        ...(aiOutput.handoffRequested || confirmedAppointment ? { assignedMode: "HUMAN" as const } : {}),
         status: aiOutput.converted ? "CONVERTED" : "WAITING_CLIENT",
       })) ?? currentConversation;
 

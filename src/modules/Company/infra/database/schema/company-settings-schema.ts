@@ -49,6 +49,9 @@ const venezuelanAddress = z.object({
   addressLine: addressLine.min(1), referencePoint: addressLine.default(""),
 });
 export const settingsSchema = z.object({
+  pauseAiAfterBooking: z.boolean().default(true),
+  offerClubToNewClients: z.boolean().default(true),
+  storeKnowledge: z.string().trim().max(4000).nullable().default(null),
   countryCode: z.enum(["BR", "VE"]).default("BR"),
   documents: z.object({
     countryCode: z.enum(["BR", "VE"]).optional(),
@@ -82,6 +85,7 @@ export const settingsSchema = z.object({
 });
 export type Settings = z.infer<typeof settingsSchema>;
 export const defaults: Settings = {
+  pauseAiAfterBooking: true, offerClubToNewClients: true, storeKnowledge: null,
   countryCode: "BR", address: null, agendaInterval: 30, bookingInterval: 0, leadTime: 0,
   maxAdvanceBookingDays: null, allowClientCancel: true, allowClientConfirm: true, allowClientReschedule: true,
   maxActiveBookingsPerClient: null, newBookingCancelsPrevious: false,

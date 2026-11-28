@@ -23,6 +23,7 @@ import {
   mapEvolutionConnectionState,
 } from "../adapters/whatsapp/evolution-whatsapp.adapter.js";
 import { maskChannelCredentials } from "../adapters/whatsapp/whatsapp-gateway.router.js";
+import { transcribeEvolutionAudio } from "../ai/evolution-audio-transcriber.js";
 
 export interface EvolutionWebhookEventPayload {
   event?: string;
@@ -56,6 +57,8 @@ export interface EvolutionWebhookEventPayload {
       videoMessage?: { caption?: string };
       buttonsResponseMessage?: { selectedDisplayText?: string };
       listResponseMessage?: { title?: string };
+      audioMessage?: { mimetype?: string };
+      pttMessage?: { mimetype?: string };
     };
   };
 }
@@ -535,7 +538,34 @@ export async function registerEvolutionChannelsWebhookRoutes(
       const phone =
         extractCleanPhoneFromJid(remoteJid) ??
         extractCleanPhoneFromJid(remoteJidAlt);
-      const text = extractInboundMessageText(payload.data?.message);
+      const messageId = readEvolutionMessageId(payload.data);
+      let text = extractInboundMessageText(payload.data?.message);
+      let inputKind: "TEXT" | "AUDIO" = "TEXT";
+      if (!text && messageId && remoteJid && (payload.data?.message?.audioMessage || payload.data?.message?.pttMessage)) {
+        const env = envProvider();
+        inputKind = "AUDIO";
+        try {
+          text = await transcribeEvolutionAudio({
+            apiUrl: env.apiUrl ?? "",
+            apiKey: env.apiKey ?? "",
+            instanceName,
+            remoteJid,
+            messageId,
+            message: payload.data.message,
+          });
+        } catch (error) {
+          request.log.warn({ err: error, instanceName }, "Failed to transcribe inbound WhatsApp audio");
+        }
+        if (!text && phone) {
+          await deps.evolutionAdapter.sendText({
+            tenantId: channel.tenantId,
+            to: phone,
+            purpose: "RECEPTION",
+            text: "Não consegui entender o áudio. Pode digitar a mensagem ou enviar novamente, por favor? Por exemplo: ‘Quero agendar um corte na sexta às 16h’.",
+          }).catch(() => undefined);
+          return reply.status(200).send({ ignored: true, reason: "AUDIO_UNRECOGNIZED" });
+        }
+      }
 
       if (!phone || !text) {
         return reply
@@ -543,7 +573,7 @@ export async function registerEvolutionChannelsWebhookRoutes(
           .send({ ignored: true, reason: "UNSUPPORTED_MESSAGE" });
       }
 
-      const externalMessageId = readEvolutionMessageId(payload.data);
+      const externalMessageId = messageId;
       if (!externalMessageId) {
         return reply.status(200).send({ ignored: true, reason: "MISSING_MESSAGE_ID" });
       }
@@ -567,6 +597,7 @@ export async function registerEvolutionChannelsWebhookRoutes(
         externalMessageId,
         sentAt,
         source: "WEBHOOK",
+        inputKind,
       });
 
       return reply.status(200).send({

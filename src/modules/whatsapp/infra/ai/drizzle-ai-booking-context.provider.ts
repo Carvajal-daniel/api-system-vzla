@@ -17,6 +17,8 @@ import { DrizzleAppointmentsRepository } from "../../../appointments/infra/datab
 import { DrizzleScheduleBlocksRepository } from "../../../appointments/infra/database/repositories/drizzle-schedule-blocks.repository.js";
 import { DrizzleSchedulingContextLookupRepository } from "../../../appointments/infra/database/repositories/drizzle-scheduling-context-lookup.repository.js";
 import { AppointmentTable } from "../../../appointments/infra/database/schema/appointments-schema.js";
+import { ScheduleBlockTable } from "../../../appointments/infra/database/schema/schedule-blocks-schema.js";
+import { WorkScheduleTable } from "../../../work-schedules/infra/database/schema/work-schedules-schema.js";
 import { ClientTable } from "../../../clients/infra/database/schema/clients-schema.js";
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
@@ -91,6 +93,19 @@ export interface CustomerVisitHistorySummary {
     collaboratorName: string;
   } | null;
   habitualWeekday: string | null;
+}
+
+export function classifyClientSegment(input: {
+  hasActiveAppointment: boolean;
+  isSubscriber: boolean;
+  completedVisits: number;
+  habitualWeekday: string | null;
+}): "HAS_ACTIVE_APPOINTMENT" | "CLUB_SUBSCRIBER" | "FREQUENT_FIXED_DAY" | "FREQUENT_FLEXIBLE" | "NEW_CLIENT" {
+  if (input.hasActiveAppointment) return "HAS_ACTIVE_APPOINTMENT";
+  if (input.isSubscriber) return "CLUB_SUBSCRIBER";
+  if (input.completedVisits >= 3 && input.habitualWeekday) return "FREQUENT_FIXED_DAY";
+  if (input.completedVisits >= 2) return "FREQUENT_FLEXIBLE";
+  return "NEW_CLIENT";
 }
 
 // Resume o histórico de atendimentos concluídos/agendados do cliente para diferenciar clientes novos
@@ -366,10 +381,19 @@ export class DrizzleAiBookingContextProvider
       .where(eq(CompanySettingsTable.companyId, companyId))
       .limit(1);
 
-    const prefs = settingsRow?.preferences;
-    if (!prefs) {
-      return {};
-    }
+    const [company, schedules, collaborators, blocks] = await Promise.all([
+      db.select({ operatingDays: CompanyTable.operatingDays, operatingSchedule: CompanyTable.operatingSchedule })
+        .from(CompanyTable).where(eq(CompanyTable.id, companyId)).limit(1),
+      db.select({ collaboratorId: WorkScheduleTable.collaboratorId, dayOfWeek: WorkScheduleTable.dayOfWeek, isWorkingDay: WorkScheduleTable.isWorkingDay, startTime: WorkScheduleTable.startTime, endTime: WorkScheduleTable.endTime, breakStart: WorkScheduleTable.breakStart, breakEnd: WorkScheduleTable.breakEnd })
+        .from(WorkScheduleTable).where(eq(WorkScheduleTable.companyId, companyId)),
+      db.select({ id: CollaboratorTable.id, name: CollaboratorTable.name }).from(CollaboratorTable)
+        .where(and(eq(CollaboratorTable.companyId, companyId), eq(CollaboratorTable.isActive, true))),
+      db.select({ collaboratorId: ScheduleBlockTable.collaboratorId, startsAt: ScheduleBlockTable.startsAt, endsAt: ScheduleBlockTable.endsAt, reason: ScheduleBlockTable.reason })
+        .from(ScheduleBlockTable).where(and(eq(ScheduleBlockTable.companyId, companyId), gte(ScheduleBlockTable.endsAt, new Date()))),
+    ]);
+    const dayNames = ["domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"];
+    const operating = company[0];
+    const prefs = settingsRow?.preferences ?? {};
 
     let formattedAddress: string | null = null;
     if (prefs.address) {
@@ -421,6 +445,12 @@ export class DrizzleAiBookingContextProvider
       paymentMethods: paymentParts.length > 0 ? paymentParts.join(" | ") : null,
       delayPolicy: delayParts.length > 0 ? delayParts.join(" ") : null,
       packageNotes,
+      storeKnowledge: prefs.storeKnowledge?.trim() || null,
+      offerClubToNewClients: prefs.offerClubToNewClients ?? true,
+      pauseAiAfterBooking: prefs.pauseAiAfterBooking ?? true,
+      companySchedule: JSON.stringify({ operatingDays: operating?.operatingDays ?? null, operatingSchedule: operating?.operatingSchedule ?? null }),
+      collaboratorSchedules: JSON.stringify(schedules.map((s) => ({ name: collaborators.find((c) => c.id === s.collaboratorId)?.name ?? "Profissional", day: dayNames[s.dayOfWeek], working: s.isWorkingDay, start: s.startTime, end: s.endTime, breakStart: s.breakStart, breakEnd: s.breakEnd }))),
+      upcomingBlocks: JSON.stringify(blocks.map((b) => ({ professional: b.collaboratorId ? collaborators.find((c) => c.id === b.collaboratorId)?.name ?? "Profissional" : "Empresa", startsAt: b.startsAt.toISOString(), endsAt: b.endsAt.toISOString(), reason: b.reason }))),
     };
   }
 
@@ -584,7 +614,16 @@ export class DrizzleAiBookingContextProvider
         ? Math.max(0, clubSubscription.maxMonthlyUses - clubSubscription.usedThisPeriod)
         : null;
 
+    const completedCount = historyRows.filter((row) => row.status === "COMPLETED").length;
+    const activeAppointments = upcomingResult.appointments.filter((appt) => Date.parse(appt.startsAt) >= params.now.getTime());
+    const clientSegment = classifyClientSegment({
+      hasActiveAppointment: activeAppointments.length > 0,
+      isSubscriber: activeSub,
+      completedVisits: completedCount,
+      habitualWeekday: historySummary.habitualWeekday,
+    });
     return {
+      clientSegment,
       isNewCustomer: !activeSub && historySummary.isNewCustomer,
       isSubscriber: activeSub,
       subscription:
@@ -617,9 +656,7 @@ export class DrizzleAiBookingContextProvider
       habitualWeekday: historySummary.habitualWeekday,
       activePackagesOrTags,
       todayAppointments,
-      upcomingAppointments: upcomingResult.appointments.filter(
-        (appt) => Date.parse(appt.startsAt) >= params.now.getTime(),
-      ),
+      upcomingAppointments: activeAppointments,
     };
   }
 
@@ -951,6 +988,7 @@ export class DrizzleAiBookingContextProvider
               serviceName: duplicate.serviceName,
               collaboratorId: normalizedCollaboratorId,
               requiresDeposit: false,
+              pauseAiAfterBooking: operationalRules.pauseAiAfterBooking ?? true,
               depositAmountCents: 0,
               payment: null,
             };
@@ -995,6 +1033,7 @@ export class DrizzleAiBookingContextProvider
               collaboratorId: created.collaboratorId,
               coveredByClub: created.usesClubBenefit,
               requiresDeposit: false,
+              pauseAiAfterBooking: operationalRules.pauseAiAfterBooking ?? true,
               depositAmountCents: 0,
               payment: null,
             };
@@ -1021,6 +1060,7 @@ export class DrizzleAiBookingContextProvider
               collaboratorId: created.collaboratorId,
               coveredByClub: false,
               requiresDeposit: true,
+              pauseAiAfterBooking: operationalRules.pauseAiAfterBooking ?? true,
               depositAmountCents: charge.amountCents,
               payment: {
                 paymentId: charge.id,

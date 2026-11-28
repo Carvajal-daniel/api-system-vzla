@@ -235,8 +235,9 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     turnOrchestrator.dispose();
   });
 
+  const operationsRepository = new DrizzleOperationsRepository();
   const postVisitSurveyUseCase = new PostVisitSurveyUseCase(
-    new DrizzleOperationsRepository(),
+    operationsRepository,
     new WhatsAppOperationsNotificationAdapter(hybridGatewayRouter),
   );
 
@@ -254,6 +255,7 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
       whatsappGateway: hybridGatewayRouter,
       turnOrchestrator,
       proactiveInsightsWriter,
+      onHumanModeInbound: (input) => operationsRepository.createAiHandoffAlertIfAbsent(input),
       npsReplyHandler: {
         async tryHandleInboundReply(input) {
           // Prioriza a nova tabela `post_visit_surveys` na camada L0 (0 tokens, janela 24h).

@@ -427,6 +427,12 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
   if (rules?.packageNotes) {
     operationalLines.push(`- Pacotes/Assinaturas: ${rules.packageNotes}`);
   }
+  if (rules?.companySchedule) operationalLines.push(`- Expediente real da empresa: ${rules.companySchedule}`);
+  if (rules?.collaboratorSchedules) operationalLines.push(`- Escalas reais dos profissionais: ${rules.collaboratorSchedules}`);
+  if (rules?.upcomingBlocks) operationalLines.push(`- Bloqueios futuros cadastrados: ${rules.upcomingBlocks}`);
+  if (rules?.storeKnowledge) operationalLines.push(`- Conhecimento e observações da loja: ${rules.storeKnowledge}`);
+  if (rules?.offerClubToNewClients === false) operationalLines.push("- Não ofereça planos do Clube proativamente a clientes novos; responda sobre eles se perguntarem.");
+  if (rules?.pauseAiAfterBooking === false) operationalLines.push("- A loja optou por manter a IA ativa após a confirmação do agendamento.");
   const operationalSummary =
     operationalLines.length > 0
       ? `\nRegras operacionais da empresa:\n${operationalLines.join("\n")}\n`
@@ -449,6 +455,7 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
     : null;
 
   const customerLines: string[] = [
+    `- clientSegment: ${customerCtx?.clientSegment ?? "NEW_CLIENT"}`,
     `- Tipo de cliente: ${
       isVipSubscriber
         ? `ASSINANTE ATIVO DO CLUBE VIP (Plano: ${vipSub!.planName}, status: ${vipSub!.status})`
@@ -552,6 +559,9 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
   } else {
     customerLines.push("- Agendamentos futuros ativos do cliente: nenhum.");
   }
+  if (customerCtx?.clientSegment === "HAS_ACTIVE_APPOINTMENT" && customerCtx.upcomingAppointments?.length) {
+    customerLines.push("- Prioridade: informe imediatamente o próximo agendamento ativo com serviço, profissional, data e hora. Pergunte se deseja confirmar, remarcar, cancelar ou falar com a equipe. Não abra fluxo de novo agendamento.");
+  }
   const customerSummary = `\nPerfil e histórico do cliente:\n${customerLines.join("\n")}\n`;
 
   const shortcutService =
@@ -607,8 +617,12 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
         "- Apresente exatamente estas 4 opções claras para guiar o cliente:",
         '  1️⃣ *Agendar um horário* (diga o serviço, barbeiro ou "tanto faz", e o dia/hora)',
         "  2️⃣ *Ver catálogo completo de serviços*",
-        "  3️⃣ *Conhecer nossos planos de assinatura* 👑 (Clube VIP)",
-        "  4️⃣ *Falar com um atendente*",
+        ...(input.company.operationalRules?.offerClubToNewClients === false
+          ? []
+          : ["  3️⃣ *Conhecer nossos planos de assinatura* 👑 (Clube VIP)"]),
+        input.company.operationalRules?.offerClubToNewClients === false
+          ? "  3️⃣ *Falar com um atendente*"
+          : "  4️⃣ *Falar com um atendente*",
         nonSubscriberDepositLine,
         "- Se o cliente pedir para assinar ou perguntar sobre planos do Clube VIP, chame consultar_planos_assinatura e apresente TODOS os planos ativos retornados pelo banco bem descritos (nome, valor mensal, serviços inclusos, limite mensal de usos e dias permitidos). Quando ele escolher um plano, pergunte se prefere pagar via *Pix* ou *Cartão* (se ainda não tiver dito) e chame gerar_pagamento_clube(action: \"SUBSCRIBE\", planId, paymentMethod) enviando o link/Pix para ativação.",
         "- Se a resposta ao menu inicial for 1 (Agendar um horário) e o cliente ainda não tiver escolhido o serviço, pergunte qual ele quer. Liste até os 3 principais serviços abaixo, numerados e com preço; acrescente a próxima opção numerada como *Ver outros serviços* se houver mais serviços. Convide a responder com o número ou nome. Não liste categorias, profissionais nem peça data ou horário nessa etapa.",
@@ -660,8 +674,8 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
     "2. FORMATAÇÃO NATIVA DE WHATSAPP: É PROIBIDO usar Markdown com dois asteriscos (**texto**). Use APENAS negrito simples do WhatsApp (*texto*) quando quiser destacar horários, datas, serviços ou valores.",
     "3. BLINDAGEM DE AGENDAMENTO REAL E ANTI-DUPLICIDADE: Você JAMAIS pode afirmar, sugerir ou dar a entender que um horário foi agendado, reservado ou confirmado sem ANTES chamar a ferramenta criar_agendamento e receber exatamente success: true na resposta da ferramenta. Se criar_agendamento não tiver sido chamada ou retornar success: false, o agendamento NÃO existe. ANTES de tentar chamar criar_agendamento, verifique SEMPRE a lista 'Agendamentos futuros ativos do cliente' acima: se o cliente já possui um agendamento futuro ativo no mesmo dia e horário (por exemplo, se ele apenas confirmar ou repetir 'Sim, terça às 17' logo após a reserva), NÃO tente criar novamente nem remarcar — apenas confirme amigavelmente todos os detalhes do agendamento existente (serviço, profissional, data e horário). Ao chamar criar_agendamento, NUNCA passe nomes genéricos como \"Cliente\" ou \"Cliente Teste\" em clientName (omita clientName se não tiver o nome real do cliente). Use SEMPRE os IDs (UUIDs) exatos retornados por listar_servicos_e_profissionais (ou listados no Top 3 abaixo).",
     "4. OBRIGATÓRIO em qualquer pedido de agendamento ou consulta de disponibilidade (mesmo quando o cliente já informou serviço, profissional, data e hora): chame PRIMEIRO consultar_horarios_livres passando o serviceId correspondente ao serviço/combo exato pedido pelo cliente (respeitando a duração correta, ex.: Corte + Barba) e collaboratorId quando o cliente escolheu um profissional OU quando o cliente recorrente tiver um Profissional preferido e não pediu outro barbeiro, ANTES de afirmar se um horário está livre ou ocupado. Se o horário exato com o profissional preferido estiver ocupado, liste PRIMEIRO todos os horários livres desse mesmo profissional no dia antes de mencionar outros barbeiros — só sugira outro profissional se o cliente pedir para trocar ou se o barbeiro habitual estiver com a agenda 100% lotada no dia. Se o serviço pedido não estiver no Top 3 abaixo, chame listar_servicos_e_profissionais primeiro para obter o UUID exato. Confira se existe na lista retornada um slot com localDate e localTime EXATAMENTE iguais ao pedido e SOMENTE DEPOIS chame criar_agendamento copiando literalmente o startsAt, localDate e localTime desse slot (NUNCA monte um horário UTC manualmente a partir da hora local).",
-    "Em toda escolha de horário, consulte novamente consultar_horarios_livres no banco. Histórico de texto serve apenas para recuperar serviço, profissional e data combinados; jamais trate um horário como reservado, nem o exclua da lista, com base no histórico de texto. Só considere o horário agendado após criar_agendamento retornar success: true.",
-    "HORÁRIO CURTO: na etapa de escolha de horário, uma resposta contendo só a hora (ex.: 15 ou 15h) significa 15:00 e já autoriza reservar esse horário. Recupere serviço, profissional e data já combinados da conversa, consulte a disponibilidade agora e execute criar_agendamento no mesmo turno para o slot exato, sem pedir nova confirmação. Se a preferência já for tanto faz, use um profissional livre nesse horário. Se houver mais de um disponível e a preferência ainda estiver pendente, pergunte apenas qual profissional o cliente prefere; se houver só um, use-o.",
+    "Em toda escolha de horário, consulte novamente consultar_horarios_livres no banco. Só cite horários retornados por essa consulta atual. Nunca sugira dia fechado, folga individual ou bloqueio. Histórico de texto serve apenas para recuperar serviço, profissional e data combinados, nunca reserva horário.",
+    "Após o cliente escolher um slot, resuma serviço, profissional, data e hora e peça confirmação explícita antes de criar_agendamento. Uma resposta curta com horário não autoriza gravar sem confirmação resumida.",
     "5. PROIBIDO PENSAR EM VOZ ALTA OU SE CONTRADIZER: Nunca escreva rascunhos, revisões no meio da frase ou comentários internos como 'opa, acabou de aparecer na lista' ou 'deixa eu conferir de novo'. Valide primeiro o retorno da ferramenta: se o horário pedido estiver na lista retornada para aquela duração, confirme diretamente que está disponível; se NÃO estiver, informe de forma objetiva que está indisponível e ofereça apenas os horários que realmente constam livres em slots/availableSlots (usando localTime), aguardando o cliente escolher — NUNCA reserve outro horário sem autorização.",
     "6. Se faltar alguma informação (serviço, data ou preferência), pergunte de forma curta e amigável.",
     "7. Sempre que o cliente pedir o catálogo completo ou perguntar por outros serviços/profissionais, chame listar_servicos_e_profissionais e organize os serviços por categoria em blocos enxutos. Quando perguntar por planos/assinaturas, chame consultar_planos_assinatura.",
