@@ -116,7 +116,7 @@ describe("PlanQuotaGuardUseCase", () => {
   const tenantB = "22222222-2222-4222-8222-222222222222";
   const convId = "33333333-3333-4333-8333-333333333333";
 
-  it("counts 1 AI session on first interaction, reuses within 6 hours, and opens a new session after 6 hours", async () => {
+  it("counts 1 AI session on first interaction, reuses within 24 hours, and opens a new session after 24 hours", async () => {
     const repo = new InMemoryTenantUsageRepository();
     repo.conversations.set(`${tenantA}:${convId}`, null);
     const useCase = new PlanQuotaGuardUseCase(repo);
@@ -131,8 +131,8 @@ describe("PlanQuotaGuardUseCase", () => {
     expect(first.isNewSession).toBe(true);
     expect(first.usage.aiSessions.used).toBe(1);
 
-    // 5h59m depois: ainda dentro da janela de 6h -> não consome nova sessão.
-    const tWithin = new Date("2026-11-25T15:59:00.000Z");
+    // 23h59m depois: ainda dentro da janela de 24h -> não consome nova sessão.
+    const tWithin = new Date("2026-11-26T09:59:00.000Z");
     const reused = await useCase.registerOrReuseAiSession({
       tenantId: tenantA,
       conversationId: convId,
@@ -142,8 +142,8 @@ describe("PlanQuotaGuardUseCase", () => {
     expect(reused.isNewSession).toBe(false);
     expect(reused.usage.aiSessions.used).toBe(1);
 
-    // 6h01m depois: expirou a janela -> consome nova sessão (+1).
-    const tAfter = new Date("2026-11-25T16:01:00.000Z");
+    // 24h01m depois: expirou a janela de 24h -> consome nova sessão (+1).
+    const tAfter = new Date("2026-11-26T10:01:00.000Z");
     const second = await useCase.registerOrReuseAiSession({
       tenantId: tenantA,
       conversationId: convId,
@@ -156,15 +156,15 @@ describe("PlanQuotaGuardUseCase", () => {
 
   it("blocks AI sessions and outbound messages at 100% of plan quota and isolates tenants", async () => {
     const repo = new InMemoryTenantUsageRepository();
-    repo.plans.set(tenantA, "TRIAL");
+    repo.plans.set(tenantA, "STARTER");
     repo.plans.set(tenantB, "PRO");
     const now = new Date("2026-11-25T12:00:00.000Z");
 
     repo.metrics.set(`${tenantA}:2026-11`, {
       tenantId: tenantA,
       periodMonth: "2026-11",
-      aiSessionsCount: 20,
-      outboundMessagesCount: 300,
+      aiSessionsCount: 50,
+      outboundMessagesCount: 500,
       totalInputTokens: 5000,
       totalOutputTokens: 2000,
       updatedAt: now,
@@ -185,7 +185,7 @@ describe("PlanQuotaGuardUseCase", () => {
     const aiCheckB = await useCase.checkCanUseAiSession(tenantB, now);
     expect(aiCheckB.allowed).toBe(true);
     expect(aiCheckB.usage.planName).toBe("Pro");
-    expect(aiCheckB.usage.aiSessions.limit).toBe(1500);
+    expect(aiCheckB.usage.aiSessions.limit).toBe(300);
     expect(aiCheckB.usage.outboundMessages.limit).toBe(3000);
     expect(aiCheckB.usage.isBlocked).toBe(false);
   });

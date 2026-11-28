@@ -52,7 +52,15 @@ export class InvalidAppointmentStatusTransitionError extends DomainError {
 
 export class AppointmentCompletionTooEarlyError extends DomainError {
   constructor() {
-    super("Cannot complete an appointment before it ends.", "VALIDATION");
+    super("Cannot complete an appointment before it starts.", "VALIDATION");
+  }
+}
+
+export class AppointmentStartedLockedError extends DomainError {
+  constructor(
+    message = "Não é possível alterar um atendimento que já iniciou. Apenas o administrador (OWNER) pode realizar override com motivo obrigatório.",
+  ) {
+    super(message, "UNPROCESSABLE_ENTITY", "APPOINTMENT_ALREADY_STARTED");
   }
 }
 

@@ -1,13 +1,11 @@
 import { DomainError } from "../Errors/domain-error.js";
+import { normalizePhoneE164 } from "../utils/phone-e164.js";
 
 export class InvalidPhoneError extends DomainError {
   constructor(message = "O número de telefone informado é inválido.") {
     super(message, "VALIDATION");
   }
 }
-
-const E164_REGEX = /^\+[1-9]\d{9,14}$/;
-const LOCAL_DIGITS_REGEX = /^\d{10,15}$/;
 
 export class Phone {
   private readonly _value: string;
@@ -18,34 +16,28 @@ export class Phone {
   }
 
   /**
-   * Normaliza e valida números de telefone suportando formatos internacionais E.164
-   * (incluindo Brasil +55 e Venezuela +58) e mantendo retrocompatibilidade com números locais (10-15 dígitos).
+   * Normaliza e valida números de telefone utilizando o utilitário único E.164 (libphonenumber-js),
+   * preservando compatibilidade com formatos internacionais (+55, +58) e números locais sem DDI.
    */
   public static create(value: string): Phone {
     const trimmed = (value || "").trim();
     const cleanPhone = trimmed.replace(/[\s().-]+/g, "");
 
-    if (cleanPhone.startsWith("+")) {
-      if (!E164_REGEX.test(cleanPhone)) {
-        throw new InvalidPhoneError();
-      }
-
-      const digits = cleanPhone.slice(1);
-
-      // Brasil (+55): código do país (2) + DDD (2) + número (8 ou 9 dígitos) = 12 ou 13 dígitos.
-      if (digits.startsWith("55") && digits.length !== 12 && digits.length !== 13) {
-        throw new InvalidPhoneError();
-      }
-
-      // Venezuela (+58): código do país (2) + código de área/operadora (3) + número (7 dígitos) = 12 dígitos.
-      if (digits.startsWith("58") && digits.length !== 12) {
-        throw new InvalidPhoneError();
-      }
-
-      return new Phone(cleanPhone);
+    if (!cleanPhone) {
+      throw new InvalidPhoneError();
     }
 
-    if (!LOCAL_DIGITS_REGEX.test(cleanPhone)) {
+    if (cleanPhone.startsWith("+")) {
+      const normalized = normalizePhoneE164(cleanPhone);
+      if (!normalized) {
+        throw new InvalidPhoneError();
+      }
+      return new Phone(normalized);
+    }
+
+    // Mantém retrocompatibilidade com números locais sem '+' validados via libphonenumber-js.
+    const normalized = normalizePhoneE164(cleanPhone);
+    if (!normalized) {
       throw new InvalidPhoneError();
     }
 

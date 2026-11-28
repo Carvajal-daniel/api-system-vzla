@@ -22,6 +22,50 @@ export async function servicesRoutes(
   const publicCatalogController = makePublicCatalogController(options);
   const ownerGuard = [authenticate, authorizeRoles("OWNER")];
   const collaboratorGuard = [authenticate, authorizeRoles("COLLABORATOR")];
+  const staffGuard = [authenticate, authorizeRoles("OWNER", "COLLABORATOR")];
+
+  const aiDescriptionRouteOptions = {
+    preHandler: staffGuard,
+    schema: {
+      tags: ["Services (Owner)"],
+      summary: "Generate a short commercial service description using AI",
+      security: [{ bearerAuth: [] }],
+      body: {
+        type: "object",
+        required: ["title"],
+        properties: {
+          title: { type: "string", minLength: 3, maxLength: 120 },
+          durationMinutes: { type: "integer", minimum: 5, maximum: 480 },
+          price: { type: "number", minimum: 0 },
+          category: { type: "string", maxLength: 80 },
+        },
+      },
+      response: {
+        200: {
+          type: "object",
+          required: ["description"],
+          properties: {
+            description: { type: "string" },
+          },
+        },
+        400: errorResponseSchema,
+        401: errorResponseSchema,
+        403: errorResponseSchema,
+      },
+    },
+  };
+
+  app.post(
+    "/v1/services/ai-description",
+    aiDescriptionRouteOptions,
+    servicesController.generateAiDescription.bind(servicesController),
+  );
+
+  app.post(
+    "/services/ai-description",
+    aiDescriptionRouteOptions,
+    servicesController.generateAiDescription.bind(servicesController),
+  );
 
   app.post(
     "/services",

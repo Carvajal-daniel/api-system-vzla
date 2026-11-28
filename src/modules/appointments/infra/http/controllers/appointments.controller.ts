@@ -194,6 +194,7 @@ export class AppointmentsController {
       startsAt: body.startsAt,
       collaboratorId: body.collaboratorId,
       payFullPrice: body.payFullPrice,
+      overrideReason: body.overrideReason,
     });
 
     return reply.status(200).send(updated);

@@ -6,4 +6,5 @@ export interface ClientsRepository {
   findByPhone(companyId: string, normalizedPhone: string): Promise<Client | null>;
   create(client: Client): Promise<Client>;
   update(client: Client): Promise<Client>;
+  delete(companyId: string, id: string): Promise<boolean>;
 }

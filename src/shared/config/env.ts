@@ -48,6 +48,38 @@ export function isEvolutionApiConfigured(): boolean {
   return Boolean(config.apiUrl && config.apiKey);
 }
 
+// Schema de validação para integração de assinaturas SaaS com Asaas (sandbox | production).
+export const asaasEnvSchema = z.object({
+  ASAAS_API_KEY: optionalNonEmptyString,
+  ASAAS_WEBHOOK_TOKEN: optionalNonEmptyString,
+  ASAAS_ENVIRONMENT: z.enum(["sandbox", "production"]).default("sandbox"),
+});
+
+export interface AsaasEnvConfig {
+  apiKey?: string | undefined;
+  webhookToken?: string | undefined;
+  environment: "sandbox" | "production";
+  baseUrl: string;
+}
+
+export function getAsaasEnv(): AsaasEnvConfig {
+  const parsed = asaasEnvSchema.parse({
+    ASAAS_API_KEY: process.env.ASAAS_API_KEY ?? process.env.ASAAS_MASTER_API_KEY,
+    ASAAS_WEBHOOK_TOKEN: process.env.ASAAS_WEBHOOK_TOKEN,
+    ASAAS_ENVIRONMENT:
+      process.env.ASAAS_ENVIRONMENT === "production" ? "production" : "sandbox",
+  });
+  return {
+    apiKey: parsed.ASAAS_API_KEY,
+    webhookToken: parsed.ASAAS_WEBHOOK_TOKEN,
+    environment: parsed.ASAAS_ENVIRONMENT,
+    baseUrl:
+      parsed.ASAAS_ENVIRONMENT === "production"
+        ? "https://api.asaas.com/v3"
+        : "https://sandbox.asaas.com/api/v3",
+  };
+}
+
 // Schema de validação opcional das chaves e modelos de IA (OpenAI e Gemini).
 export const aiEnvSchema = z.object({
   GEMINI_API_KEY: optionalNonEmptyString,

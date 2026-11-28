@@ -94,6 +94,7 @@ export interface AiBookingCompanyContext {
   companyId: string;
   companyName: string;
   timezone: string;
+  publicPortalUrl?: string | null;
   aiSystemPrompt: string | null;
   services: AiBookingServiceSummary[];
   collaborators: AiBookingCollaboratorSummary[];

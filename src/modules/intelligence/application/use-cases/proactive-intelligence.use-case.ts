@@ -1,6 +1,7 @@
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
 import type { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
 import type { WhatsAppGatewayPort } from "../../../whatsapp/application/ports/whatsapp-gateway.port.js";
+import { InvalidWhatsAppPhoneError } from "../../../whatsapp/domain/errors/whatsapp-errors.js";
 import type { ProactiveInsightRecord } from "../../domain/entities/proactive-insight.types.js";
 import type { IntelligenceDataRepository } from "../../domain/repositories/intelligence-data.repository.js";
 import type {
@@ -50,6 +51,7 @@ export class ProactiveIntelligenceUseCase {
     private readonly aiPort: IntelligenceAiPort,
     private readonly whatsappGateway: WhatsAppGatewayPort,
     private readonly planQuotaGuard: PlanQuotaGuardUseCase,
+    private readonly logger?: { warn: (msg: string) => void },
   ) {}
 
   public async listInsights(
@@ -225,7 +227,12 @@ export class ProactiveIntelligenceUseCase {
           let normalizedPhone: string;
           try {
             normalizedPhone = Phone.create(recipient.clientPhone).value;
-          } catch {
+          } catch (error) {
+            this.logger?.warn(
+              `[ProactiveIntelligence] Telefone inválido no lote do insight ${insight.id} (tenant ${tenantId}, destinatário ${recipient.clientName ?? "cliente"}): ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
             continue;
           }
 
@@ -234,27 +241,41 @@ export class ProactiveIntelligenceUseCase {
             recipient.clientName?.trim() || "cliente",
           );
 
-          await this.whatsappGateway.sendText({
-            tenantId,
-            to: normalizedPhone,
-            text,
-            purpose: "CAMPAIGN",
-          });
+          // Isola falhas por destinatário (incluindo InvalidWhatsAppPhoneError para telefone fixo)
+          // para não interromper o envio do restante do lote da campanha.
+          try {
+            await this.whatsappGateway.sendText({
+              tenantId,
+              to: normalizedPhone,
+              text,
+              purpose: "CAMPAIGN",
+            });
 
-          await this.planQuotaGuard.recordAiUsage({
-            tenantId,
-            feature: "INSIGHTS",
-            model: "insight-action",
-            promptTokens: 0,
-            completionTokens: 0,
-            incrementOutbound: true,
-            metadata: {
-              insightId: insight.id,
-              actionType,
-            },
-            now,
-          });
-          dispatchedMessagesCount += 1;
+            await this.planQuotaGuard.recordAiUsage({
+              tenantId,
+              feature: "INSIGHTS",
+              model: "insight-action",
+              promptTokens: 0,
+              completionTokens: 0,
+              incrementOutbound: true,
+              metadata: {
+                insightId: insight.id,
+                actionType,
+              },
+              now,
+            });
+            dispatchedMessagesCount += 1;
+          } catch (error) {
+            const reason =
+              error instanceof InvalidWhatsAppPhoneError
+                ? `telefone inválido para WhatsApp (${error.message})`
+                : error instanceof Error
+                  ? error.message
+                  : String(error);
+            this.logger?.warn(
+              `[ProactiveIntelligence] Falha ao enviar campanha do insight ${insight.id} para ${recipient.clientName ?? "cliente"} (tenant ${tenantId}): ${reason}`,
+            );
+          }
         }
       }
     }

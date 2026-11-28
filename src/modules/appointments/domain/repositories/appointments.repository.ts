@@ -34,6 +34,8 @@ export interface AppointmentAuditLogRecord {
   authorizedById: string;
   authorizedByName: string;
   authorizedByRole: string;
+  beforeSnapshot?: Record<string, unknown> | null;
+  afterSnapshot?: Record<string, unknown> | null;
   createdAt: Date;
 }
 
@@ -45,6 +47,8 @@ export interface CreateAppointmentAuditLogInput {
   authorizedById: string;
   authorizedByName: string;
   authorizedByRole: string;
+  beforeSnapshot?: Record<string, unknown> | null;
+  afterSnapshot?: Record<string, unknown> | null;
 }
 
 export interface BookingPolicyOptions {
@@ -89,6 +93,12 @@ export interface AppointmentsRepository {
     companyId: string,
     appointmentId: string,
   ): Promise<AppointmentAuditLogRecord[]>;
+
+  recordAuditLog?(
+    companyId: string,
+    appointmentId: string,
+    audit: CreateAppointmentAuditLogInput,
+  ): Promise<AppointmentAuditLogRecord>;
 
   findById(companyId: string, appointmentId: string): Promise<Appointment | null>;
 

@@ -20,10 +20,30 @@ export interface OnAppointmentCanceledHook {
   }): Promise<unknown>;
 }
 
+export interface OnAppointmentLoyaltyReleaseHook {
+  releaseReservedRewardsForAppointment(
+    companyId: string,
+    appointmentId: string,
+  ): Promise<number>;
+}
+
+export interface OnAppointmentCompletedSurveyHook {
+  enqueueForCompletedAppointment(input: {
+    companyId: string;
+    appointmentId: string;
+    clientPhone: string;
+    clientName: string;
+    serviceName: string;
+    completedAt?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 export class UpdateAppointmentStatusUseCase {
   constructor(
     private readonly appointmentsRepository: AppointmentsRepository,
     private readonly waitlistHook?: OnAppointmentCanceledHook,
+    private readonly loyaltyReleaseHook?: OnAppointmentLoyaltyReleaseHook,
+    private readonly completedSurveyHook?: OnAppointmentCompletedSurveyHook,
   ) {}
 
   async execute(
@@ -53,7 +73,8 @@ export class UpdateAppointmentStatusUseCase {
     const now = input.now ?? new Date();
     const ai = actorSource === "WHATSAPP_AI";
     if (ai) AppointmentPolicyService.assertAiCanChange(startsAt, now);
-    if (input.status === "COMPLETED" && appointment.endsAt > now) {
+    // Regra operacional: concluir atendimento é permitido somente a partir do horário de início (now >= startsAt).
+    if (input.status === "COMPLETED" && appointment.startsAt > now) {
       throw new AppointmentCompletionTooEarlyError();
     }
 
@@ -71,6 +92,37 @@ export class UpdateAppointmentStatusUseCase {
         });
       } catch {
         // Isola falhas na fila de espera para nunca reverter o cancelamento já confirmado.
+      }
+    }
+
+    // Etapa 4: se agendamento com prêmio RESERVED for CANCELED ou NO_SHOW, devolve o prêmio para EARNED.
+    if (
+      (input.status === "CANCELED" || input.status === "NO_SHOW") &&
+      this.loyaltyReleaseHook
+    ) {
+      try {
+        await this.loyaltyReleaseHook.releaseReservedRewardsForAppointment(
+          actor.companyId,
+          appointment.id,
+        );
+      } catch {
+        // Isola falhas de fidelidade para nunca abortar a atualização de status.
+      }
+    }
+
+    // Etapa 5: ao concluir atendimento, enfileira pesquisa pós-atendimento (+10 min em scheduled_jobs).
+    if (input.status === "COMPLETED" && this.completedSurveyHook) {
+      try {
+        await this.completedSurveyHook.enqueueForCompletedAppointment({
+          companyId: actor.companyId,
+          appointmentId: appointment.id,
+          clientPhone: appointment.clientPhone,
+          clientName: appointment.clientName,
+          serviceName: appointment.serviceNameSnapshot,
+          completedAt: now,
+        });
+      } catch {
+        // Isola falhas no enfileiramento da pesquisa para não reverter a conclusão.
       }
     }
 

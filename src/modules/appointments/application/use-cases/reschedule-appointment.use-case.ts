@@ -1,6 +1,7 @@
 import {
   AppointmentNotFoundError,
   AppointmentNotReschedulableError,
+  AppointmentStartedLockedError,
   CollaboratorNotEnabledForServiceError,
   SchedulingCompanyNotFoundError,
   UnauthorizedSchedulingActionError,
@@ -52,6 +53,19 @@ export class RescheduleAppointmentUseCase {
       throw new AppointmentNotReschedulableError(appointment.status);
     }
 
+    // Trava operacional em UTC: agendamentos já iniciados só podem ser alterados via override auditado de OWNER.
+    const alreadyStarted = appointment.startsAt.getTime() <= now.getTime();
+    const trimmedOverrideReason = input.overrideReason?.trim() ?? "";
+    const isAuditedOwnerOverride =
+      alreadyStarted &&
+      actor.role === "OWNER" &&
+      !ai &&
+      trimmedOverrideReason.length >= 5;
+
+    if (alreadyStarted && !isAuditedOwnerOverride) {
+      throw new AppointmentStartedLockedError();
+    }
+
     const company = await this.lookupRepository.findCompanyById(actor.companyId);
     if (!company || !company.isActive) {
       throw new SchedulingCompanyNotFoundError();
@@ -101,7 +115,14 @@ export class RescheduleAppointmentUseCase {
       blocks: blocks.map((b) => b.toTimeRange()),
     });
 
-    const { status, startsAt, collaboratorId } = appointment;
+    const { status, startsAt, endsAt, collaboratorId } = appointment;
+    const beforeSnapshot = {
+      startsAt: startsAt.toISOString(),
+      endsAt: endsAt.toISOString(),
+      collaboratorId,
+      status,
+    };
+
     appointment.reschedule(
       input.startsAt,
       targetCollaboratorId,
@@ -115,6 +136,32 @@ export class RescheduleAppointmentUseCase {
       payFullPrice: input.payFullPrice,
     });
 
-    return toAppointmentOutputDTO(saved ?? appointment);
+    const finalAppointment = saved ?? appointment;
+
+    // Registra trilha de auditoria quando o OWNER executa override excepcional em agendamento já iniciado.
+    if (isAuditedOwnerOverride && this.appointmentsRepository.recordAuditLog) {
+      await this.appointmentsRepository.recordAuditLog(
+        actor.companyId,
+        finalAppointment.id,
+        {
+          action: "RETROACTIVE_OVERRIDE",
+          previousStatus: status,
+          newStatus: finalAppointment.status,
+          reason: trimmedOverrideReason,
+          authorizedById: actor.companyId,
+          authorizedByName: company.companyName ?? "Administrador (OWNER)",
+          authorizedByRole: actor.role,
+          beforeSnapshot,
+          afterSnapshot: {
+            startsAt: finalAppointment.startsAt.toISOString(),
+            endsAt: finalAppointment.endsAt.toISOString(),
+            collaboratorId: finalAppointment.collaboratorId,
+            status: finalAppointment.status,
+          },
+        },
+      );
+    }
+
+    return toAppointmentOutputDTO(finalAppointment);
   }
 }

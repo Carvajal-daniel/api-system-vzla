@@ -90,6 +90,7 @@ export interface RescheduleAppointmentInputDTO {
   startsAt: Date;
   collaboratorId?: string | undefined;
   payFullPrice?: boolean | undefined;
+  overrideReason?: string | undefined;
   now?: Date | undefined;
   actorSource?: SchedulingActorSource | undefined;
 }
@@ -105,6 +106,8 @@ export interface AppointmentAuditLogOutputDTO {
   authorizedById: string;
   authorizedByName: string;
   authorizedByRole: string;
+  beforeSnapshot?: Record<string, unknown> | null;
+  afterSnapshot?: Record<string, unknown> | null;
   createdAt: string;
 }
 
@@ -122,6 +125,8 @@ export function toAppointmentAuditLogOutputDTO(
     authorizedById: record.authorizedById,
     authorizedByName: record.authorizedByName,
     authorizedByRole: record.authorizedByRole,
+    beforeSnapshot: record.beforeSnapshot ?? null,
+    afterSnapshot: record.afterSnapshot ?? null,
     createdAt: record.createdAt.toISOString(),
   };
 }

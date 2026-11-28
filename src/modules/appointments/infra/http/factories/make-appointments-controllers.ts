@@ -19,6 +19,8 @@ import {
   UpdateAppointmentStatusUseCase,
 } from "../../../application/use-cases/update-appointment-status.use-case.js";
 import { WaitlistUseCase } from "../../../../operations/application/waitlist.use-case.js";
+import { PostVisitSurveyV2Service } from "../../../../operations/application/post-visit-survey-v2.service.js";
+import { LoyaltyService } from "../../../../loyalty/application/loyalty.service.js";
 import { DrizzleOperationsRepository } from "../../../../operations/infra/database/repositories/drizzle-operations.repository.js";
 import { WhatsAppOperationsNotificationAdapter } from "../../../../operations/infra/notifications/whatsapp-operations-notification.adapter.js";
 import type { AppointmentsRepository } from "../../../domain/repositories/appointments.repository.js";
@@ -119,6 +121,9 @@ export function makeAppointmentsControllers(
       new WhatsAppOperationsNotificationAdapter(),
     );
 
+  const loyaltyService = new LoyaltyService();
+  const postVisitSurveyV2Service = new PostVisitSurveyV2Service();
+
   const appointmentsController = new AppointmentsController(
     new GetAvailabilityUseCase(
       lookupRepository,
@@ -131,7 +136,12 @@ export function makeAppointmentsControllers(
       appointmentsRepository,
     ),
     new ListAppointmentsUseCase(appointmentsRepository),
-    new UpdateAppointmentStatusUseCase(appointmentsRepository, waitlistHook),
+    new UpdateAppointmentStatusUseCase(
+      appointmentsRepository,
+      waitlistHook,
+      loyaltyService,
+      postVisitSurveyV2Service,
+    ),
     new RescheduleAppointmentUseCase(
       lookupRepository,
       scheduleBlocksRepository,

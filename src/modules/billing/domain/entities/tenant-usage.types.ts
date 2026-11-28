@@ -1,4 +1,10 @@
-export type PlanTier = "TRIAL" | "PRO" | "ENTERPRISE";
+export type PlanTier =
+  | "STARTER"
+  | "PRO"
+  | "SCALE"
+  | "TRIAL"
+  | "ESSENTIAL"
+  | "ENTERPRISE";
 
 export type AiUsageFeature =
   | "BOOKING"

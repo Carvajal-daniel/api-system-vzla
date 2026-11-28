@@ -135,7 +135,7 @@ export function buildLocalBusinessCopilotReply(
 
 function buildMetricsSystemPrompt(metrics: BusinessMetricsSnapshot): string {
   return [
-    `Você é o Copiloto IA de Gestão da empresa "${metrics.companyName}".`,
+    `Você é o Assistente de Gestão da empresa "${metrics.companyName}".`,
     "Responda em português do Brasil de forma objetiva, consultiva e baseada EXCLUSIVAMENTE nas métricas reais abaixo.",
     "Nunca invente números. Se um dado for zero, informe com clareza e sugira ações práticas.",
     "",

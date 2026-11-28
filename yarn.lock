@@ -1254,6 +1254,11 @@ levn@^0.4.1:
     prelude-ls "^1.2.1"
     type-check "~0.4.0"
 
+libphonenumber-js@^1.13.17:
+  version "1.13.17"
+  resolved "https://registry.npmjs.org/libphonenumber-js/-/libphonenumber-js-1.13.17.tgz"
+  integrity sha512-V92dxRHhYTsHF5B6IjR8rtKW6qL7xKuERPFFqZt7XQl8A+NikbwEzjhxGpM+R6JnWjaL7/wokWSdTG/eyYAscQ==
+
 light-my-request@^6.0.0:
   version "6.8.0"
   resolved "https://registry.npmjs.org/light-my-request/-/light-my-request-6.8.0.tgz"

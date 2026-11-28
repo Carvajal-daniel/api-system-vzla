@@ -5,10 +5,14 @@ import {
   authorizeRoles,
 } from "../../../../shared/http/auth/authenticate.js";
 import { CreateClientUseCase } from "../../application/use-cases/create-client.use-case.js";
+import { DeleteClientUseCase } from "../../application/use-cases/delete-client.use-case.js";
 import { GetClientByIdUseCase } from "../../application/use-cases/get-client-by-id.use-case.js";
 import { ListClientsUseCase } from "../../application/use-cases/list-clients.use-case.js";
 import { UpdateClientUseCase } from "../../application/use-cases/update-client.use-case.js";
-import { DrizzleClientsRepository } from "../database/repositories/drizzle-clients.repository.js";
+import {
+  DrizzleClientsRepository,
+  normalizeClientSuppressionKey,
+} from "../database/repositories/drizzle-clients.repository.js";
 
 const ownerGuard = [authenticate, authorizeRoles("OWNER")];
 
@@ -48,6 +52,7 @@ export async function clientsRoutes(app: FastifyInstance): Promise<void> {
   const getClientByIdUseCase = new GetClientByIdUseCase(repository);
   const createClientUseCase = new CreateClientUseCase(repository);
   const updateClientUseCase = new UpdateClientUseCase(repository);
+  const deleteClientUseCase = new DeleteClientUseCase(repository);
 
   app.get(
     "/v1/clients",
@@ -61,11 +66,11 @@ export async function clientsRoutes(app: FastifyInstance): Promise<void> {
     },
     async (request) => {
       const { search } = listQuerySchema.parse(request.query ?? {});
-      const clients = await listClientsUseCase.execute(
-        request.actor!.companyId,
-        search,
-      );
-      return { clients };
+      const [clients, deletedKeys] = await Promise.all([
+        listClientsUseCase.execute(request.actor!.companyId, search),
+        repository.listDeletedKeys(request.actor!.companyId),
+      ]);
+      return { clients, deletedKeys };
     },
   );
 
@@ -140,4 +145,64 @@ export async function clientsRoutes(app: FastifyInstance): Promise<void> {
       return { client };
     },
   );
+
+  for (const path of ["/v1/clients/:id", "/clients/:id"]) {
+    app.delete(
+      path,
+      {
+        preHandler: ownerGuard,
+        schema: {
+          tags: ["Clients (Owner)"],
+          summary: "Delete a client isolated by companyId preserving financial history",
+          security: [{ bearerAuth: [] }],
+          params: {
+            type: "object",
+            properties: {
+              id: { type: "string", format: "uuid" },
+            },
+            required: ["id"],
+          },
+          response: {
+            204: {
+              type: "null",
+              description: "Client deleted successfully",
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        const { id } = idParamSchema.parse(request.params);
+        await deleteClientUseCase.execute(request.actor!.companyId, id);
+        return reply.code(204).send();
+      },
+    );
+  }
+
+  const hideClientBodySchema = z.object({
+    phone: z.string().trim().max(40).optional(),
+    canonicalId: z.string().trim().max(160).optional(),
+  });
+
+  for (const path of ["/v1/clients/hide", "/clients/hide"]) {
+    app.post(
+      path,
+      {
+        preHandler: ownerGuard,
+        schema: {
+          tags: ["Clients (Owner)"],
+          summary: "Hide a derived historical client record from the Clients list preserving financial history",
+          security: [{ bearerAuth: [] }],
+        },
+      },
+      async (request, reply) => {
+        const body = hideClientBodySchema.parse(request.body ?? {});
+        const keys: string[] = [];
+        const phoneKey = normalizeClientSuppressionKey(body.phone);
+        if (phoneKey) keys.push(phoneKey);
+        if (body.canonicalId?.trim()) keys.push(body.canonicalId.trim());
+        await repository.hideClientKeys(request.actor!.companyId, keys);
+        return reply.code(200).send({ hiddenKeys: keys });
+      },
+    );
+  }
 }

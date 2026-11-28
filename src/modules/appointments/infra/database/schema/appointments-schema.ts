@@ -64,6 +64,13 @@ export const AppointmentTable = pgTable(
       scale: 2,
       mode: "number",
     }).notNull(),
+    // Etapa 8: Origem de criação (OWNER | AI | PUBLIC_PORTAL) e atribuição de marketing/UTM.
+    createdBy: varchar("created_by", { length: 24 }).default("OWNER").notNull(),
+    acquisitionSource: varchar("acquisition_source", { length: 32 }),
+    utmCampaign: varchar("utm_campaign", { length: 160 }),
+    utmContent: varchar("utm_content", { length: 160 }),
+    clickId: varchar("click_id", { length: 200 }),
+    sourceConfidence: varchar("source_confidence", { length: 12 }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -128,6 +135,8 @@ export const AppointmentAuditLogTable = pgTable(
     authorizedById: uuid("authorized_by_id").notNull(),
     authorizedByName: text("authorized_by_name").notNull(),
     authorizedByRole: varchar("authorized_by_role", { length: 20 }).notNull(),
+    beforeSnapshot: jsonb("before_snapshot").$type<Record<string, unknown> | null>(),
+    afterSnapshot: jsonb("after_snapshot").$type<Record<string, unknown> | null>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

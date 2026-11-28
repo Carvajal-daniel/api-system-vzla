@@ -147,9 +147,43 @@ export function formatEvolutionPhoneNumber(phone: string): string {
     );
   }
 
-  // Números brasileiros informados sem DDI (10 ou 11 dígitos) recebem prefixo '55'.
-  if (digits.length === 10 || digits.length === 11) {
-    return `55${digits}`;
+  // Já está no formato brasileiro completo (55 + DDD + 9 dígitos): mantém intacto.
+  if (digits.startsWith("55") && digits.length === 13) {
+    return digits;
+  }
+
+  // Brasileiro com DDI 55 + DDD + 8 dígitos: celular (início 6-9) recebe o 9º dígito; fixo é rejeitado.
+  if (digits.startsWith("55") && digits.length === 12) {
+    const ddd = digits.slice(2, 4);
+    const subscriber = digits.slice(4);
+    if (/^[6-9]/.test(subscriber)) {
+      return `55${ddd}9${subscriber}`;
+    }
+    throw new InvalidWhatsAppPhoneError(
+      `Telefones fixos não recebem mensagens via WhatsApp: "${phone}". Informe um celular com DDD e 9 dígitos.`,
+    );
+  }
+
+  // Brasileiro sem DDI com 11 dígitos (DDD + 9 dígitos): adiciona prefixo 55 se for celular.
+  if (!digits.startsWith("55") && digits.length === 11) {
+    if (digits[2] === "9") {
+      return `55${digits}`;
+    }
+    throw new InvalidWhatsAppPhoneError(
+      `Número brasileiro inválido para WhatsApp: "${phone}". Confira se o celular inicia com 9 após o DDD.`,
+    );
+  }
+
+  // Brasileiro sem DDI com 10 dígitos (DDD + 8 dígitos): celular (início 6-9) recebe 55 + 9; fixo é rejeitado.
+  if (!digits.startsWith("55") && digits.length === 10) {
+    const ddd = digits.slice(0, 2);
+    const subscriber = digits.slice(2);
+    if (/^[6-9]/.test(subscriber)) {
+      return `55${ddd}9${subscriber}`;
+    }
+    throw new InvalidWhatsAppPhoneError(
+      `Telefones fixos não recebem mensagens via WhatsApp: "${phone}". Informe um celular com DDD e 9 dígitos.`,
+    );
   }
 
   return digits;
