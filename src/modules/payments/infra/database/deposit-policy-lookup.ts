@@ -164,6 +164,7 @@ export async function findActiveClubSubscriptionByPhone(
       currentPeriodStart: subscription.currentPeriodStart ?? null,
       currentPeriodEnd: subscription.currentPeriodEnd ?? null,
       gracePeriodDays: plan.gracePeriodDays,
+      allowMultipleBookingsPerDay: plan.allowMultipleBookingsPerDay,
       paymentMethod: subscription.paymentMethod,
       paymentProvider: subscription.paymentProvider,
       priceCents: subscription.priceCents,
@@ -183,6 +184,7 @@ export async function findActiveClubSubscriptionByPhone(
       allowedDaysOfWeek: SubscriptionPlanTable.allowedDaysOfWeek,
       maxMonthlyUses: SubscriptionPlanTable.maxMonthlyUses,
       gracePeriodDays: SubscriptionPlanTable.gracePeriodDays,
+      allowMultipleBookingsPerDay: SubscriptionPlanTable.allowMultipleBookingsPerDay,
     })
     .from(ClubSubscriptionTable)
     .innerJoin(
@@ -216,6 +218,7 @@ export async function findActiveClubSubscriptionByPhone(
     currentPeriodStart: null,
     currentPeriodEnd: legacy.dueAt ?? null,
     gracePeriodDays: legacy.gracePeriodDays,
+    allowMultipleBookingsPerDay: legacy.allowMultipleBookingsPerDay,
     priceCents: legacy.priceCents,
   };
 }

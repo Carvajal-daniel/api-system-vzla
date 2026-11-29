@@ -1,5 +1,6 @@
 import { Appointment } from "../../domain/entities/appointment.entity.js";
 import {
+  ClientBlockedForBookingError,
   CollaboratorNotEnabledForServiceError,
   InvalidBookingClientDataError,
   InvalidLocalDateError,
@@ -11,7 +12,7 @@ import type { AppointmentsRepository, PublicBookingDetails } from "../../domain/
 import type { ScheduleBlocksRepository } from "../../domain/repositories/schedule-blocks.repository.js";
 import type { SchedulingContextLookupRepository } from "../../domain/repositories/scheduling-context-lookup.repository.js";
 import { AvailabilityCalculator, companySlotStep, getCompanyHours, isWithinPublicBookingWindow } from "../../domain/services/availability-calculator.js";
-import { getLocalDateTimeParts } from "../../domain/services/timezone-utils.js";
+import { getLocalDateTimeParts, localDateTimeToUtc } from "../../domain/services/timezone-utils.js";
 import type { InitialAppointmentStatusValue } from "../../domain/value-objects/appointment-status.vo.js";
 import {
   type AppointmentOutputDTO,
@@ -37,7 +38,8 @@ export class CreateAppointmentUseCase {
       startsAt: input.startsAt,
       clientName: input.clientName,
       clientPhone: input.clientPhone,
-      initialStatus: input.initialStatus ?? "PENDING",
+      dependentName: input.dependentName,
+      initialStatus: input.initialStatus ?? "CONFIRMED",
       publicBooking: true,
       payFullPrice: input.payFullPrice ?? true,
       publicDetails: input.publicDetails,
@@ -64,10 +66,11 @@ export class CreateAppointmentUseCase {
       clientName: input.clientName,
       clientPhone: input.clientPhone,
       notes: input.notes,
+      dependentName: input.dependentName,
       isGuest: input.isGuest,
       payFullPrice: input.payFullPrice,
       ai: input.actorSource === "WHATSAPP_AI",
-      initialStatus: input.initialStatus ?? "PENDING",
+      initialStatus: input.initialStatus ?? "CONFIRMED",
       now: input.now ?? new Date(),
     });
   }
@@ -81,6 +84,7 @@ export class CreateAppointmentUseCase {
     clientPhone: string;
     initialStatus: InitialAppointmentStatusValue;
     notes?: string | undefined;
+    dependentName?: string | undefined;
     publicBooking?: boolean;
     ai?: boolean;
     isGuest?: boolean | undefined;
@@ -91,6 +95,22 @@ export class CreateAppointmentUseCase {
     const company = await this.lookupRepository.findCompanyById(params.companyId);
     if (!company || !company.isActive) {
       throw new SchedulingCompanyNotFoundError();
+    }
+
+    // Trava real de domínio: clientes marcados como bloqueados na tabela `clients` não podem agendar.
+    if (this.lookupRepository.isClientBlockedByPhone) {
+      const blocked = await this.lookupRepository.isClientBlockedByPhone(
+        params.companyId,
+        params.clientPhone,
+      );
+      if (blocked) {
+        const isOwnerPanel = !params.publicBooking && !params.ai;
+        throw new ClientBlockedForBookingError(
+          isOwnerPanel
+            ? "Este cliente está bloqueado para novos agendamentos. Desbloqueie o cadastro na ficha do cliente para liberar."
+            : "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos. Por favor, entre em contato com a nossa recepção para atendimento.",
+        );
+      }
     }
 
     const details = params.publicDetails ? { ...params.publicDetails, clientData: { ...params.publicDetails.clientData } } : undefined;
@@ -106,20 +126,18 @@ export class CreateAppointmentUseCase {
       }
     }
 
-    const service = await this.lookupRepository.findServiceById(
-      params.companyId,
-      params.serviceId,
-    );
-    if (!service || !service.active) {
-      throw new SchedulingServiceNotFoundError();
-    }
-
-    const enabledCollaborator =
-      await this.lookupRepository.findEnabledCollaboratorForService(
+    // Paraleliza consultas independentes de serviço e vínculo do profissional habilitado.
+    const [service, enabledCollaborator] = await Promise.all([
+      this.lookupRepository.findServiceById(params.companyId, params.serviceId),
+      this.lookupRepository.findEnabledCollaboratorForService(
         params.companyId,
         params.serviceId,
         params.collaboratorId,
-      );
+      ),
+    ]);
+    if (!service || !service.active) {
+      throw new SchedulingServiceNotFoundError();
+    }
     if (!enabledCollaborator || !enabledCollaborator.isActive) {
       throw new CollaboratorNotEnabledForServiceError();
     }
@@ -159,6 +177,36 @@ export class CreateAppointmentUseCase {
       blocks: blocks.map((b) => b.toTimeRange()),
     });
 
+    // Calcula os limites do dia local do agendamento para a regra anti-duplicidade.
+    const localDayStart = localDateTimeToUtc(
+      localStart.year,
+      localStart.month,
+      localStart.day,
+      0,
+      0,
+      company.timezone,
+    );
+    const nextLocalDay = new Date(Date.UTC(localStart.year, localStart.month - 1, localStart.day + 1));
+    const localDayEnd = localDateTimeToUtc(
+      nextLocalDay.getUTCFullYear(),
+      nextLocalDay.getUTCMonth() + 1,
+      nextLocalDay.getUTCDate(),
+      0,
+      0,
+      company.timezone,
+    );
+
+    // Registra o nome do dependente na observação quando informado (ex: Combo Pai & Filho).
+    const trimmedDependent = params.dependentName?.trim();
+    const baseNotes = params.notes?.trim() ?? "";
+    const effectiveNotes = trimmedDependent
+      ? baseNotes.toLowerCase().includes(trimmedDependent.toLowerCase())
+        ? baseNotes
+        : baseNotes
+          ? `${baseNotes} | Dependente: ${trimmedDependent}`
+          : `Dependente: ${trimmedDependent}`
+      : baseNotes || undefined;
+
     const appointment = Appointment.create({
       companyId: params.companyId,
       collaboratorId: params.collaboratorId,
@@ -167,7 +215,7 @@ export class CreateAppointmentUseCase {
       clientPhone: params.clientPhone,
       startsAt: params.startsAt,
       initialStatus: params.initialStatus,
-      notes: params.notes,
+      notes: effectiveNotes,
       serviceNameSnapshot: service.name,
       servicePriceInCentsSnapshot: service.priceInCents,
       serviceDurationMinutesSnapshot: service.durationMinutes,
@@ -179,6 +227,9 @@ export class CreateAppointmentUseCase {
       now: params.now,
       ai: params.ai ?? false,
       dayOfWeek: localStart.dayOfWeek,
+      localDayStart,
+      localDayEnd,
+      dependentName: trimmedDependent,
       isGuest: params.isGuest,
       payFullPrice: params.payFullPrice,
     });

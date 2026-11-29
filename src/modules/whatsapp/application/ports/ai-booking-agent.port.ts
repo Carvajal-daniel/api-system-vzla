@@ -68,11 +68,26 @@ export interface AiBookingCustomerSubscription {
   daysUntilRenewal: number | null;
   inGracePeriod: boolean;
   needsRenewalAlert: boolean;
+  allowMultipleBookingsPerDay?: boolean;
 }
 
 export interface AiBookingCustomerContext {
   clientSegment?: "HAS_ACTIVE_APPOINTMENT" | "CLUB_SUBSCRIBER" | "FREQUENT_FIXED_DAY" | "FREQUENT_FLEXIBLE" | "NEW_CLIENT";
   isNewCustomer?: boolean;
+  isBlocked?: boolean;
+  pendingBalanceCents?: number;
+  openChargesCount?: number;
+  loyaltyPoints?: number;
+  loyaltyAvailableRewards?: Array<{
+    id: string;
+    rewardName: string;
+    rewardType: string;
+  }>;
+  birthdayBenefit?: {
+    isBirthdayMonth: boolean;
+    isBirthdayWeek: boolean;
+    birthDate: string;
+  } | null;
   totalVisits?: number;
   registeredName: string | null;
   isSubscriber?: boolean;
@@ -205,6 +220,17 @@ export interface AiBookingToolExecutor {
     timezone: string;
     serviceDurationMinutes: number;
     slots: AiBookingAvailabilitySlot[];
+    blocked?: boolean | undefined;
+    code?: string | undefined;
+    error?: string | undefined;
+    fallbackAllProfessionals?: boolean | undefined;
+    blockedCollaborator?: {
+      collaboratorId: string;
+      name: string;
+      reason: string | null;
+      startsAt: string;
+      endsAt: string;
+    } | undefined;
   }>;
 
   listCustomerUpcomingAppointments(): Promise<{
@@ -218,6 +244,7 @@ export interface AiBookingToolExecutor {
     localDate?: string | undefined; // YYYY-MM-DD no fuso da empresa
     localTime?: string | undefined; // HH:MM no fuso da empresa
     clientName?: string | undefined;
+    dependentName?: string | undefined;
     notes?: string | undefined;
     isGuest?: boolean | undefined;
     payFullPrice?: boolean | undefined;

@@ -74,6 +74,11 @@ export const WhatsAppConversationsTable = pgTable(
       table.companyId,
       table.lastMessageAt,
     ),
+    // Índice composto para acelerar consultas ordenadas/filtradas por atualização no Inbox.
+    index("whatsapp_conversations_company_updated_at_idx").on(
+      table.companyId,
+      table.updatedAt,
+    ),
     check(
       "whatsapp_conversations_status_chk",
       sql`${table.status} IN ('OPEN', 'WAITING_CLIENT', 'CONVERTED', 'ARCHIVED')`,

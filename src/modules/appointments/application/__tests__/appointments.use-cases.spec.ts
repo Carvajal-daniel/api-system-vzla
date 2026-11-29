@@ -151,7 +151,7 @@ describe("Appointments & Availability Use Cases", () => {
     expect(reassigned.servicePriceInCentsSnapshot).toBe(created.servicePriceInCentsSnapshot);
   });
 
-  it("creates public appointment as PENDING with derived endsAt and immutable snapshots", async () => {
+  it("creates public appointment as CONFIRMED by default with derived endsAt and immutable snapshots", async () => {
     const startsAt = localDateTimeToUtc(2026, 11, 25, 9, 0, tzBrazil);
 
     const created = await createAppointment.executePublic({
@@ -164,7 +164,7 @@ describe("Appointments & Availability Use Cases", () => {
       now,
     });
 
-    expect(created.status).toBe("PENDING");
+    expect(created.status).toBe("CONFIRMED");
     expect(created.clientPhone).toBe("+5511987654321");
     expect(created.endsAt).toBe(
       localDateTimeToUtc(2026, 11, 25, 9, 30, tzBrazil).toISOString(),
@@ -430,13 +430,8 @@ describe("Appointments & Availability Use Cases", () => {
       }),
     ).rejects.toThrow(UnauthorizedSchedulingActionError);
 
-    // Transição válida PENDING -> CONFIRMED -> COMPLETED e bloqueio de transição terminal
-    const confirmed = await updateStatus.execute({
-      actor: collabA1,
-      appointmentId: created.id,
-      status: "CONFIRMED",
-    });
-    expect(confirmed.status).toBe("CONFIRMED");
+    // Agendamento nasce CONFIRMED por padrão; valida transição para COMPLETED e bloqueio antes do início
+    expect(rescheduled.status).toBe("CONFIRMED");
 
     await expect(updateStatus.execute({
       actor: collabA1,

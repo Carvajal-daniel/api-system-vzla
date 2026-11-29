@@ -21,6 +21,7 @@ export interface ClubSubscriberSnapshot {
   currentPeriodStart: Date | null;
   currentPeriodEnd: Date | null;
   gracePeriodDays: number;
+  allowMultipleBookingsPerDay?: boolean;
   paymentMethod?: "PIX" | "CREDIT_CARD" | null;
   paymentProvider?: string | null;
   priceCents?: number | null;

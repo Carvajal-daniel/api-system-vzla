@@ -10,6 +10,7 @@ import { appointmentBalance, CollectionsError, type Receipt, type Receivable } f
 import { hasOnlineOrderForAppointment } from "./online-order.js";
 import { listCommissionDeductions } from "./commission-deductions.js";
 import { FinancialDocumentTable, ReceiptTable } from "../schema/collections-schema.js";
+import { FinanceOrderPaymentTable, FinanceOrderTable } from "../schema/orders-schema.js";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type Query = typeof db | Transaction;
@@ -69,14 +70,126 @@ async function listForDocument(query: Query, companyId: string, documentId: stri
   return rows.map(asReceipt);
 }
 
+// Projeta pagamentos já quitados em comandas vinculadas (finance_orders) quando o agendamento
+// ainda não possui lançamentos diretos na tabela receipts, evitando saldo pendente fantasma.
+async function listOrderFallbackReceipts(
+  query: Query,
+  companyId: string,
+  appointmentIds: string[],
+): Promise<Map<string, Receipt[]>> {
+  const result = new Map<string, Receipt[]>();
+  if (!appointmentIds.length) return result;
+
+  const orders = await query
+    .select({
+      id: FinanceOrderTable.id,
+      appointmentId: FinanceOrderTable.appointmentId,
+      orderDate: FinanceOrderTable.orderDate,
+      paidCents: FinanceOrderTable.paidCents,
+      createdAt: FinanceOrderTable.createdAt,
+    })
+    .from(FinanceOrderTable)
+    .where(
+      and(
+        eq(FinanceOrderTable.companyId, companyId),
+        inArray(FinanceOrderTable.appointmentId, appointmentIds),
+      ),
+    );
+
+  const paidOrders = orders.filter((order) => order.appointmentId && order.paidCents > 0);
+  if (!paidOrders.length) return result;
+
+  const orderIds = paidOrders.map((order) => order.id);
+  const payments = await query
+    .select()
+    .from(FinanceOrderPaymentTable)
+    .where(
+      and(
+        eq(FinanceOrderPaymentTable.companyId, companyId),
+        inArray(FinanceOrderPaymentTable.orderId, orderIds),
+      ),
+    )
+    .orderBy(asc(FinanceOrderPaymentTable.paidAt), asc(FinanceOrderPaymentTable.id));
+
+  const paymentsByOrder = new Map<string, typeof payments>();
+  for (const payment of payments) {
+    const list = paymentsByOrder.get(payment.orderId) ?? [];
+    list.push(payment);
+    paymentsByOrder.set(payment.orderId, list);
+  }
+
+  for (const order of paidOrders) {
+    const appointmentId = order.appointmentId!;
+    const orderPayments = paymentsByOrder.get(order.id) ?? [];
+    const list = result.get(appointmentId) ?? [];
+    if (orderPayments.length > 0) {
+      orderPayments.forEach((payment, index) => {
+        list.push({
+          id: payment.id,
+          amountInCents: payment.amountCents,
+          method: payment.method,
+          effectiveOn: order.orderDate,
+          recordedAt: payment.paidAt,
+          recordedBy: order.id,
+          requestKey: order.id,
+          position: index,
+          reversesReceiptId: null,
+          reason: null,
+        });
+      });
+    } else {
+      list.push({
+        id: order.id,
+        amountInCents: order.paidCents,
+        method: "OTHER",
+        effectiveOn: order.orderDate,
+        recordedAt: order.createdAt,
+        recordedBy: order.id,
+        requestKey: order.id,
+        position: 0,
+        reversesReceiptId: null,
+        reason: null,
+      });
+    }
+    result.set(appointmentId, list);
+  }
+
+  return result;
+}
+
+function mergeReceiptsWithOrderFallback(
+  directReceipts: Receipt[],
+  orderReceipts: Receipt[],
+  netInCents: number,
+): Receipt[] {
+  if (directReceipts.length > 0 || orderReceipts.length === 0 || netInCents <= 0) {
+    return directReceipts;
+  }
+  // Limita o valor projetado da comanda ao líquido do serviço para que o saldo do agendamento nunca fique negativo.
+  let remaining = netInCents;
+  const capped: Receipt[] = [];
+  for (const item of orderReceipts) {
+    if (remaining <= 0) break;
+    const applied = Math.min(item.amountInCents, remaining);
+    if (applied > 0) {
+      capped.push({ ...item, amountInCents: applied });
+      remaining -= applied;
+    }
+  }
+  return capped;
+}
+
 export class DrizzleCollectionsRepository implements CollectionsRepository {
   async listAppointmentBalances(companyId: string, ids: string[]) {
     return db.transaction(async (tx) => {
       const appointments = await getAppointments(tx, companyId, ids);
       const documentIds = appointments.flatMap(({ document }) => document ? [document.id] : []);
-      const receipts = documentIds.length ? await tx.select().from(ReceiptTable).where(and(
-        eq(ReceiptTable.companyId, companyId), inArray(ReceiptTable.documentId, documentIds),
-      )) : [];
+      const [receipts, orderFallbackByAppointment] = await Promise.all([
+        documentIds.length ? tx.select().from(ReceiptTable).where(and(
+          eq(ReceiptTable.companyId, companyId), inArray(ReceiptTable.documentId, documentIds),
+        )) : Promise.resolve([]),
+        listOrderFallbackReceipts(tx, companyId, appointments.map((row) => row.id)),
+      ]);
       const byDocument = new Map<string, Receipt[]>();
       for (const row of receipts) {
         const list = byDocument.get(row.documentId) ?? [];
@@ -84,7 +197,14 @@ export class DrizzleCollectionsRepository implements CollectionsRepository {
         byDocument.set(row.documentId, list);
       }
       return appointments.map((row) => {
-        const balance = appointmentBalance(toReceivable(row), byDocument.get(row.document?.id ?? "") ?? []);
+        const receivable = toReceivable(row);
+        const directReceipts = byDocument.get(row.document?.id ?? "") ?? [];
+        const effectiveReceipts = mergeReceiptsWithOrderFallback(
+          directReceipts,
+          orderFallbackByAppointment.get(row.id) ?? [],
+          receivable.netInCents,
+        );
+        const balance = appointmentBalance(receivable, effectiveReceipts);
         const methods = [...new Set(balance.receipts.filter((receipt) => receipt.refundableInCents > 0).map((receipt) => receipt.method))];
         return { appointmentId: row.id, currency: balance.currency, netInCents: balance.netInCents,
           collectedInCents: balance.collectedInCents, openInCents: balance.openInCents, canCollect: balance.canCollect, methods };
@@ -96,7 +216,17 @@ export class DrizzleCollectionsRepository implements CollectionsRepository {
     return db.transaction(async (tx) => {
       const [row] = await getAppointments(tx, companyId, [appointmentId]);
       if (!row) throw notFound();
-      return { receivable: toReceivable(row), receipts: await listForDocument(tx, companyId, row.document?.id) };
+      const receivable = toReceivable(row);
+      const [directReceipts, orderFallbackMap] = await Promise.all([
+        listForDocument(tx, companyId, row.document?.id),
+        listOrderFallbackReceipts(tx, companyId, [appointmentId]),
+      ]);
+      const receipts = mergeReceiptsWithOrderFallback(
+        directReceipts,
+        orderFallbackMap.get(appointmentId) ?? [],
+        receivable.netInCents,
+      );
+      return { receivable, receipts };
     }, { isolationLevel: "repeatable read", accessMode: "read only" });
   }
 
@@ -131,7 +261,15 @@ export class DrizzleCollectionsRepository implements CollectionsRepository {
       const [row] = await getAppointments(tx, companyId, [appointmentId]);
       if (!row) throw notFound();
       const receivable = toReceivable(row);
-      const receipts = await listForDocument(tx, companyId, row.document?.id);
+      const directReceipts = await listForDocument(tx, companyId, row.document?.id);
+      const orderFallbackMap = "appointmentId" in target
+        ? await listOrderFallbackReceipts(tx, companyId, [appointmentId])
+        : new Map<string, Receipt[]>();
+      const receipts = mergeReceiptsWithOrderFallback(
+        directReceipts,
+        orderFallbackMap.get(appointmentId) ?? [],
+        receivable.netInCents,
+      );
 
       async function ensureDocument() {
         if (row!.document) return row!.document.id;
@@ -157,7 +295,8 @@ export class DrizzleCollectionsRepository implements CollectionsRepository {
           return rows.map(({ row, appointmentId }) => ({ ...asReceipt(row), appointmentId }));
         },
         async addReceipts(items) {
-          if (items.some((item) => !item.reversesReceiptId)) {
+          const positivePayments = items.filter((item) => !item.reversesReceiptId);
+          if (positivePayments.length > 0) {
             const [online] = await tx.select({ exists: hasOnlineOrderForAppointment(companyId, appointmentId, true) })
               .from(AppointmentTable).where(eq(AppointmentTable.id, appointmentId));
             if (online?.exists) throw new CollectionsError("CONFLICT", "FINANCE_APPOINTMENT_ONLINE_ORDER");
@@ -166,6 +305,51 @@ export class DrizzleCollectionsRepository implements CollectionsRepository {
           const rows = await tx.insert(ReceiptTable).values(
             items.map((item) => ({ ...item, companyId, documentId })),
           ).returning();
+
+          // Sincroniza comanda vinculada que eventualmente foi salva sem quitação total.
+          if (positivePayments.length > 0) {
+            const [linkedOrder] = await tx
+              .select({
+                id: FinanceOrderTable.id,
+                totalCents: FinanceOrderTable.totalCents,
+                paidCents: FinanceOrderTable.paidCents,
+              })
+              .from(FinanceOrderTable)
+              .where(
+                and(
+                  eq(FinanceOrderTable.companyId, companyId),
+                  eq(FinanceOrderTable.appointmentId, appointmentId),
+                ),
+              )
+              .limit(1);
+
+            if (linkedOrder && linkedOrder.paidCents < linkedOrder.totalCents) {
+              const addedCents = positivePayments.reduce((sum, item) => sum + item.amountInCents, 0);
+              const nextPaidCents = Math.min(linkedOrder.totalCents, linkedOrder.paidCents + addedCents);
+              await tx.insert(FinanceOrderPaymentTable).values(
+                positivePayments.map((item) => ({
+                  companyId,
+                  orderId: linkedOrder.id,
+                  method: item.method,
+                  amountCents: item.amountInCents,
+                })),
+              );
+              await tx
+                .update(FinanceOrderTable)
+                .set({
+                  paidCents: nextPaidCents,
+                  status: nextPaidCents >= linkedOrder.totalCents ? "CLOSED" : "OPEN",
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(FinanceOrderTable.companyId, companyId),
+                    eq(FinanceOrderTable.id, linkedOrder.id),
+                  ),
+                );
+            }
+          }
+
           return rows.map(asReceipt);
         },
         async markCommissionPaid(actorId) {

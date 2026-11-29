@@ -198,6 +198,14 @@ export const getMeOpenApiSchema = {
                 }, required: ["start", "end"] } },
               },
             } },
+            planKey: { type: "string", enum: ["STARTER", "PRO", "SCALE"] },
+            entitlements: {
+              type: "object",
+              properties: {
+                autoProfessionalAbsenceNotification: { type: "boolean" },
+              },
+              required: ["autoProfessionalAbsenceNotification"],
+            },
           },
           required: ["id", "companyName", "timezone", "isActive"],
         },

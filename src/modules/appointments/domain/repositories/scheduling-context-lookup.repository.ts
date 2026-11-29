@@ -67,4 +67,10 @@ export interface SchedulingContextLookupRepository {
     collaboratorId: string,
     dayOfWeek: number,
   ): Promise<DailyWorkScheduleData | null>;
+
+  // Verifica se o cliente está bloqueado para novos agendamentos na tabela `clients` (tag "blocked").
+  isClientBlockedByPhone?(
+    companyId: string,
+    clientPhone: string,
+  ): Promise<boolean>;
 }

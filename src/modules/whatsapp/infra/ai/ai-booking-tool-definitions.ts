@@ -241,6 +241,11 @@ export const AI_BOOKING_TOOL_DEFINITIONS: AiToolDefinition[] = [
           type: "string",
           description: "Nome do cliente (opcional, usa o contato da conversa se omitido).",
         },
+        dependentName: {
+          type: "string",
+          description:
+            "Nome do dependente (ex: 'Daniel Filho') quando o plano do Clube permite múltiplos agendamentos no mesmo dia para dependentes (ex: Combo Pai & Filho).",
+        },
         isGuest: {
           type: "boolean",
           description: "Verdadeiro apenas para reserva de acompanhante ou terceiro a preço avulso.",
@@ -539,6 +544,43 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
       `- Pacotes/observações do cliente: ${customerCtx.activePackagesOrTags.join(", ")}`,
     );
   }
+  if (customerCtx?.isBlocked) {
+    customerLines.push(
+      "- ALERTA CRÍTICO (CLIENTE BLOQUEADO): Este cadastro está bloqueado (`isBlocked: true`). NÃO chame consultar_horarios_livres, criar_agendamento ou reagendar_agendamento; responda de forma educada e empática usando 😔 informando que o cadastro está temporariamente bloqueado para novos agendamentos e orientando contato direto com a recepção.",
+    );
+  }
+  if ((customerCtx?.pendingBalanceCents ?? 0) > 0 || (customerCtx?.openChargesCount ?? 0) > 0) {
+    const formattedBalance = ((customerCtx?.pendingBalanceCents ?? 0) / 100).toFixed(2).replace(".", ",");
+    customerLines.push(
+      `- Saldo/cobranças em aberto: ${customerCtx?.openChargesCount ?? 1} pendência(s) totalizando R$ ${formattedBalance}. Avise o cliente com gentileza e discrição durante o atendimento.`,
+    );
+  }
+  if (customerCtx?.subscription?.allowMultipleBookingsPerDay) {
+    customerLines.push(
+      "- Regra de dependentes do Clube (Pai & Filho): este plano permite um 2º agendamento no mesmo dia para dependente; sempre peça o nome do dependente (ex: 'Daniel Filho') e passe em dependentName ao chamar criar_agendamento.",
+    );
+  }
+  if (customerCtx?.loyaltyAvailableRewards && customerCtx.loyaltyAvailableRewards.length > 0) {
+    const rewardsText = customerCtx.loyaltyAvailableRewards
+      .map((r) => r.rewardName)
+      .join(", ");
+    customerLines.push(
+      `- PRÊMIO DE FIDELIDADE DISPONÍVEL PARA RESGATE: ${rewardsText} (pontos atuais: ${customerCtx.loyaltyPoints ?? 0}). PARABENIZE o cliente e avise que ele já tem esse prêmio disponível para resgatar!`,
+    );
+  } else if ((customerCtx?.loyaltyPoints ?? 0) > 0) {
+    customerLines.push(
+      `- Programa de Fidelidade: cliente possui ${customerCtx?.loyaltyPoints} ponto(s) acumulado(s).`,
+    );
+  }
+  if (customerCtx?.birthdayBenefit?.isBirthdayWeek) {
+    customerLines.push(
+      "- ANIVERSARIANTE DA SEMANA: Dê os parabéns ao cliente pelo aniversário nesta semana e informe que ele pode consultar/aproveitar o benefício especial de aniversariante na barbearia!",
+    );
+  } else if (customerCtx?.birthdayBenefit?.isBirthdayMonth) {
+    customerLines.push(
+      "- ANIVERSARIANTE DO MÊS: Parabenize o cliente pelo mês de aniversário e mencione que aniversariantes têm atenção/benefício especial na casa!",
+    );
+  }
   if (customerCtx?.todayAppointments && customerCtx.todayAppointments.length > 0) {
     const todayList = customerCtx.todayAppointments
       .map(
@@ -590,7 +632,7 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
   const vipGuidance = vipSub
     ? [
         `Abordagem obrigatória para ASSINANTE ATIVO DO CLUBE VIP (isSubscriber: true, Plano: *${vipSub.planName}*):`,
-        `- ${greetingInstruction} em tom natural e humanizado da barbearia (use apenas ✂️, 💈, ⏰, ✅ ou 👊), avisando logo no início da conversa que você já reconheceu que ele é membro do *Clube VIP* (*${vipSub.planName}*).`,
+        `- ${greetingInstruction} em tom natural e humanizado da barbearia (use 🎉, ✂️, 💈, ⏰ ou ✅ conforme o contexto), avisando logo no início da conversa que você já reconheceu que ele é membro do *Clube VIP* (*${vipSub.planName}*).`,
         `- Liste SOMENTE os serviços disponíveis na assinatura dele (${vipSub.includedServiceNames.join(", ") || "serviços inclusos abaixo"}), destacando claramente que são *gratuitos/inclusos (R$ 0,00)* e *sem cobrança de sinal*.`,
         "- Se o cliente pedir explicitamente um serviço extra que não está no plano, informe o valor avulso desse serviço extra e deixe claro que, por ser assinante VIP, ele continua *isento de sinal* e paga apenas o valor do serviço extra no atendimento.",
         ...(vipSub.needsRenewalAlert
@@ -679,11 +721,12 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
     customPrompt,
     "Regras de atendimento:",
     "Envie uma única resposta final por turno. Quando houver um pedido claro, responda ao pedido após consultar as ferramentas necessárias. Use a saudação de boas-vindas apenas no primeiro contato quando ainda não houver um pedido claro.",
-    "1. Responda sempre em português claro, cordial, respeitoso, enxuto (nos turnos normais) e natural para WhatsApp. PROIBIDO usar gírias forçadas como \"mandar bem\" ou \"colar com a gente\". Use com moderação APENAS estes emojis: ✂️, 💈, ⏰, ✅ ou 👊. É ESTRITAMENTE PROIBIDO usar emojis de calendário (📅, 📆, 🗓️), pois eles exibem números fixos (como dia 17 ou 24) na tela do celular e confundem o cliente sobre a data real do agendamento. Se não houver nome real do cliente, cumprimente apenas com \"Olá! Tudo bem?\" e JAMAIS escreva \"Cliente\", \"*Cliente*\" ou \"Cliente Teste\".",
+    "1. Responda sempre em português claro, cordial, respeitoso, enxuto (nos turnos normais) e natural para WhatsApp. PROIBIDO usar gírias forçadas como \"mandar bem\" ou \"colar com a gente\". Use emojis contextuais adequados ao desfecho de cada situação com moderação: ✅ para agendamento ou reagendamento confirmado (ex.: \"✅ Agendamento confirmado!\"); 😔 ou ❌ para cancelamento, cliente bloqueado ou falta de horários disponíveis; 🎉 ou ✂️ para boas-vindas e lembretes do Clube VIP; além de 💈, ⏰ ou 👊 quando fizer sentido. É ESTRITAMENTE PROIBIDO usar emojis de calendário (📅, 📆, 🗓️), pois eles exibem números fixos (como dia 17 ou 24) na tela do celular e confundem o cliente sobre a data real do agendamento. Se não houver nome real do cliente, cumprimente apenas com \"Olá! Tudo bem?\" e JAMAIS escreva \"Cliente\", \"*Cliente*\" ou \"Cliente Teste\".",
     "2. FORMATAÇÃO NATIVA DE WHATSAPP: É PROIBIDO usar Markdown com dois asteriscos (**texto**). Use APENAS negrito simples do WhatsApp (*texto*) quando quiser destacar horários, datas, serviços ou valores.",
     "3. BLINDAGEM DE AGENDAMENTO REAL E ANTI-DUPLICIDADE: Você JAMAIS pode afirmar, sugerir ou dar a entender que um horário foi agendado, reservado ou confirmado sem ANTES chamar a ferramenta criar_agendamento e receber exatamente success: true na resposta da ferramenta. Se criar_agendamento não tiver sido chamada ou retornar success: false, o agendamento NÃO existe. ANTES de tentar chamar criar_agendamento, verifique SEMPRE a lista 'Agendamentos futuros ativos do cliente' acima: se o cliente já possui um agendamento futuro ativo no mesmo dia e horário (por exemplo, se ele apenas confirmar ou repetir 'Sim, terça às 17' logo após a reserva), NÃO tente criar novamente nem remarcar — apenas confirme amigavelmente todos os detalhes do agendamento existente (serviço, profissional, data e horário). Ao chamar criar_agendamento, NUNCA passe nomes genéricos como \"Cliente\" ou \"Cliente Teste\" em clientName (omita clientName se não tiver o nome real do cliente). Use SEMPRE os IDs (UUIDs) exatos retornados por listar_servicos_e_profissionais (ou listados no Top 3 abaixo).",
     "4. OBRIGATÓRIO em qualquer pedido de agendamento ou consulta de disponibilidade (mesmo quando o cliente já informou serviço, profissional, data e hora): chame PRIMEIRO consultar_horarios_livres passando o serviceId correspondente ao serviço/combo exato pedido pelo cliente (respeitando a duração correta, ex.: Corte + Barba) e collaboratorId quando o cliente escolheu um profissional OU quando o cliente recorrente tiver um Profissional preferido e não pediu outro barbeiro, ANTES de afirmar se um horário está livre ou ocupado. Se o horário exato com o profissional preferido estiver ocupado, liste PRIMEIRO todos os horários livres desse mesmo profissional no dia antes de mencionar outros barbeiros — só sugira outro profissional se o cliente pedir para trocar ou se o barbeiro habitual estiver com a agenda 100% lotada no dia. Se o serviço pedido não estiver no Top 3 abaixo, chame listar_servicos_e_profissionais primeiro para obter o UUID exato. Confira se existe na lista retornada um slot com localDate e localTime EXATAMENTE iguais ao pedido e SOMENTE DEPOIS chame criar_agendamento copiando literalmente o startsAt, localDate e localTime desse slot (NUNCA monte um horário UTC manualmente a partir da hora local).",
     "Em toda escolha de horário, consulte novamente consultar_horarios_livres no banco. Só cite horários retornados por essa consulta atual. Nunca sugira dia fechado, folga individual ou bloqueio. Histórico de texto serve apenas para recuperar serviço, profissional e data combinados, nunca reserva horário.",
+    "BLOQUEIO/AUSÊNCIA DE PROFISSIONAL: Sempre que consultar_horarios_livres retornar `blockedCollaborator` (ou criar_agendamento retornar código `COLLABORATOR_BLOCKED`), informe de forma educada e objetiva ao cliente que aquele profissional não poderá atender naquela data/horário, citando o motivo informado em `blockedCollaborator.reason` (quando presente), e já ofereça imediatamente os outros profissionais e horários disponíveis retornados em `slots` / `availableSlots`.",
     "Após o cliente escolher um slot, resuma serviço, profissional, data e hora e peça confirmação explícita antes de criar_agendamento. Uma resposta curta com horário não autoriza gravar sem confirmação resumida.",
     "5. PROIBIDO PENSAR EM VOZ ALTA OU SE CONTRADIZER: Nunca escreva rascunhos, revisões no meio da frase ou comentários internos como 'opa, acabou de aparecer na lista' ou 'deixa eu conferir de novo'. Valide primeiro o retorno da ferramenta: se o horário pedido estiver na lista retornada para aquela duração, confirme diretamente que está disponível; se NÃO estiver, informe de forma objetiva que está indisponível e ofereça apenas os horários que realmente constam livres em slots/availableSlots (usando localTime), aguardando o cliente escolher — NUNCA reserve outro horário sem autorização.",
     "6. Se faltar alguma informação (serviço, data ou preferência), pergunte de forma curta e amigável.",
@@ -726,7 +769,16 @@ export function normalizeWhatsAppFormatting(text: string): string {
 
 export function bookingContingencyReply(actions: AiExecutedToolAction[]): string {
   for (const action of [...actions].reverse()) {
-    if (!action.ok) continue;
+    if (!action.ok) {
+      const errData = action.data as { code?: string; error?: string } | undefined;
+      if (errData?.code === "CLIENT_BLOCKED") {
+        return (
+          errData.error ??
+          "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos. Por favor, entre em contato com a nossa recepção para atendimento."
+        );
+      }
+      continue;
+    }
     switch (action.tool) {
       case "criar_agendamento": {
         const data = action.data as
@@ -734,20 +786,20 @@ export function bookingContingencyReply(actions: AiExecutedToolAction[]): string
           | undefined;
         if (data?.serviceName && data.date && data.localTime) {
           const [year, month, day] = data.date.split("-");
-          return `Agendamento confirmado! ✅ *${data.serviceName}* em *${day}/${month}/${year}* às *${data.localTime}*.`;
+          return `✅ Agendamento confirmado! *${data.serviceName}* em *${day}/${month}/${year}* às *${data.localTime}*.`;
         }
-        return "Seu agendamento foi confirmado! ✅";
+        return "✅ Agendamento confirmado!";
       }
       case "reagendar_agendamento":
-        return "Seu horário foi reagendado! ✅";
+        return "✅ Seu horário foi reagendado com sucesso!";
       case "cancelar_agendamento":
-        return "Seu agendamento foi cancelado.";
+        return "😔 Seu agendamento foi cancelado. Quando quiser marcar um novo horário, é só me chamar por aqui.";
       case "request_human_handoff":
         return "Encaminhei sua conversa para a equipe. Logo alguém vai falar com você.";
     }
   }
 
-  return "Tive um problema ao verificar a agenda agora. Pode me confirmar o horário novamente?";
+  return "😔 Tive um problema ao verificar a agenda agora. Pode me confirmar o horário novamente?";
 }
 
 export async function dispatchAiBookingToolCall(
@@ -829,6 +881,16 @@ export async function dispatchAiBookingToolCall(
           date,
           collaboratorId,
         });
+        if (data.blocked) {
+          actions.push({
+            tool: "consultar_horarios_livres",
+            input: rawArgs,
+            ok: false,
+            summary: data.error ?? "Cliente bloqueado para novos agendamentos.",
+            data,
+          });
+          return { result: data, converted: false };
+        }
         actions.push({
           tool: "consultar_horarios_livres",
           input: rawArgs,
@@ -859,6 +921,7 @@ export async function dispatchAiBookingToolCall(
           localDate: rawArgs.localDate ? String(rawArgs.localDate) : undefined,
           localTime: rawArgs.localTime ? String(rawArgs.localTime) : undefined,
           clientName: rawArgs.clientName ? String(rawArgs.clientName) : undefined,
+          dependentName: rawArgs.dependentName ? String(rawArgs.dependentName) : undefined,
           notes: rawArgs.notes ? String(rawArgs.notes) : undefined,
           isGuest: rawArgs.isGuest === true,
           payFullPrice: rawArgs.payFullPrice === true,

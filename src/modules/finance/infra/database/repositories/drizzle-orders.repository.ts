@@ -56,10 +56,15 @@ export class DrizzleOrdersRepository implements OrdersRepository {
         throw new CollectionsError("NOT_FOUND", "COMPANY_NOT_FOUND");
       }
 
-      // Bloqueia criação de comanda duplicada para agendamento já pago ou já vinculado a comanda fechada
+      // Bloqueia criação de comanda duplicada para agendamento já pago ou já vinculado a comanda fechada e quitada
       if (draft.appointmentId) {
         const [closedOrder] = await tx
-          .select({ id: FinanceOrderTable.id, status: FinanceOrderTable.status })
+          .select({
+            id: FinanceOrderTable.id,
+            status: FinanceOrderTable.status,
+            totalCents: FinanceOrderTable.totalCents,
+            paidCents: FinanceOrderTable.paidCents,
+          })
           .from(FinanceOrderTable)
           .where(
             and(
@@ -71,6 +76,44 @@ export class DrizzleOrdersRepository implements OrdersRepository {
           .limit(1);
 
         if (closedOrder) {
+          const isFullyPaid =
+            closedOrder.totalCents <= 0 || closedOrder.paidCents >= closedOrder.totalCents;
+          if (isFullyPaid) {
+            throw new CollectionsError("CONFLICT", "FINANCE_ORDER_ALREADY_CLOSED");
+          }
+
+          // Permite quitar uma comanda previamente fechada sem pagamento integral em vez de travar o recebimento.
+          if (draft.payments.length > 0) {
+            const addedPaidCents = draft.payments.reduce(
+              (sum, payment) => sum + payment.amountCents,
+              0,
+            );
+            const nextPaidCents = Math.min(MAX_INT, closedOrder.paidCents + addedPaidCents);
+            await tx.insert(FinanceOrderPaymentTable).values(
+              draft.payments.map((payment) => ({
+                companyId,
+                orderId: closedOrder.id,
+                method: payment.method,
+                amountCents: payment.amountCents,
+              })),
+            );
+            await tx
+              .update(FinanceOrderTable)
+              .set({
+                paidCents: nextPaidCents,
+                status: nextPaidCents >= closedOrder.totalCents ? "CLOSED" : "OPEN",
+                ...(draft.notes ? { notes: draft.notes } : {}),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(FinanceOrderTable.companyId, companyId),
+                  eq(FinanceOrderTable.id, closedOrder.id),
+                ),
+              );
+            return closedOrder.id;
+          }
+
           throw new CollectionsError("CONFLICT", "FINANCE_ORDER_ALREADY_CLOSED");
         }
 

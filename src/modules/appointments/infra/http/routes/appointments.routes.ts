@@ -45,6 +45,7 @@ export async function appointmentsRoutes(
             startsAt: { type: "string", format: "date-time" },
             endsAt: { type: "string", format: "date-time" },
             reason: { type: "string", maxLength: 500, nullable: true },
+            notifyClientsViaWhatsApp: { type: "boolean" },
           },
         },
         response: {
@@ -127,6 +128,7 @@ export async function appointmentsRoutes(
             startsAt: { type: "string", format: "date-time" },
             endsAt: { type: "string", format: "date-time" },
             reason: { type: "string", maxLength: 500, nullable: true },
+            notifyClientsViaWhatsApp: { type: "boolean" },
           },
         },
         response: {

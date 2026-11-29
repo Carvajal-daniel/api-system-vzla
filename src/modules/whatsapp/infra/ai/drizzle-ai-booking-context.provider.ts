@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, sql } from "drizzle-orm";
 import type { ActorContext } from "../../../../shared/auth/actor-context.js";
 import { db } from "../../../../shared/database/database.js";
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
@@ -20,6 +20,12 @@ import { AppointmentTable } from "../../../appointments/infra/database/schema/ap
 import { ScheduleBlockTable } from "../../../appointments/infra/database/schema/schedule-blocks-schema.js";
 import { WorkScheduleTable } from "../../../work-schedules/infra/database/schema/work-schedules-schema.js";
 import { ClientTable } from "../../../clients/infra/database/schema/clients-schema.js";
+import { FinanceOrderTable } from "../../../finance/infra/database/schema/orders-schema.js";
+import {
+  LoyaltyBalancesTable,
+  LoyaltyRewardsTable,
+} from "../../../loyalty/infra/database/schema/loyalty-schema.js";
+import { PaymentChargeTable } from "../../../payments/infra/database/schema/payments-schema.js";
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
@@ -495,6 +501,7 @@ export class DrizzleAiBookingContextProvider
             id: ClientTable.id,
             name: ClientTable.name,
             tags: ClientTable.tags,
+            birthDate: ClientTable.birthDate,
           })
           .from(ClientTable)
           .where(
@@ -597,15 +604,124 @@ export class DrizzleAiBookingContextProvider
     );
 
     const tagSet = new Set<string>();
+    let isBlocked = false;
+    let birthDate: string | null = null;
     for (const row of clientRows) {
+      if (!birthDate && row.birthDate) {
+        birthDate = row.birthDate;
+      }
       for (const tag of row.tags ?? []) {
         const cleaned = tag.trim();
-        if (cleaned.length > 0 && cleaned.toLowerCase() !== "whatsapp") {
+        const lower = cleaned.toLowerCase();
+        if (lower === "blocked") {
+          isBlocked = true;
+          continue;
+        }
+        if (cleaned.length > 0 && lower !== "whatsapp") {
           tagSet.add(cleaned);
         }
       }
     }
     const activePackagesOrTags = Array.from(tagSet);
+
+    // Perfil 360º: consulta em paralelo pendências financeiras, fidelidade (pontos + prêmios EARNED) e aniversário.
+    const clientIds = clientRows.map((row) => row.id);
+    let pendingBalanceCents = 0;
+    let openChargesCount = 0;
+    let loyaltyPoints = 0;
+    let loyaltyAvailableRewards: Array<{ id: string; rewardName: string; rewardType: string }> = [];
+
+    if (clientIds.length > 0) {
+      const [openOrders, pendingCharges, loyaltyBalances, earnedRewards] = await Promise.all([
+        db
+          .select({
+            totalCents: FinanceOrderTable.totalCents,
+            paidCents: FinanceOrderTable.paidCents,
+          })
+          .from(FinanceOrderTable)
+          .where(
+            and(
+              eq(FinanceOrderTable.companyId, params.companyId),
+              buildFlexiblePhoneMatch(FinanceOrderTable.clientPhone, params.customerPhone),
+              eq(FinanceOrderTable.status, "OPEN"),
+            ),
+          )
+          .limit(20),
+        db
+          .select({
+            amountCents: PaymentChargeTable.amountCents,
+          })
+          .from(PaymentChargeTable)
+          .where(
+            and(
+              eq(PaymentChargeTable.companyId, params.companyId),
+              inArray(PaymentChargeTable.clientId, clientIds),
+              eq(PaymentChargeTable.status, "PENDING"),
+            ),
+          )
+          .limit(20),
+        db
+          .select({
+            currentPoints: LoyaltyBalancesTable.currentPoints,
+          })
+          .from(LoyaltyBalancesTable)
+          .where(
+            and(
+              eq(LoyaltyBalancesTable.companyId, params.companyId),
+              inArray(LoyaltyBalancesTable.clientId, clientIds),
+            ),
+          ),
+        db
+          .select({
+            id: LoyaltyRewardsTable.id,
+            rewardName: LoyaltyRewardsTable.rewardName,
+            rewardType: LoyaltyRewardsTable.rewardType,
+          })
+          .from(LoyaltyRewardsTable)
+          .where(
+            and(
+              eq(LoyaltyRewardsTable.companyId, params.companyId),
+              inArray(LoyaltyRewardsTable.clientId, clientIds),
+              eq(LoyaltyRewardsTable.status, "EARNED"),
+            ),
+          )
+          .limit(10),
+      ]);
+
+      const orderBalance = openOrders.reduce(
+        (sum, order) => sum + Math.max(0, order.totalCents - order.paidCents),
+        0,
+      );
+      const chargeBalance = pendingCharges.reduce((sum, c) => sum + c.amountCents, 0);
+      pendingBalanceCents = Math.max(orderBalance, chargeBalance);
+      openChargesCount =
+        openOrders.filter((order) => order.totalCents > order.paidCents).length +
+        pendingCharges.length;
+      loyaltyPoints = loyaltyBalances.reduce((sum, b) => sum + (b.currentPoints ?? 0), 0);
+      loyaltyAvailableRewards = earnedRewards.map((r) => ({
+        id: r.id,
+        rewardName: r.rewardName,
+        rewardType: r.rewardType,
+      }));
+    }
+
+    let birthdayBenefit: AiBookingCustomerContext["birthdayBenefit"] = null;
+    if (birthDate) {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthDate);
+      if (match) {
+        const bMonth = Number(match[2]);
+        const bDay = Number(match[3]);
+        const nowLocal = getLocalDateTimeParts(params.now, params.timezone);
+        const isBirthdayMonth = bMonth === nowLocal.month;
+        const todayUtc = Date.UTC(nowLocal.year, nowLocal.month - 1, nowLocal.day);
+        const birthdayThisYearUtc = Date.UTC(nowLocal.year, bMonth - 1, bDay);
+        const diffDays = Math.abs(Math.round((birthdayThisYearUtc - todayUtc) / 86_400_000));
+        const isBirthdayWeek = diffDays <= 3;
+        if (isBirthdayMonth || isBirthdayWeek) {
+          birthdayBenefit = { isBirthdayMonth, isBirthdayWeek, birthDate };
+        }
+      }
+    }
 
     const activeSub = isActiveClubSubscriber(clubSubscription, params.now);
     const renewalAlert = evaluateSubscriptionRenewalAlert(clubSubscription, params.now, 5);
@@ -625,6 +741,12 @@ export class DrizzleAiBookingContextProvider
     return {
       clientSegment,
       isNewCustomer: !activeSub && historySummary.isNewCustomer,
+      isBlocked,
+      pendingBalanceCents,
+      openChargesCount,
+      loyaltyPoints,
+      loyaltyAvailableRewards,
+      birthdayBenefit,
       isSubscriber: activeSub,
       subscription:
         activeSub && clubSubscription
@@ -646,6 +768,7 @@ export class DrizzleAiBookingContextProvider
               daysUntilRenewal: renewalAlert.daysUntilRenewal,
               inGracePeriod: renewalAlert.inGracePeriod,
               needsRenewalAlert: renewalAlert.needsRenewalAlert,
+              allowMultipleBookingsPerDay: clubSubscription.allowMultipleBookingsPerDay ?? false,
             }
           : null,
       totalVisits: historySummary.totalVisits,
@@ -888,6 +1011,20 @@ export class DrizzleAiBookingContextProvider
       },
 
       checkAvailability: async ({ serviceId, date, collaboratorId }) => {
+        // Trava real antes mesmo de listar horários: clientes bloqueados não consultam vagas via IA.
+        if (normalizedCustomerContext.isBlocked) {
+          return {
+            date,
+            timezone: companyRow.timezone,
+            serviceDurationMinutes: 0,
+            slots: [],
+            blocked: true,
+            code: "CLIENT_BLOCKED",
+            error:
+              "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos. Por favor, entre em contato com a nossa recepção para atendimento.",
+          };
+        }
+
         const normalizedCollaboratorId = collaboratorId?.trim() || undefined;
         let result = await this.getAvailabilityUseCase.execute({
           companyId,
@@ -898,8 +1035,65 @@ export class DrizzleAiBookingContextProvider
           actorSource: "WHATSAPP_AI",
         });
 
+        // Verifica se o profissional solicitado possui bloqueio ativo na data pedida para informar o motivo ao cliente.
+        let blockedCollaborator:
+          | {
+              collaboratorId: string;
+              name: string;
+              reason: string | null;
+              startsAt: string;
+              endsAt: string;
+            }
+          | undefined;
+
+        if (normalizedCollaboratorId) {
+          const [year, month, day] = date.split("-").map(Number);
+          if (year && month && day) {
+            const dayStartUtc = localDateTimeToUtc(year, month, day, 0, 0, companyRow.timezone);
+            const dayEndUtc = new Date(dayStartUtc.getTime() + 24 * 60 * 60 * 1000);
+            const [activeBlock] = await db
+              .select({
+                startsAt: ScheduleBlockTable.startsAt,
+                endsAt: ScheduleBlockTable.endsAt,
+                reason: ScheduleBlockTable.reason,
+              })
+              .from(ScheduleBlockTable)
+              .where(
+                and(
+                  eq(ScheduleBlockTable.companyId, companyId),
+                  eq(ScheduleBlockTable.collaboratorId, normalizedCollaboratorId),
+                  lt(ScheduleBlockTable.startsAt, dayEndUtc),
+                  gt(ScheduleBlockTable.endsAt, dayStartUtc),
+                ),
+              )
+              .orderBy(asc(ScheduleBlockTable.startsAt))
+              .limit(1);
+
+            if (activeBlock) {
+              const [collabRow] = await db
+                .select({ name: CollaboratorTable.name })
+                .from(CollaboratorTable)
+                .where(
+                  and(
+                    eq(CollaboratorTable.companyId, companyId),
+                    eq(CollaboratorTable.id, normalizedCollaboratorId),
+                  ),
+                )
+                .limit(1);
+
+              blockedCollaborator = {
+                collaboratorId: normalizedCollaboratorId,
+                name: collabRow?.name ?? "Profissional",
+                reason: activeBlock.reason?.trim() || null,
+                startsAt: activeBlock.startsAt.toISOString(),
+                endsAt: activeBlock.endsAt.toISOString(),
+              };
+            }
+          }
+        }
+
         let fallbackAllProfessionals = false;
-        // Se o profissional específico não tiver vaga no dia, consulta automaticamente toda a equipe.
+        // Se o profissional específico não tiver vaga no dia (incluindo por bloqueio), consulta automaticamente toda a equipe.
         if (result.slots.length === 0 && normalizedCollaboratorId) {
           const allProsResult = await this.getAvailabilityUseCase.execute({
             companyId,
@@ -954,6 +1148,7 @@ export class DrizzleAiBookingContextProvider
           date: result.date,
           timezone: result.timezone,
           serviceDurationMinutes: result.serviceDurationMinutes,
+          ...(blockedCollaborator ? { blockedCollaborator } : {}),
           ...(fallbackAllProfessionals ? { fallbackAllProfessionals: true } : {}),
           ...(nextAvailableDates.length > 0 ? { nextAvailableDates } : {}),
           slots: result.slots.map((slot) => ({
@@ -978,11 +1173,23 @@ export class DrizzleAiBookingContextProvider
         localDate,
         localTime,
         clientName,
+        dependentName,
         notes,
         isGuest,
         payFullPrice,
         document,
       }) => {
+        // Guarda de perfil 360º: impede agendamento automático para clientes bloqueados.
+        if (normalizedCustomerContext.isBlocked) {
+          return {
+            success: false,
+            code: "CLIENT_BLOCKED",
+            error:
+              "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos. Por favor, entre em contato com a nossa recepção para atendimento.",
+            availableSlots: [],
+          };
+        }
+
         const normalizedCollaboratorId = collaboratorId.trim();
         const parsedStartsAt = parseStartsAtInCompanyTimezone(startsAt);
         const actualLocal = formatLocalSlot(parsedStartsAt);
@@ -998,6 +1205,60 @@ export class DrizzleAiBookingContextProvider
           throw new Error(
             `Divergência de fuso horário: startsAt "${startsAt}" corresponde a ${actualLocal.localDate} às ${actualLocal.localTime} (${companyRow.timezone}), mas o horário solicitado foi ${normalizedExpectedDate ?? actualLocal.localDate} às ${normalizedExpectedTime ?? actualLocal.localTime}. Consulte consultar_horarios_livres e use o startsAt exato do slot correspondente.`,
           );
+        }
+
+        // Se o profissional escolhido tiver bloqueio ativo cobrindo o horário pedido, informa o motivo
+        // e já retorna horários livres de outros profissionais da equipe.
+        const [activeCollaboratorBlock] = await db
+          .select({
+            reason: ScheduleBlockTable.reason,
+          })
+          .from(ScheduleBlockTable)
+          .where(
+            and(
+              eq(ScheduleBlockTable.companyId, companyId),
+              eq(ScheduleBlockTable.collaboratorId, normalizedCollaboratorId),
+              lt(ScheduleBlockTable.startsAt, new Date(parsedStartsAt.getTime() + 60_000)),
+              gt(ScheduleBlockTable.endsAt, parsedStartsAt),
+            ),
+          )
+          .limit(1);
+
+        if (activeCollaboratorBlock) {
+          const [collabRow, altAvailability] = await Promise.all([
+            db
+              .select({ name: CollaboratorTable.name })
+              .from(CollaboratorTable)
+              .where(
+                and(
+                  eq(CollaboratorTable.companyId, companyId),
+                  eq(CollaboratorTable.id, normalizedCollaboratorId),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null),
+            this.getAvailabilityUseCase
+              .execute({
+                companyId,
+                serviceId,
+                date: actualLocal.localDate,
+                timezone: companyRow.timezone,
+                actorSource: "WHATSAPP_AI",
+              })
+              .catch(() => ({ slots: [] })),
+          ]);
+          const proName = collabRow?.name ?? "o profissional selecionado";
+          const blockReason = activeCollaboratorBlock.reason?.trim();
+          const reasonSuffix = blockReason ? ` (motivo: ${blockReason})` : "";
+          return {
+            success: false,
+            code: "COLLABORATOR_BLOCKED",
+            error: `O profissional ${proName} está indisponível nesta data/horário${reasonSuffix}. Ofereça os outros profissionais disponíveis abaixo.`,
+            availableSlots: altAvailability.slots.map((slot) => ({
+              ...slot,
+              ...formatLocalSlot(slot.startsAt),
+            })),
+          };
         }
 
         // O caso de uso valida o expediente e o repositório verifica o slot dentro da transação.
@@ -1076,6 +1337,7 @@ export class DrizzleAiBookingContextProvider
             startsAt: parsedStartsAt,
             clientName: effectiveClientName,
             clientPhone,
+            dependentName,
             isGuest,
             payFullPrice,
             notes: notes?.trim() || "Agendado via WhatsApp IA",
@@ -1329,6 +1591,11 @@ export class DrizzleAiBookingContextProvider
         collaboratorId,
         payFullPrice,
       }) => {
+        if (normalizedCustomerContext.isBlocked) {
+          throw new Error(
+            "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos ou reagendamentos. Por favor, entre em contato com a nossa recepção para atendimento.",
+          );
+        }
         await requireCustomerAppointment(appointmentId);
         const updated = await this.rescheduleAppointmentUseCase.execute({
           actor: aiActor,

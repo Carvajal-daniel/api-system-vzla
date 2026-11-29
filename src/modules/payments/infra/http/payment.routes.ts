@@ -4,6 +4,11 @@ import { z } from "zod";
 import { authenticate, authorizeRoles } from "../../../../shared/http/auth/authenticate.js";
 import { chargeReferences, paymentProviders, subscriptionMethods, subscriptionStatuses } from "../../domain/payment-gateway.js";
 import { PaymentError } from "../../domain/payment-policy.js";
+import { EvolutionWhatsAppAdapter } from "../../../whatsapp/infra/adapters/whatsapp/evolution-whatsapp.adapter.js";
+import { DrizzleTenantWhatsAppChannelsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
+import { DrizzleWhatsAppConversationsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
+import { DrizzleWhatsAppMessagesRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
+import { WhatsAppClubWelcomeAdapter } from "../../../whatsapp/infra/notifications/whatsapp-club-welcome.adapter.js";
 import { PaymentsRepository } from "../database/payments.repository.js";
 
 const cents = z.number().int().positive().max(2147483647);
@@ -19,6 +24,7 @@ const planFields = z.object({
   allowedDaysOfWeek: z.array(z.number().int().min(0).max(6)).max(7).transform((days) => [...new Set(days)].sort()).nullable(),
   gracePeriodDays: z.number().int().min(0).max(365),
   maxMonthlyUses: z.number().int().min(0).max(10000).nullable(),
+  allowMultipleBookingsPerDay: z.boolean(),
   active: z.boolean(),
 });
 
@@ -28,6 +34,7 @@ const newPlan = planFields.extend({
   allowedDaysOfWeek: planFields.shape.allowedDaysOfWeek.default(null),
   gracePeriodDays: planFields.shape.gracePeriodDays.default(3),
   maxMonthlyUses: planFields.shape.maxMonthlyUses.default(null),
+  allowMultipleBookingsPerDay: planFields.shape.allowMultipleBookingsPerDay.default(false),
   active: planFields.shape.active.default(true),
 });
 
@@ -83,7 +90,14 @@ function frontendSettingsPaymentRedirect(params: Record<string, string>) {
 }
 
 export async function paymentRoutes(app: FastifyInstance, options?: { repository?: PaymentsRepository }) {
-  const repository = options?.repository ?? new PaymentsRepository();
+  const clubWelcomeAdapter = options?.repository
+    ? undefined
+    : new WhatsAppClubWelcomeAdapter(
+        new EvolutionWhatsAppAdapter(new DrizzleTenantWhatsAppChannelsRepository()),
+        new DrizzleWhatsAppConversationsRepository(),
+        new DrizzleWhatsAppMessagesRepository(),
+      );
+  const repository = options?.repository ?? new PaymentsRepository(fetch, clubWelcomeAdapter);
   const owner = { preHandler: [authenticate, authorizeRoles("OWNER")] };
   const auth = { preHandler: [authenticate] };
 

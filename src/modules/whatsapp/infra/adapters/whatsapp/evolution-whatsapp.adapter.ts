@@ -540,7 +540,8 @@ export class EvolutionWhatsAppAdapter implements WhatsAppGatewayPort {
               enabled: true,
               url: webhookUrl,
               webhookByEvents: false,
-              webhookBase64: false,
+              // Envia o base64 da mídia diretamente no webhook (mantendo getBase64FromMediaMessage como fallback).
+              webhookBase64: true,
               events: ["MESSAGES_UPSERT", "CONNECTION_UPDATE"],
             },
           },

@@ -1,5 +1,10 @@
 import type { CompanyOperatingDaySchedule } from "../../../appointments/domain/repositories/scheduling-context-lookup.repository.js";
+import type { CanonicalPlanKey } from "../../../billing/domain/services/plan-features.js";
 import type { ActorRole } from "../../../../shared/auth/actor-context.js";
+
+export interface CompanyEntitlementsDTO {
+  readonly autoProfessionalAbsenceNotification: boolean;
+}
 
 export interface RegisterOwnerInputDTO {
   readonly companyName: string;
@@ -50,6 +55,8 @@ export interface OwnerProfileDTO {
     readonly avatarUrl?: string | null;
     readonly operatingDays?: string | null;
     readonly operatingSchedule?: CompanyOperatingDaySchedule[] | null;
+    readonly planKey: CanonicalPlanKey;
+    readonly entitlements: CompanyEntitlementsDTO;
   };
 }
 
@@ -73,6 +80,8 @@ export interface CollaboratorProfileDTO {
     readonly avatarUrl: string | null;
     readonly operatingDays?: string | null;
     readonly operatingSchedule?: OwnerProfileDTO["company"]["operatingSchedule"];
+    readonly planKey: CanonicalPlanKey;
+    readonly entitlements: CompanyEntitlementsDTO;
   };
 }
 

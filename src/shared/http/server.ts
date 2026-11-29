@@ -12,6 +12,7 @@ import { DrizzleWhatsAppConversationsRepository } from "../../modules/whatsapp/i
 import { DrizzleWhatsAppMessagesRepository } from "../../modules/whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
 import { WhatsAppConversationsTable } from "../../modules/whatsapp/infra/database/schema/whatsapp-conversations-schema.js";
 import { registerAppointmentRemindersScheduler } from "../../modules/whatsapp/infra/scheduler/appointment-reminders-scheduler.js";
+import { registerClientReturnRemindersScheduler } from "../../modules/whatsapp/infra/scheduler/client-return-reminders-scheduler.js";
 import { app } from "./App.js";
 
 const PORT = Number(process.env.PORT || 3908);
@@ -20,6 +21,7 @@ export async function start() {
   try {
     registerIntelligenceScheduler(app);
     registerAppointmentRemindersScheduler(app);
+    registerClientReturnRemindersScheduler(app);
     const jobsWorker = registerScheduledJobsWorker(app);
 
     const tenantChannelsRepo = new DrizzleTenantWhatsAppChannelsRepository();

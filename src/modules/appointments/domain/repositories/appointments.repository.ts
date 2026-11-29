@@ -56,6 +56,9 @@ export interface BookingPolicyOptions {
   ai: boolean;
   isGuest?: boolean | undefined;
   payFullPrice?: boolean | undefined;
+  dependentName?: string | undefined;
+  localDayStart?: Date | undefined;
+  localDayEnd?: Date | undefined;
   dayOfWeek: number;
   expected?: Pick<Appointment, "status" | "startsAt" | "collaboratorId">;
 }

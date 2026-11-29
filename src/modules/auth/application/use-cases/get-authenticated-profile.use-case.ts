@@ -1,5 +1,9 @@
 import type { ActorContext } from "../../../../shared/auth/actor-context.js";
 import { isSuperAdminEmail } from "../../../../shared/http/auth/authenticate.js";
+import {
+  getPlanFeatures,
+  normalizePlanKey,
+} from "../../../billing/domain/services/plan-features.js";
 import { AuthenticatedActorNotFoundError } from "../../domain/errors/auth-errors.js";
 import type { AuthIdentityRepository } from "../../domain/repositories/auth-identity.repository.js";
 import type { AuthenticatedProfileDTO } from "../dtos/auth.dtos.js";
@@ -14,6 +18,9 @@ export class GetAuthenticatedProfileUseCase {
       if (!owner || !owner.isActive) {
         throw new AuthenticatedActorNotFoundError();
       }
+
+      const planKey = normalizePlanKey(owner.companySaasPlan);
+      const features = getPlanFeatures(planKey);
 
       return {
         role: "OWNER",
@@ -34,6 +41,11 @@ export class GetAuthenticatedProfileUseCase {
           avatarUrl: owner.avatarUrl ?? null,
           operatingDays: owner.operatingDays ?? null,
           operatingSchedule: owner.operatingSchedule ?? null,
+          planKey,
+          entitlements: {
+            autoProfessionalAbsenceNotification:
+              features.autoProfessionalAbsenceNotification,
+          },
         },
       };
     }
@@ -46,6 +58,9 @@ export class GetAuthenticatedProfileUseCase {
     if (!collaborator || !collaborator.isActive || !collaborator.companyIsActive) {
       throw new AuthenticatedActorNotFoundError();
     }
+
+    const planKey = normalizePlanKey(collaborator.companySaasPlan);
+    const features = getPlanFeatures(planKey);
 
     return {
       role: "COLLABORATOR",
@@ -62,11 +77,16 @@ export class GetAuthenticatedProfileUseCase {
         id: collaborator.companyId,
         companyName: collaborator.companyName,
         timezone: collaborator.companyTimezone,
-          currency: collaborator.companyCurrency ?? "BRL",
+        currency: collaborator.companyCurrency ?? "BRL",
         isActive: collaborator.companyIsActive,
         avatarUrl: collaborator.companyAvatarUrl ?? null,
         operatingDays: collaborator.companyOperatingDays ?? null,
         operatingSchedule: collaborator.companyOperatingSchedule ?? null,
+        planKey,
+        entitlements: {
+          autoProfessionalAbsenceNotification:
+            features.autoProfessionalAbsenceNotification,
+        },
       },
     };
   }

@@ -1,6 +1,8 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import { CollaboratorTable } from "../../../../Collaborators/infra/database/schema/collaborators-schema.js";
+import { ClientTable } from "../../../../clients/infra/database/schema/clients-schema.js";
+import { buildFlexiblePhoneMatch } from "../../../../payments/infra/database/deposit-policy-lookup.js";
 import { CompanySettingsTable, selectedClientFields } from "../../../../Company/infra/database/schema/company-settings-schema.js";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
 import { CollaboratorServiceTable } from "../../../../services/infra/database/schema/collaborator-services-schema.js";
@@ -253,5 +255,26 @@ export class DrizzleSchedulingContextLookupRepository
       .limit(1);
 
     return rows[0] ?? null;
+  }
+
+  async isClientBlockedByPhone(
+    companyId: string,
+    clientPhone: string,
+  ): Promise<boolean> {
+    if (!clientPhone.trim()) return false;
+    const rows = await db
+      .select({ tags: ClientTable.tags })
+      .from(ClientTable)
+      .where(
+        and(
+          eq(ClientTable.companyId, companyId),
+          buildFlexiblePhoneMatch(ClientTable.phone, clientPhone),
+        ),
+      )
+      .limit(5);
+
+    return rows.some((row) =>
+      (row.tags ?? []).some((tag) => tag.trim().toLowerCase() === "blocked"),
+    );
   }
 }

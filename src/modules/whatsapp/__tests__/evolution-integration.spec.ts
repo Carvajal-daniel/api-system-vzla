@@ -352,7 +352,7 @@ describe("EvolutionWhatsAppAdapter (REST API v2)", () => {
           enabled: true,
           url: "http://host.docker.internal:5148/v1/whatsapp/webhooks/evolution?secret=wh-secret-123",
           webhookByEvents: false,
-          webhookBase64: false,
+          webhookBase64: true,
           events: ["MESSAGES_UPSERT", "CONNECTION_UPDATE"],
         },
       });

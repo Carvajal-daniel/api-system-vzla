@@ -42,7 +42,8 @@ export const AppointmentTable = pgTable(
     cancellationDigest: text("cancellation_digest"),
     startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
     endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
-    status: varchar("status", { length: 20 }).notNull().default("PENDING"),
+    // Todo agendamento nasce CONFIRMED por padrão, eliminando aprovação manual intermediária.
+    status: varchar("status", { length: 20 }).notNull().default("CONFIRMED"),
     cancellationReason: text("cancellation_reason"),
     notes: text("notes"),
     completedAt: timestamp("completed_at", { withTimezone: true }),

@@ -393,16 +393,15 @@ describe("WhatsApp Block 2 — Inbound AI, Idempotency, Owner Takeover & Absence
     const clientsRepo = new InMemoryClientsRepository();
     const conversationsRepo = new InMemoryConversationsRepository();
     const messagesRepo = new InMemoryMessagesRepository();
-    const gatewayRouter: ConversationalDispatchPort = {
-      send: vi.fn().mockResolvedValue({
-        purpose: "CONVERSATIONAL_REPLY",
-        provider: "MOCK_READY",
-        referenceId: "absence-msg-1",
+    const evolutionAdapter = {
+      sendText: vi.fn().mockResolvedValue({
+        externalMessageId: "absence-msg-1",
+        status: "SENT" as const,
       }),
     };
 
     const adapter = new WhatsAppAbsenceNotificationAdapter(
-      gatewayRouter,
+      evolutionAdapter,
       conversationsRepo,
       messagesRepo,
       clientsRepo,
@@ -429,7 +428,7 @@ describe("WhatsApp Block 2 — Inbound AI, Idempotency, Owner Takeover & Absence
       ],
     });
 
-    expect(gatewayRouter.send).toHaveBeenCalledTimes(1);
+    expect(evolutionAdapter.sendText).toHaveBeenCalledTimes(1);
     expect(conversationsRepo.items).toHaveLength(1);
     expect(messagesRepo.items).toHaveLength(1);
     expect(messagesRepo.items[0]?.metadata.kind).toBe("ABSENCE_NOTIFICATION");

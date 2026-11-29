@@ -175,6 +175,7 @@ export function buildEmergencyAbsenceMessage(params: {
   absentCollaboratorName: string;
   originalStartsAt: Date;
   timezone: string;
+  reason?: string | null;
   alternative?: {
     collaboratorName: string;
     startsAt: Date;
@@ -182,13 +183,15 @@ export function buildEmergencyAbsenceMessage(params: {
 }): string {
   const origDate = formatLocalDate(params.originalStartsAt, params.timezone);
   const origTime = formatLocalTime(params.originalStartsAt, params.timezone);
+  const trimmedReason = params.reason?.trim() || null;
+  const reasonFragment = trimmedReason ? ` (motivo: ${trimmedReason})` : "";
 
   if (params.alternative) {
     const altTime = formatLocalTime(params.alternative.startsAt, params.timezone);
-    return `Olá, ${params.clientName}! Tivemos um imprevisto com ${params.absentCollaboratorName} e precisaremos ajustar seu horário de ${origDate} às ${origTime}. Para não te deixar na mão, já separamos uma opção de encaixe imediato com ${params.alternative.collaboratorName} às ${altTime}. Podemos confirmar esse encaixe para você?`;
+    return `Olá, ${params.clientName}! Passando para avisar que o profissional ${params.absentCollaboratorName} não poderá atender no seu horário de ${origDate} às ${origTime}${reasonFragment}. Para não te deixar na mão, já separamos uma opção de encaixe imediato com ${params.alternative.collaboratorName} às ${altTime}. Podemos confirmar esse encaixe para você?`;
   }
 
-  return `Olá, ${params.clientName}! Tivemos um imprevisto na agenda de ${params.absentCollaboratorName} no dia ${origDate} às ${origTime}. Você tem prioridade total para remarcarmos no melhor horário para você — responda esta mensagem com sua preferência que ajustamos na hora!`;
+  return `Olá, ${params.clientName}! Passando para avisar que o profissional ${params.absentCollaboratorName} não poderá atender no dia ${origDate} às ${origTime}${reasonFragment}. Você tem prioridade total para remarcarmos com outro profissional da equipe ou em outra data — responda esta mensagem com sua preferência que ajustamos na hora!`;
 }
 
 export function buildWaitlistOfferMessage(params: {

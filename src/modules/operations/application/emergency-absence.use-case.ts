@@ -152,6 +152,7 @@ export class EmergencyAbsenceUseCase {
         absentCollaboratorName: context.collaboratorName,
         originalStartsAt: appt.startsAt,
         timezone: context.timezone,
+        reason,
         alternative: alternative
           ? {
               collaboratorName: alternative.collaboratorName,

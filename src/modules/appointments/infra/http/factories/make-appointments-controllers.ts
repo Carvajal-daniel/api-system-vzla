@@ -30,14 +30,13 @@ import { DrizzleAppointmentsRepository } from "../../database/repositories/drizz
 import { DrizzleScheduleBlocksRepository } from "../../database/repositories/drizzle-schedule-blocks.repository.js";
 import { DrizzleSchedulingContextLookupRepository } from "../../database/repositories/drizzle-scheduling-context-lookup.repository.js";
 import { DrizzleClientsRepository } from "../../../../clients/infra/database/repositories/drizzle-clients.repository.js";
-import { AesSecretCipher } from "../../../../whatsapp/infra/crypto/aes-secret-cipher.js";
-import { DrizzleCompanyWhatsAppConnectionRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-company-whatsapp-connection.repository.js";
+import type { TenantEntitlementPort } from "../../../../billing/application/ports/tenant-entitlement.port.js";
+import { DrizzleTenantEntitlementRepository } from "../../../../billing/infra/database/repositories/drizzle-tenant-entitlement.repository.js";
+import { EvolutionWhatsAppAdapter } from "../../../../whatsapp/infra/adapters/whatsapp/evolution-whatsapp.adapter.js";
+import { DrizzleTenantWhatsAppChannelsRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
 import { DrizzleWhatsAppConversationsRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
 import { DrizzleWhatsAppMessagesRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
 import { WhatsAppAbsenceNotificationAdapter } from "../../../../whatsapp/infra/notifications/whatsapp-absence-notification.adapter.js";
-import { DatafyWhatsAppAdapter } from "../../../../whatsapp/infra/whatsapp/datafy-whatsapp.adapter.js";
-import { EvolutionWhatsAppAdapter } from "../../../../whatsapp/infra/whatsapp/evolution-whatsapp.adapter.js";
-import { WhatsAppGatewayRouter } from "../../../../whatsapp/infra/whatsapp/whatsapp-gateway-router.js";
 import { AppointmentsController } from "../controllers/appointments.controller.js";
 import { ScheduleBlocksController } from "../controllers/schedule-blocks.controller.js";
 
@@ -71,6 +70,7 @@ export interface AppointmentsDependencies {
   appointmentsRepository?: AppointmentsRepository;
   lookupRepository?: SchedulingContextLookupRepository;
   absenceNotificationPort?: AbsenceNotificationPort;
+  tenantEntitlementPort?: TenantEntitlementPort;
   ownerAuthorizationVerifier?: OwnerAuthorizationVerifier;
   waitlistHook?: OnAppointmentCanceledHook;
 }
@@ -90,16 +90,13 @@ export function makeAppointmentsControllers(
   const absenceNotificationPort =
     deps.absenceNotificationPort ??
     new WhatsAppAbsenceNotificationAdapter(
-      new WhatsAppGatewayRouter(
-        new DrizzleCompanyWhatsAppConnectionRepository(),
-        new EvolutionWhatsAppAdapter(),
-        new DatafyWhatsAppAdapter(),
-        new AesSecretCipher(),
-      ),
+      new EvolutionWhatsAppAdapter(new DrizzleTenantWhatsAppChannelsRepository()),
       new DrizzleWhatsAppConversationsRepository(),
       new DrizzleWhatsAppMessagesRepository(),
       new DrizzleClientsRepository(),
     );
+  const tenantEntitlementPort =
+    deps.tenantEntitlementPort ?? new DrizzleTenantEntitlementRepository();
   const ownerAuthorizationVerifier =
     deps.ownerAuthorizationVerifier ?? new DrizzleOwnerAuthorizationVerifier();
 
@@ -109,6 +106,7 @@ export function makeAppointmentsControllers(
       appointmentsRepository,
       lookupRepository,
       absenceNotificationPort,
+      tenantEntitlementPort,
     ),
     new ListScheduleBlocksUseCase(scheduleBlocksRepository),
     new DeleteScheduleBlockUseCase(scheduleBlocksRepository),

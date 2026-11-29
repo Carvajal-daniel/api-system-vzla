@@ -2,6 +2,7 @@ import {
   AppointmentNotFoundError,
   AppointmentNotReschedulableError,
   AppointmentStartedLockedError,
+  ClientBlockedForBookingError,
   CollaboratorNotEnabledForServiceError,
   SchedulingCompanyNotFoundError,
   UnauthorizedSchedulingActionError,
@@ -47,6 +48,15 @@ export class RescheduleAppointmentUseCase {
 
     const now = input.now ?? new Date();
     const ai = actorSource === "WHATSAPP_AI";
+    if (ai && this.lookupRepository.isClientBlockedByPhone) {
+      const blocked = await this.lookupRepository.isClientBlockedByPhone(
+        actor.companyId,
+        appointment.clientPhone,
+      );
+      if (blocked) {
+        throw new ClientBlockedForBookingError();
+      }
+    }
     if (ai) AppointmentPolicyService.assertAiCanChange(appointment.startsAt, now);
 
     if (!AppointmentStatus.create(appointment.status).isReschedulable()) {

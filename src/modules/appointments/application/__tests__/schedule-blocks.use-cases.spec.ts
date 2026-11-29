@@ -72,11 +72,17 @@ describe("Schedule Blocks Use Cases", () => {
       isActive: true,
     });
 
+    const proEntitlementPort = {
+      getTenantPlanKey: vi.fn(async () => "PRO" as const),
+      hasAutoProfessionalAbsenceNotification: vi.fn(async () => true),
+    };
+
     createBlock = new CreateScheduleBlockUseCase(
       blocksRepo,
       appointmentsRepo,
       lookupRepo,
       notificationPort,
+      proEntitlementPort,
     );
     listBlocks = new ListScheduleBlocksUseCase(blocksRepo);
     deleteBlock = new DeleteScheduleBlockUseCase(blocksRepo);

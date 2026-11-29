@@ -19,6 +19,32 @@ export class InMemorySchedulingContextLookupRepository
   public readonly links = new Map<string, { commissionPercentage: number }>();
   // Chave: `${companyId}:${collaboratorId}:${dayOfWeek}`
   public readonly workSchedules = new Map<string, DailyWorkScheduleData>();
+  // Chave: `${companyId}:${digits}`
+  public readonly blockedPhones = new Set<string>();
+
+  blockClientPhone(companyId: string, phone: string): void {
+    const digits = phone.replace(/\D/g, "");
+    this.blockedPhones.add(`${companyId}:${digits}`);
+  }
+
+  unblockClientPhone(companyId: string, phone: string): void {
+    const digits = phone.replace(/\D/g, "");
+    this.blockedPhones.delete(`${companyId}:${digits}`);
+  }
+
+  async isClientBlockedByPhone(
+    companyId: string,
+    clientPhone: string,
+  ): Promise<boolean> {
+    const digits = clientPhone.replace(/\D/g, "");
+    if (!digits) return false;
+    if (this.blockedPhones.has(`${companyId}:${digits}`)) return true;
+    const suffix = digits.slice(-10);
+    for (const key of this.blockedPhones) {
+      if (key.startsWith(`${companyId}:`) && key.endsWith(suffix)) return true;
+    }
+    return false;
+  }
 
   addCompany(company: ActiveCompanyContext): void {
     this.companies.set(company.id, company);

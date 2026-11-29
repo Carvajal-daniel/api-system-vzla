@@ -18,6 +18,8 @@ export interface PlanFeatures {
   aiSessionsLimit: number;
   loyaltyLevel: LoyaltyFeatureLevel;
   hasLoyaltyAutoWhatsApp: boolean;
+  /** Notificação automática via WhatsApp para clientes afetados por bloqueios ou desligamento de profissional (PRO/SCALE). */
+  autoProfessionalAbsenceNotification: boolean;
   hasIntelligenceAndUtm: boolean;
   hasAdvancedReportsAndPrioritySupport: boolean;
 }
@@ -54,6 +56,7 @@ export const PLAN_FEATURES_MATRIX: Readonly<Record<CanonicalPlanKey, PlanFeature
       aiSessionsLimit: 50,
       loyaltyLevel: "BASIC",
       hasLoyaltyAutoWhatsApp: false,
+      autoProfessionalAbsenceNotification: false,
       hasIntelligenceAndUtm: false,
       hasAdvancedReportsAndPrioritySupport: false,
     },
@@ -71,6 +74,7 @@ export const PLAN_FEATURES_MATRIX: Readonly<Record<CanonicalPlanKey, PlanFeature
       aiSessionsLimit: 300,
       loyaltyLevel: "FULL",
       hasLoyaltyAutoWhatsApp: true,
+      autoProfessionalAbsenceNotification: true,
       hasIntelligenceAndUtm: true,
       hasAdvancedReportsAndPrioritySupport: false,
     },
@@ -88,6 +92,7 @@ export const PLAN_FEATURES_MATRIX: Readonly<Record<CanonicalPlanKey, PlanFeature
       aiSessionsLimit: 1000,
       loyaltyLevel: "FULL",
       hasLoyaltyAutoWhatsApp: true,
+      autoProfessionalAbsenceNotification: true,
       hasIntelligenceAndUtm: true,
       hasAdvancedReportsAndPrioritySupport: true,
     },

@@ -50,4 +50,65 @@ describe("AppointmentPolicyService", () => {
       .toThrow(expect.objectContaining({ reasonCode: "APPOINTMENT_ALREADY_STARTED" }));
     expect(() => AppointmentPolicyService.assertAiCanChange(new Date(now.getTime() - 1), now)).toThrow();
   });
+
+  it("blocks duplicate same-day bookings for non-subscribers and plans without dependents", () => {
+    expect(() =>
+      AppointmentPolicyService.evaluate({
+        membership: undefined,
+        sameDayCount: 1,
+        sameDayExisting: current,
+        isGuest: false,
+        payFullPrice: true,
+        dayOfWeek: 1,
+        now,
+      }),
+    ).toThrow(expect.objectContaining({ reasonCode: "CLIENT_SAME_DAY_BOOKING_EXISTS" }));
+
+    expect(() =>
+      AppointmentPolicyService.evaluate({
+        ...booking,
+        sameDayCount: 1,
+        sameDayExisting: current,
+      }),
+    ).toThrow(expect.objectContaining({ reasonCode: "CLIENT_SAME_DAY_BOOKING_EXISTS" }));
+  });
+
+  it("allows a second same-day booking for Pai & Filho plans only when dependentName is informed and caps at 2", () => {
+    const familyPlan: ClubMembershipPolicy = {
+      ...active,
+      allowMultipleBookingsPerDay: true,
+    };
+
+    // Sem nome do dependente deve exigir identificação
+    expect(() =>
+      AppointmentPolicyService.evaluate({
+        ...booking,
+        membership: familyPlan,
+        sameDayCount: 1,
+        sameDayExisting: current,
+      }),
+    ).toThrow(expect.objectContaining({ reasonCode: "DEPENDENT_NAME_REQUIRED" }));
+
+    // Com dependentName informado libera o 2º agendamento no mesmo dia com benefício do Clube
+    expect(
+      AppointmentPolicyService.evaluate({
+        ...booking,
+        membership: familyPlan,
+        sameDayCount: 1,
+        sameDayExisting: current,
+        dependentName: "Daniel Filho",
+      }),
+    ).toBe(true);
+
+    // 3º agendamento no mesmo dia é bloqueado mesmo com dependentName
+    expect(() =>
+      AppointmentPolicyService.evaluate({
+        ...booking,
+        membership: familyPlan,
+        sameDayCount: 2,
+        sameDayExisting: current,
+        dependentName: "Outro Filho",
+      }),
+    ).toThrow(expect.objectContaining({ reasonCode: "CLIENT_SAME_DAY_BOOKING_EXISTS" }));
+  });
 });

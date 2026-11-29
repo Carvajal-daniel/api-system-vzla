@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, ne, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import { Appointment } from "../../../domain/entities/appointment.entity.js";
 import {
@@ -112,13 +112,21 @@ async function findMembership(tx: Transaction, appointment: Appointment, now: Da
         eq(ClubBenefitUseTable.periodStart, subscription.currentPeriodStart)));
       included = used < plan.maxMonthlyUses;
     }
-    return { status, dueAt, included, allowedDaysOfWeek: plan.allowedDaysOfWeek, gracePeriodDays: plan.gracePeriodDays };
+    return {
+      status,
+      dueAt,
+      included,
+      allowedDaysOfWeek: plan.allowedDaysOfWeek,
+      gracePeriodDays: plan.gracePeriodDays,
+      allowMultipleBookingsPerDay: plan.allowMultipleBookingsPerDay,
+    };
   }
   const [membership] = await tx.select({
     status: ClubSubscriptionTable.status,
     dueAt: ClubSubscriptionTable.dueAt,
     allowedDaysOfWeek: SubscriptionPlanTable.allowedDaysOfWeek,
     gracePeriodDays: SubscriptionPlanTable.gracePeriodDays,
+    allowMultipleBookingsPerDay: SubscriptionPlanTable.allowMultipleBookingsPerDay,
   }).from(ClubSubscriptionTable).innerJoin(SubscriptionPlanTable, and(
     eq(SubscriptionPlanTable.companyId, ClubSubscriptionTable.companyId),
     eq(SubscriptionPlanTable.id, ClubSubscriptionTable.planId),
@@ -160,21 +168,58 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
       let usesClubBenefit = false;
       if (policy && !isGuest) {
         await lockClient(tx, appointment);
+        const phoneDigits = appointment.clientPhone.replace(/\D/g, "");
+        const clientPhoneMatch = phoneDigits.length >= 10
+          ? sql`RIGHT(regexp_replace(${AppointmentTable.clientPhone}, '[^0-9]', '', 'g'), 10) = RIGHT(${phoneDigits}, 10)`
+          : eq(AppointmentTable.clientPhone, appointment.clientPhone);
+
+        const dayStart = policy.localDayStart ?? new Date(
+          Date.UTC(
+            appointment.startsAt.getUTCFullYear(),
+            appointment.startsAt.getUTCMonth(),
+            appointment.startsAt.getUTCDate(),
+            0, 0, 0,
+          ),
+        );
+        const dayEnd = policy.localDayEnd ?? new Date(dayStart.getTime() + 86_400_000);
+
         const membership = await findMembership(tx, appointment, policy.now);
+        const sameDayRows = await tx.select().from(AppointmentTable).where(and(
+          eq(AppointmentTable.companyId, appointment.companyId),
+          clientPhoneMatch,
+          eq(AppointmentTable.isGuest, false),
+          inArray(AppointmentTable.status, [...ACTIVE_BOOKING_STATUSES]),
+          gte(AppointmentTable.startsAt, dayStart),
+          lt(AppointmentTable.startsAt, dayEnd),
+        )).orderBy(asc(AppointmentTable.startsAt)).limit(3);
+
         const [existing] = membership?.status === "ACTIVE" ? await tx.select().from(AppointmentTable).where(and(
           eq(AppointmentTable.companyId, appointment.companyId),
-          eq(AppointmentTable.clientPhone, appointment.clientPhone),
+          clientPhoneMatch,
           eq(AppointmentTable.isGuest, false),
           inArray(AppointmentTable.status, [...ACTIVE_BOOKING_STATUSES]),
           gt(AppointmentTable.startsAt, new Date(Math.max(Date.now(), policy.now.getTime()))),
         )).orderBy(asc(AppointmentTable.startsAt)).limit(1) : [];
 
+        const firstSameDay = sameDayRows[0];
         usesClubBenefit = AppointmentPolicyService.evaluate({
           membership,
           dayOfWeek: policy.dayOfWeek,
           now: policy.now,
           isGuest,
           payFullPrice: policy.payFullPrice === true || membership?.included === false,
+          sameDayCount: sameDayRows.length,
+          dependentName: policy.dependentName,
+          notes: appointment.notes,
+          ...(firstSameDay ? { sameDayExisting: {
+            id: firstSameDay.id,
+            startsAt: firstSameDay.startsAt.toISOString(),
+            endsAt: firstSameDay.endsAt.toISOString(),
+            serviceId: firstSameDay.serviceId,
+            serviceName: firstSameDay.serviceNameSnapshot,
+            collaboratorId: firstSameDay.collaboratorId,
+            status: firstSameDay.status,
+          } } : {}),
           ...(existing ? { existing: {
             id: existing.id,
             startsAt: existing.startsAt.toISOString(),

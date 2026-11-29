@@ -3,6 +3,7 @@ import { db } from "../../../../../shared/database/database.js";
 import { CollaboratorTable } from "../../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
 import { slugifyCompanyName } from "../../../../Company/domain/slug.js";
+import { SaasSubscriptionsTable } from "../../../../billing/infra/database/schema/saas-subscriptions-schema.js";
 import { AuthEmailAlreadyInUseError } from "../../../domain/errors/auth-errors.js";
 import type {
   AuthCollaboratorRecord,
@@ -156,8 +157,14 @@ export class DrizzleAuthIdentityRepository implements AuthIdentityRepository {
         avatarUrl: CompanyTable.avatarUrl,
         operatingDays: CompanyTable.operatingDays,
         operatingSchedule: CompanyTable.operatingSchedule,
+        companySaasPlan: CompanyTable.saasPlan,
+        subscriptionPlanKey: SaasSubscriptionsTable.planKey,
       })
       .from(CompanyTable)
+      .leftJoin(
+        SaasSubscriptionsTable,
+        eq(SaasSubscriptionsTable.companyId, CompanyTable.id),
+      )
       .where(eq(CompanyTable.id, companyId))
       .limit(1);
 
@@ -181,6 +188,7 @@ export class DrizzleAuthIdentityRepository implements AuthIdentityRepository {
       avatarUrl: company.avatarUrl ?? null,
       operatingDays: company.operatingDays ?? null,
       operatingSchedule: (company.operatingSchedule as AuthOwnerRecord["operatingSchedule"]) ?? null,
+      companySaasPlan: company.subscriptionPlanKey ?? company.companySaasPlan ?? null,
     };
   }
 
@@ -199,6 +207,8 @@ export class DrizzleAuthIdentityRepository implements AuthIdentityRepository {
         companyAvatarUrl: CompanyTable.avatarUrl,
         companyOperatingDays: CompanyTable.operatingDays,
         companyOperatingSchedule: CompanyTable.operatingSchedule,
+        companySaasPlan: CompanyTable.saasPlan,
+        subscriptionPlanKey: SaasSubscriptionsTable.planKey,
         name: CollaboratorTable.name,
         phone: CollaboratorTable.phone,
         email: CollaboratorTable.email,
@@ -210,6 +220,10 @@ export class DrizzleAuthIdentityRepository implements AuthIdentityRepository {
       })
       .from(CollaboratorTable)
       .innerJoin(CompanyTable, eq(CollaboratorTable.companyId, CompanyTable.id))
+      .leftJoin(
+        SaasSubscriptionsTable,
+        eq(SaasSubscriptionsTable.companyId, CompanyTable.id),
+      )
       .where(
         and(
           eq(CollaboratorTable.id, collaboratorId),
@@ -234,6 +248,7 @@ export class DrizzleAuthIdentityRepository implements AuthIdentityRepository {
       companyAvatarUrl: collaborator.companyAvatarUrl,
       companyOperatingDays: collaborator.companyOperatingDays,
       companyOperatingSchedule: (collaborator.companyOperatingSchedule as AuthOwnerRecord["operatingSchedule"]) ?? null,
+      companySaasPlan: collaborator.subscriptionPlanKey ?? collaborator.companySaasPlan ?? null,
       name: collaborator.name,
       phone: collaborator.phone,
       email: collaborator.email,

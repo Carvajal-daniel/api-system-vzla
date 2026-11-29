@@ -34,7 +34,14 @@ export interface EvolutionEnvConfig {
 }
 
 export function getEvolutionEnv(): EvolutionEnvConfig {
-  const parsed = evolutionEnvSchema.parse(process.env);
+  const parsed = evolutionEnvSchema.parse({
+    ...process.env,
+    // Support the names documented by the older WhatsApp deployment template.
+    EVOLUTION_API_URL:
+      process.env.EVOLUTION_API_URL?.trim() || process.env.WHATSAPP_EVOLUTION_URL,
+    EVOLUTION_API_KEY:
+      process.env.EVOLUTION_API_KEY?.trim() || process.env.WHATSAPP_EVOLUTION_API_KEY,
+  });
   return {
     apiUrl: parsed.EVOLUTION_API_URL?.replace(/\/+$/, ""),
     apiKey: parsed.EVOLUTION_API_KEY,

@@ -30,11 +30,13 @@ export interface CreateScheduleBlockInputDTO {
   startsAt: Date;
   endsAt: Date;
   reason?: string | null;
+  notifyClientsViaWhatsApp?: boolean | undefined;
 }
 
 export interface CreateScheduleBlockOutputDTO {
   block: ScheduleBlockOutputDTO;
   affectedAppointments: AffectedAppointmentSummaryDTO[];
+  whatsappNotificationsDispatched: boolean;
 }
 
 export interface ListScheduleBlocksInputDTO {

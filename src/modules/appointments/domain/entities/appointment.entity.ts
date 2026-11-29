@@ -77,7 +77,8 @@ export class Appointment {
       input.startsAt.getTime() + input.serviceDurationMinutesSnapshot * 60_000,
     );
     const timeRange = TimeRange.create(input.startsAt, derivedEndsAt);
-    const initialStatus = AppointmentStatus.create(input.initialStatus ?? "PENDING");
+    // Por regra de negócio, agendamentos nascem CONFIRMED por padrão.
+    const initialStatus = AppointmentStatus.create(input.initialStatus ?? "CONFIRMED");
     const now = new Date();
 
     return new Appointment({

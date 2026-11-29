@@ -56,20 +56,20 @@ export class GetAvailabilityUseCase {
     const open = days.filter((day) => day.hours !== false && day.endUtc > now);
     if (days.every((day) => day.hours === false)) return dates.map(empty);
 
-    const service = await this.lookupRepository.findServiceById(companyId, serviceId);
-    const existing = input.appointmentId ? await this.appointmentsRepository.findById(companyId, input.appointmentId) : null;
+    // Paraleliza consultas independentes de serviço, agendamento alvo (se houver) e profissionais habilitados.
+    const [service, existing, staff] = await Promise.all([
+      this.lookupRepository.findServiceById(companyId, serviceId),
+      input.appointmentId ? this.appointmentsRepository.findById(companyId, input.appointmentId) : Promise.resolve(null),
+      collaboratorId
+        ? this.lookupRepository.findEnabledCollaboratorForService(companyId, serviceId, collaboratorId).then((person) => {
+            if (!person?.isActive) throw new CollaboratorNotEnabledForServiceError();
+            return [person] as EnabledCollaboratorForServiceContext[];
+          })
+        : this.lookupRepository.listEnabledActiveCollaboratorsForService(companyId, serviceId),
+    ]);
     if (input.appointmentId && (!existing || existing.serviceId !== serviceId)) throw new AppointmentNotFoundError();
     if ((!service || !service.active) && !existing) throw new SchedulingServiceNotFoundError();
     const duration = existing?.serviceDurationMinutesSnapshot ?? service!.durationMinutes;
-
-    let staff: EnabledCollaboratorForServiceContext[];
-    if (collaboratorId) {
-      const person = await this.lookupRepository.findEnabledCollaboratorForService(companyId, serviceId, collaboratorId);
-      if (!person?.isActive) throw new CollaboratorNotEnabledForServiceError();
-      staff = [person];
-    } else {
-      staff = await this.lookupRepository.listEnabledActiveCollaboratorsForService(companyId, serviceId);
-    }
 
     const results = days.map((day) => ({ ...empty(day.date), serviceDurationMinutes: day.hours === false ? 0 : duration }));
     if (!open.length) return results;
@@ -78,13 +78,21 @@ export class GetAvailabilityUseCase {
     const from = open[0]!.startUtc;
     const to = open.at(-1)!.endUtc;
 
-    for (const person of staff) {
+    // Carrega expediente, bloqueios e agendamentos de todos os profissionais em paralelo.
+    const staffData = await Promise.all(
+      staff.map(async (person) => {
+        const id = person.collaboratorId;
+        const [schedules, blocks, appointments] = await Promise.all([
+          Promise.all(weekdays.map((day) => this.lookupRepository.findWorkScheduleForDay(companyId, id, day))),
+          this.scheduleBlocksRepository.findOverlappingForCollaborator(companyId, id, from, to),
+          this.appointmentsRepository.findActiveOverlapping(companyId, from, to, id),
+        ]);
+        return { person, schedules, blocks, appointments };
+      }),
+    );
+
+    for (const { person, schedules, blocks, appointments } of staffData) {
       const id = person.collaboratorId;
-      const [schedules, blocks, appointments] = await Promise.all([
-        Promise.all(weekdays.map((day) => this.lookupRepository.findWorkScheduleForDay(companyId, id, day))),
-        this.scheduleBlocksRepository.findOverlappingForCollaborator(companyId, id, from, to),
-        this.appointmentsRepository.findActiveOverlapping(companyId, from, to, id),
-      ]);
       const scheduleByDay = new Map(weekdays.map((day, index) => [day, schedules[index] ?? null]));
       const blockRanges = blocks.map((block) => block.toTimeRange());
       const appointmentRanges = appointments.filter((row) => row.id !== existing?.id).map((row) => row.toTimeRange());

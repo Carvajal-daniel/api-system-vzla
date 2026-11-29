@@ -44,6 +44,7 @@ export interface CreatePublicAppointmentInputDTO {
   startsAt: Date;
   clientName: string;
   clientPhone: string;
+  dependentName?: string | undefined;
   initialStatus?: InitialAppointmentStatusValue | undefined;
   payFullPrice?: boolean | undefined;
   publicDetails?: PublicBookingDetails | undefined;
@@ -59,6 +60,7 @@ export interface CreateInternalAppointmentInputDTO {
   clientName: string;
   clientPhone: string;
   notes?: string | undefined;
+  dependentName?: string | undefined;
   isGuest?: boolean | undefined;
   payFullPrice?: boolean | undefined;
   initialStatus?: InitialAppointmentStatusValue | undefined;

@@ -1,13 +1,14 @@
 import type {
   AbsenceNotificationPayload,
   AbsenceNotificationPort,
+  AbsenceNotificationTriggerType,
 } from "../../../appointments/application/ports/absence-notification.port.js";
 import type { ClientsRepository } from "../../../clients/domain/repositories/clients.repository.js";
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
+import type { WhatsAppGatewayPort } from "../../application/ports/whatsapp-gateway.port.js";
 import { WhatsAppMessage } from "../../domain/entities/whatsapp-message.entity.js";
 import type { WhatsAppConversationsRepository } from "../../domain/repositories/whatsapp-conversations.repository.js";
 import type { WhatsAppMessagesRepository } from "../../domain/repositories/whatsapp-messages.repository.js";
-import type { ConversationalDispatchPort } from "../../application/use-cases/process-inbound-whatsapp-message.use-case.js";
 
 function formatBrazilianDateTime(iso: string): string {
   return new Intl.DateTimeFormat("pt-BR", {
@@ -16,16 +17,55 @@ function formatBrazilianDateTime(iso: string): string {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
-  }).format(new Date(iso));
+  })
+    .format(new Date(iso))
+    .replace(",", " às");
 }
 
-// Adaptador real de notificações de ausência/bloqueio e desativação de profissional.
-// Envia aviso individual 1-a-1 pelo WhatsAppGatewayRouter e registra a mensagem na Inbox.
+function resolveTriggerType(
+  payload: AbsenceNotificationPayload,
+): AbsenceNotificationTriggerType {
+  if (payload.triggerType) {
+    return payload.triggerType;
+  }
+  return payload.blockId.startsWith("deactivation:") ? "DEACTIVATION" : "BLOCK";
+}
+
+/**
+ * Monta mensagem humanizada e profissional para notificar clientes impactados,
+ * incluindo o motivo do bloqueio quando informado e diferenciando ausência pontual de desligamento.
+ */
+export function buildAbsenceNotificationMessage(params: {
+  triggerType: AbsenceNotificationTriggerType;
+  clientName: string;
+  collaboratorName?: string | null;
+  startsAtIso: string;
+  reason?: string | null;
+}): string {
+  const formattedDate = formatBrazilianDateTime(params.startsAtIso);
+  const professionalLabel = params.collaboratorName?.trim()
+    ? `o profissional ${params.collaboratorName.trim()}`
+    : "o profissional responsável";
+  const trimmedReason = params.reason?.trim() || null;
+
+  if (params.triggerType === "DEACTIVATION") {
+    return `Olá, ${params.clientName}! Tudo bem? Informamos que ${professionalLabel} não faz mais parte da nossa equipe. Para que você não fique sem atendimento, podemos transferir imediatamente o seu horário do dia ${formattedDate} para outro profissional da barbearia. Responda esta mensagem confirmando ou nos diga o melhor horário para você!`;
+  }
+
+  const reasonFragment = trimmedReason ? ` (motivo: ${trimmedReason})` : "";
+  return `Olá, ${params.clientName}! Tudo bem? Passando para avisar que ${professionalLabel} não poderá atender no seu horário marcado para ${formattedDate}${reasonFragment}. Podemos reagendar com outro profissional da nossa equipe ou para outra data que fique melhor para você! É só responder esta mensagem com sua preferência.`;
+}
+
+/**
+ * Adaptador real de notificações de ausência/bloqueio e desligamento de profissional.
+ * Dispara via `evolutionAdapter.sendText`, aplica idempotência determinística por (evento, agendamento)
+ * e persiste no histórico da conversa para que a Recepcionista IA assuma o reagendamento se o cliente responder.
+ */
 export class WhatsAppAbsenceNotificationAdapter
   implements AbsenceNotificationPort
 {
   constructor(
-    private readonly gatewayRouter: ConversationalDispatchPort,
+    private readonly evolutionAdapter: Pick<WhatsAppGatewayPort, "sendText">,
     private readonly conversationsRepository: WhatsAppConversationsRepository,
     private readonly messagesRepository: WhatsAppMessagesRepository,
     private readonly clientsRepository: ClientsRepository,
@@ -38,29 +78,44 @@ export class WhatsAppAbsenceNotificationAdapter
       return;
     }
 
-    const reasonText = payload.reason?.trim()
-      ? ` Motivo informado: ${payload.reason.trim()}.`
-      : "";
+    const triggerType = resolveTriggerType(payload);
 
     for (const appointment of payload.affectedAppointments) {
       try {
-        const normalizedPhone = Phone.create(appointment.clientPhone).value;
-        const formattedDate = formatBrazilianDateTime(appointment.startsAt);
-        const text = `Olá, ${appointment.clientName}! Infelizmente houve um imprevisto na agenda e precisaremos reagendar o seu horário do dia ${formattedDate}.${reasonText} Responda esta mensagem com o melhor dia e horário para você que já ajustamos na hora.`;
+        const idempotencyKey = `absence:${triggerType.toLowerCase()}:${payload.blockId}:${appointment.id}`;
 
-        let referenceId: string | null = null;
+        // Garante idempotência antes do disparo externo para nunca duplicar envios no WhatsApp.
+        const alreadySent =
+          await this.messagesRepository.findByExternalMessageId(
+            payload.companyId,
+            idempotencyKey,
+          );
+        if (alreadySent) {
+          continue;
+        }
+
+        const normalizedPhone = Phone.create(appointment.clientPhone).value;
+        const text = buildAbsenceNotificationMessage({
+          triggerType,
+          clientName: appointment.clientName,
+          collaboratorName: payload.collaboratorName ?? null,
+          startsAtIso: appointment.startsAt,
+          reason: payload.reason ?? null,
+        });
+
+        let providerMessageId: string | null = null;
         let deliveryProvider = "SKIPPED";
         let deliveryError: string | null = null;
 
         try {
-          const dispatch = await this.gatewayRouter.send({
-            purpose: "CONVERSATIONAL_REPLY",
-            companyId: payload.companyId,
-            phone: normalizedPhone,
+          const dispatch = await this.evolutionAdapter.sendText({
+            tenantId: payload.companyId,
+            to: normalizedPhone,
             text,
+            purpose: "RECEPTION",
           });
-          referenceId = dispatch.referenceId;
-          deliveryProvider = dispatch.provider;
+          providerMessageId = dispatch.externalMessageId ?? null;
+          deliveryProvider = "EVOLUTION";
         } catch (error) {
           deliveryError =
             error instanceof Error ? error.message : "Canal indisponível";
@@ -84,22 +139,27 @@ export class WhatsAppAbsenceNotificationAdapter
           WhatsAppMessage.create({
             companyId: payload.companyId,
             conversationId: conversation.id,
-            externalMessageId: referenceId,
+            externalMessageId: idempotencyKey,
             direction: "OUTBOUND",
             senderType: "AI_AGENT",
             content: text,
             metadata: {
-              kind: "ABSENCE_NOTIFICATION",
+              kind:
+                triggerType === "DEACTIVATION"
+                  ? "COLLABORATOR_DEACTIVATION_NOTIFICATION"
+                  : "ABSENCE_NOTIFICATION",
+              triggerType,
               blockId: payload.blockId,
               appointmentId: appointment.id,
               deliveryProvider,
+              ...(providerMessageId ? { providerMessageId } : {}),
               ...(deliveryError ? { deliveryError } : {}),
             },
             sentAt,
           }),
         );
       } catch {
-        // Isola falhas individuais por cliente para nunca interromper o bloqueio ou a desativação.
+        // Isola falhas individuais por cliente para nunca interromper o bloqueio ou o desligamento.
       }
     }
   }

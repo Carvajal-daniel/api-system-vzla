@@ -14,6 +14,8 @@ export const SubscriptionPlanTable = pgTable("subscription_plans", {
   active: boolean("active").notNull().default(true),
   allowedDaysOfWeek: integer("allowed_days_of_week").array(),
   gracePeriodDays: integer("grace_period_days").default(3).notNull(),
+  // Permite segundo agendamento no mesmo dia para dependentes (ex: Combo Pai & Filho).
+  allowMultipleBookingsPerDay: boolean("allow_multiple_bookings_per_day").default(false).notNull(),
 }, (table) => [
   primaryKey({ columns: [table.companyId, table.id] }),
   check("subscription_plans_price_cents_check", sql`${table.priceCents} >= 0`),

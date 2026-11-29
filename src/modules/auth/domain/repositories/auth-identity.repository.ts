@@ -14,6 +14,7 @@ export interface AuthOwnerRecord {
   readonly avatarUrl?: string | null;
   readonly operatingDays?: string | null;
   readonly operatingSchedule?: CompanyOperatingDaySchedule[] | null;
+  readonly companySaasPlan?: string | null;
 }
 
 export interface AuthCollaboratorRecord {
@@ -27,6 +28,7 @@ export interface AuthCollaboratorRecord {
   readonly companyAvatarUrl?: string | null;
   readonly companyOperatingDays?: string | null;
   readonly companyOperatingSchedule?: AuthOwnerRecord["operatingSchedule"];
+  readonly companySaasPlan?: string | null;
   readonly name: string;
   readonly phone: string;
   readonly email: string;

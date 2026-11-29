@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { z } from "zod";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   getEvolutionEnv,
@@ -25,6 +26,21 @@ import {
 import { maskChannelCredentials } from "../adapters/whatsapp/whatsapp-gateway.router.js";
 import { transcribeEvolutionAudio } from "../ai/evolution-audio-transcriber.js";
 
+export interface EvolutionWebhookMessage {
+  conversation?: string | undefined;
+  extendedTextMessage?: { text?: string | undefined } | undefined;
+  imageMessage?: { caption?: string | undefined } | undefined;
+  videoMessage?: { caption?: string | undefined } | undefined;
+  buttonsResponseMessage?: { selectedDisplayText?: string | undefined } | undefined;
+  listResponseMessage?: { title?: string | undefined } | undefined;
+  audioMessage?: { mimetype?: string | undefined; base64?: string | undefined } | undefined;
+  pttMessage?: { mimetype?: string | undefined; base64?: string | undefined } | undefined;
+  base64?: string | undefined;
+  ephemeralMessage?: { message?: EvolutionWebhookMessage | undefined } | undefined;
+  documentWithCaptionMessage?: { message?: EvolutionWebhookMessage | undefined } | undefined;
+  message?: EvolutionWebhookMessage | undefined;
+}
+
 export interface EvolutionWebhookEventPayload {
   event?: string;
   instance?: string;
@@ -36,32 +52,55 @@ export interface EvolutionWebhookEventPayload {
     connection?: string;
     wuid?: string;
     owner?: string;
-    instance?: {
-      state?: string;
-      owner?: string;
-    };
+    instance?: { state?: string; owner?: string };
     key?: {
       id?: string;
       fromMe?: boolean;
       remoteJid?: string;
       remoteJidAlt?: string;
+      participant?: string;
+      [key: string]: unknown;
     };
     pushName?: string;
     providerMessageId?: string;
     messageId?: string;
     messageTimestamp?: number | string;
-    message?: {
-      conversation?: string;
-      extendedTextMessage?: { text?: string };
-      imageMessage?: { caption?: string };
-      videoMessage?: { caption?: string };
-      buttonsResponseMessage?: { selectedDisplayText?: string };
-      listResponseMessage?: { title?: string };
-      audioMessage?: { mimetype?: string };
-      pttMessage?: { mimetype?: string };
-    };
+    base64?: string | undefined;
+    media?: string | { base64?: string | undefined; mimetype?: string | undefined } | undefined;
+    message?: EvolutionWebhookMessage | undefined;
+    [key: string]: unknown;
   };
 }
+
+const evolutionWebhookMessageSchema: z.ZodTypeAny = z.lazy(() => z.object({
+  conversation: z.string().optional(),
+  extendedTextMessage: z.object({ text: z.string().optional() }).passthrough().optional(),
+  imageMessage: z.object({ caption: z.string().optional() }).passthrough().optional(),
+  videoMessage: z.object({ caption: z.string().optional() }).passthrough().optional(),
+  buttonsResponseMessage: z.object({ selectedDisplayText: z.string().optional() }).passthrough().optional(),
+  listResponseMessage: z.object({ title: z.string().optional() }).passthrough().optional(),
+  audioMessage: z.object({ mimetype: z.string().optional(), base64: z.string().optional() }).passthrough().optional(),
+  pttMessage: z.object({ mimetype: z.string().optional(), base64: z.string().optional() }).passthrough().optional(),
+  ephemeralMessage: z.object({ message: evolutionWebhookMessageSchema.optional() }).passthrough().optional(),
+  documentWithCaptionMessage: z.object({ message: evolutionWebhookMessageSchema.optional() }).passthrough().optional(),
+  message: evolutionWebhookMessageSchema.optional(),
+}).passthrough());
+
+const evolutionWebhookPayloadSchema = z.object({
+  event: z.string().optional(),
+  instance: z.string().optional(),
+  apikey: z.string().optional(),
+  sender: z.string().optional(),
+  data: z.object({
+    key: z.object({
+      id: z.string().optional(),
+      fromMe: z.boolean().optional(),
+      remoteJid: z.string().optional(),
+      remoteJidAlt: z.string().optional(),
+    }).passthrough().optional(),
+    message: evolutionWebhookMessageSchema.optional(),
+  }).passthrough().optional(),
+}).passthrough();
 
 export interface EvolutionChannelsWebhookDependencies {
   channelsRepository: TenantWhatsAppChannelsRepository;
@@ -123,19 +162,83 @@ export function readEvolutionMessageId(data: EvolutionWebhookEventPayload["data"
   }
 }
 
-function extractInboundMessageText(
-  message: NonNullable<EvolutionWebhookEventPayload["data"]>["message"],
-): string | null {
-  if (!message) return null;
-  const raw =
-    message.conversation ??
-    message.extendedTextMessage?.text ??
-    message.imageMessage?.caption ??
-    message.videoMessage?.caption ??
-    message.buttonsResponseMessage?.selectedDisplayText ??
-    message.listResponseMessage?.title ??
-    null;
+function unwrapEvolutionMessage(message: EvolutionWebhookMessage | undefined): EvolutionWebhookMessage | undefined {
+  let current = message;
+  // Evolution/WhatsApp can wrap the actual message in either or both wrappers.
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    const nested = current.ephemeralMessage?.message ?? current.documentWithCaptionMessage?.message ?? current.message;
+    if (!nested || nested === current) break;
+    current = nested;
+  }
+  return current;
+}
 
+function firstNonEmptyBase64(...values: Array<unknown>): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+// Quando WEBHOOK_BASE64=true está ativo na Evolution v2, o base64 pode vir em audioMessage.base64,
+// data.message.base64, data.media.base64 ou data.base64. Verifica todos antes do fallback HTTP.
+export function findEvolutionAudio(
+  message: EvolutionWebhookMessage | undefined,
+  data?: EvolutionWebhookEventPayload["data"],
+): { media: { mimetype?: string | undefined; base64?: string | undefined }; base64?: string | undefined } | null {
+  const dataMediaBase64 = typeof data?.media === "string" ? data.media : data?.media?.base64;
+  let current = message;
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    const media = current.audioMessage ?? current.pttMessage;
+    if (media) {
+      const base64 = firstNonEmptyBase64(
+        media.base64,
+        current.base64,
+        message?.base64,
+        dataMediaBase64,
+        data?.base64,
+      );
+      return { media, ...(base64 ? { base64 } : {}) };
+    }
+    current = current.ephemeralMessage?.message ?? current.documentWithCaptionMessage?.message ?? current.message;
+  }
+  return null;
+}
+
+function rawWebhookAudioSummary(body: unknown): { event: string | null; messageType: string | null; audioCandidate: boolean } {
+  const record = (value: unknown): Record<string, unknown> | null =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : null;
+  const root = record(body);
+  let message = record(record(root?.data)?.message);
+  for (let depth = 0; message && depth < 5; depth += 1) {
+    const nested = record(record(message.ephemeralMessage)?.message)
+      ?? record(record(message.documentWithCaptionMessage)?.message)
+      ?? record(message.message);
+    if (!nested || nested === message) break;
+    message = nested;
+  }
+  const audioCandidate = Boolean(message && ("audioMessage" in message || "pttMessage" in message));
+  const messageType = message
+    ? ["audioMessage", "pttMessage", "conversation", "extendedTextMessage", "imageMessage", "videoMessage"]
+        .find((type) => type in message!) ?? Object.keys(message)[0] ?? null
+    : null;
+  return {
+    event: typeof root?.event === "string" ? root.event : null,
+    messageType,
+    audioCandidate,
+  };
+}
+
+function extractInboundMessageText(message: EvolutionWebhookMessage | undefined): string | null {
+  const unwrapped = unwrapEvolutionMessage(message);
+  if (!unwrapped) return null;
+  const raw = unwrapped.conversation ?? unwrapped.extendedTextMessage?.text ??
+    unwrapped.imageMessage?.caption ?? unwrapped.videoMessage?.caption ??
+    unwrapped.buttonsResponseMessage?.selectedDisplayText ?? unwrapped.listResponseMessage?.title ?? null;
   const trimmed = raw?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
@@ -439,7 +542,14 @@ export async function registerEvolutionChannelsWebhookRoutes(
       },
     },
     async (request, reply) => {
-      const payload = (request.body ?? {}) as EvolutionWebhookEventPayload;
+      const entrySummary = rawWebhookAudioSummary(request.body);
+      request.log.info({ ...entrySummary, audioFlowEntered: false }, "Evolution webhook received");
+      const parsedPayload = evolutionWebhookPayloadSchema.safeParse(request.body ?? {});
+      if (!parsedPayload.success) {
+        request.log.warn({ issues: parsedPayload.error.issues }, "Invalid Evolution webhook payload");
+        return reply.status(400).send({ message: "Payload do webhook Evolution inv\u00e1lido." });
+      }
+      const payload = parsedPayload.data as EvolutionWebhookEventPayload;
       const expectedSecret = envProvider().webhookSecret;
 
       if (!expectedSecret) {
@@ -529,6 +639,7 @@ export async function registerEvolutionChannelsWebhookRoutes(
 
       const remoteJid = payload.data?.key?.remoteJid;
       const remoteJidAlt = payload.data?.key?.remoteJidAlt;
+      const mediaRemoteJid = remoteJid ?? remoteJidAlt;
       if (isGroupOrBroadcastJid(remoteJid)) {
         return reply
           .status(200)
@@ -540,28 +651,83 @@ export async function registerEvolutionChannelsWebhookRoutes(
         extractCleanPhoneFromJid(remoteJidAlt);
       const messageId = readEvolutionMessageId(payload.data);
       let text = extractInboundMessageText(payload.data?.message);
+      const audio = findEvolutionAudio(payload.data?.message, payload.data);
       let inputKind: "TEXT" | "AUDIO" = "TEXT";
-      if (!text && messageId && remoteJid && (payload.data?.message?.audioMessage || payload.data?.message?.pttMessage)) {
+      if (!text && audio && (!messageId || !mediaRemoteJid)) {
+        request.log.warn({
+          event: payload.event ?? null,
+          messageType: entrySummary.messageType,
+          audioFlowEntered: false,
+          hasMessageId: Boolean(messageId),
+          hasRemoteJid: Boolean(mediaRemoteJid),
+          instanceName,
+        }, "Evolution audio detected but required message key fields are missing");
+      }
+      if (!text && messageId && mediaRemoteJid && audio) {
+        request.log.info({
+          event: payload.event ?? null,
+          messageType: entrySummary.messageType,
+          audioFlowEntered: true,
+          instanceName,
+          messageId,
+        }, "Evolution inbound audio flow started");
         const env = envProvider();
+        request.log.info({
+          instanceName,
+          evolutionApiUrlConfigured: Boolean(env.apiUrl),
+          evolutionApiUrlSource: process.env.EVOLUTION_API_URL?.trim()
+            ? "EVOLUTION_API_URL"
+            : process.env.WHATSAPP_EVOLUTION_URL?.trim()
+              ? "WHATSAPP_EVOLUTION_URL"
+              : "missing",
+          evolutionApiKeyConfigured: Boolean(env.apiKey),
+          evolutionApiKeySource: process.env.EVOLUTION_API_KEY?.trim()
+            ? "EVOLUTION_API_KEY"
+            : process.env.WHATSAPP_EVOLUTION_API_KEY?.trim()
+              ? "WHATSAPP_EVOLUTION_API_KEY"
+              : "missing",
+          geminiApiKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        }, "WhatsApp audio transcription configuration checked");
         inputKind = "AUDIO";
+        let hadTranscriptionError = false;
         try {
           text = await transcribeEvolutionAudio({
             apiUrl: env.apiUrl ?? "",
             apiKey: env.apiKey ?? "",
             instanceName,
-            remoteJid,
+            remoteJid: mediaRemoteJid,
             messageId,
-            message: payload.data.message,
+            key: payload.data?.key ?? { remoteJid: mediaRemoteJid, id: messageId },
+            message: { audioMessage: audio.media },
+            logger: request.log,
+            ...(audio.base64 ? { mediaBase64: audio.base64 } : {}),
           });
         } catch (error) {
-          request.log.warn({ err: error, instanceName }, "Failed to transcribe inbound WhatsApp audio");
+          hadTranscriptionError = true;
+          const cause = error instanceof Error ? error.cause : undefined;
+          request.log.error({
+            err: error,
+            errorName: error instanceof Error ? error.name : typeof error,
+            errorMessage: error instanceof Error ? error.message : String(error),
+            errorStack: error instanceof Error ? error.stack : undefined,
+            causeName: cause instanceof Error ? cause.name : undefined,
+            causeMessage: cause instanceof Error ? cause.message : cause === undefined ? undefined : String(cause),
+            instanceName,
+            messageId,
+          }, "Failed to transcribe inbound WhatsApp audio; sending fallback");
         }
         if (!text && phone) {
+          if (!hadTranscriptionError) {
+            request.log.warn(
+              { instanceName, messageId },
+              "Inbound WhatsApp audio produced empty transcript; sending fallback",
+            );
+          }
           await deps.evolutionAdapter.sendText({
             tenantId: channel.tenantId,
             to: phone,
             purpose: "RECEPTION",
-            text: "Não consegui entender o áudio. Pode digitar a mensagem ou enviar novamente, por favor? Por exemplo: ‘Quero agendar um corte na sexta às 16h’.",
+            text: "N\u00e3o consegui entender o \u00e1udio. Pode digitar a mensagem ou enviar novamente, por favor? Por exemplo: \u2018Quero agendar um corte na sexta \u00e0s 16h\u2019.",
           }).catch(() => undefined);
           return reply.status(200).send({ ignored: true, reason: "AUDIO_UNRECOGNIZED" });
         }

@@ -1,3 +1,4 @@
+import type { TenantEntitlementPort } from "../../../billing/application/ports/tenant-entitlement.port.js";
 import { ScheduleBlock } from "../../domain/entities/schedule-block.entity.js";
 import {
   SchedulingCollaboratorNotFoundError,
@@ -20,6 +21,7 @@ export class CreateScheduleBlockUseCase {
     private readonly appointmentsRepository: AppointmentsRepository,
     private readonly lookupRepository: SchedulingContextLookupRepository,
     private readonly absenceNotificationPort: AbsenceNotificationPort,
+    private readonly tenantEntitlementPort?: TenantEntitlementPort,
   ) {}
 
   async execute(
@@ -27,6 +29,7 @@ export class CreateScheduleBlockUseCase {
   ): Promise<CreateScheduleBlockOutputDTO> {
     const { actor } = input;
     let targetCollaboratorId: string | null;
+    let targetCollaboratorName: string | null = null;
 
     if (actor.role === "COLLABORATOR") {
       // Colaborador só pode criar bloqueios pessoais próprios; bloqueio global ou de terceiros é proibido.
@@ -37,6 +40,11 @@ export class CreateScheduleBlockUseCase {
         throw new UnauthorizedSchedulingActionError();
       }
       targetCollaboratorId = actor.collaboratorId;
+      const collaborator = await this.lookupRepository.findCollaboratorInCompany(
+        actor.companyId,
+        targetCollaboratorId,
+      );
+      targetCollaboratorName = collaborator?.name ?? null;
     } else {
       targetCollaboratorId = input.collaboratorId ?? null;
 
@@ -48,6 +56,7 @@ export class CreateScheduleBlockUseCase {
         if (!collaborator) {
           throw new SchedulingCollaboratorNotFoundError();
         }
+        targetCollaboratorName = collaborator.name;
       }
     }
 
@@ -61,7 +70,8 @@ export class CreateScheduleBlockUseCase {
 
     await this.scheduleBlocksRepository.create(block);
 
-    // Permite criar o bloqueio mesmo havendo citas ativas (emergências), mas identifica e reporta as impactadas.
+    // Permite criar o bloqueio mesmo havendo agendamentos ativos (emergências/imprevistos),
+    // identificando todos os horários ativos (PENDING/CONFIRMED) impactados no período.
     const overlappingActive =
       await this.appointmentsRepository.findActiveOverlapping(
         actor.companyId,
@@ -74,21 +84,37 @@ export class CreateScheduleBlockUseCase {
       toAffectedAppointmentSummaryDTO,
     );
 
-    if (affectedAppointments.length > 0) {
-      await this.absenceNotificationPort.notifyAffectedAppointments({
-        companyId: actor.companyId,
-        blockId: block.id,
-        collaboratorId: block.collaboratorId,
-        startsAt: block.startsAt.toISOString(),
-        endsAt: block.endsAt.toISOString(),
-        reason: block.reason,
-        affectedAppointments,
-      });
+    const shouldNotify = input.notifyClientsViaWhatsApp !== false;
+    let whatsappNotificationsDispatched = false;
+
+    // Regra de entitlement: dispara WhatsApp automático exclusivamente para tenants com recurso PRO/SCALE ativo.
+    if (affectedAppointments.length > 0 && shouldNotify) {
+      const hasEntitlement = this.tenantEntitlementPort
+        ? await this.tenantEntitlementPort.hasAutoProfessionalAbsenceNotification(
+            actor.companyId,
+          )
+        : false;
+
+      if (hasEntitlement) {
+        await this.absenceNotificationPort.notifyAffectedAppointments({
+          companyId: actor.companyId,
+          blockId: block.id,
+          triggerType: "BLOCK",
+          collaboratorId: block.collaboratorId,
+          collaboratorName: targetCollaboratorName,
+          startsAt: block.startsAt.toISOString(),
+          endsAt: block.endsAt.toISOString(),
+          reason: block.reason,
+          affectedAppointments,
+        });
+        whatsappNotificationsDispatched = true;
+      }
     }
 
     return {
       block: toScheduleBlockOutputDTO(block),
       affectedAppointments,
+      whatsappNotificationsDispatched,
     };
   }
 }

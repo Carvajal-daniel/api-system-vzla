@@ -106,6 +106,14 @@ export class AppointmentBlockedError extends DomainError {
   }
 }
 
+export class ClientBlockedForBookingError extends DomainError {
+  constructor(
+    message = "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos. Por favor, entre em contato com a nossa recepção para atendimento.",
+  ) {
+    super(message, "FORBIDDEN", "CLIENT_BLOCKED");
+  }
+}
+
 export class AppointmentTimeConflictError extends DomainError {
   constructor(
     message = "The selected time slot is no longer available for this collaborator.",

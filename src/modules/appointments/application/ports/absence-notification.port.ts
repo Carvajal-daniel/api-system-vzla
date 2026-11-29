@@ -1,9 +1,13 @@
 import type { AffectedAppointmentSummaryDTO } from "../dtos/schedule-block.dtos.js";
 
+export type AbsenceNotificationTriggerType = "BLOCK" | "DEACTIVATION";
+
 export interface AbsenceNotificationPayload {
   companyId: string;
   blockId: string;
+  triggerType?: AbsenceNotificationTriggerType;
   collaboratorId: string | null;
+  collaboratorName?: string | null;
   startsAt: string;
   endsAt: string;
   reason: string | null;
@@ -12,7 +16,7 @@ export interface AbsenceNotificationPayload {
 
 /**
  * Porta desacoplada para notificar clientes impactados por bloqueios/ausências
- * (adaptador de WhatsApp será conectado na Etapa 5 sem alterar regras de negócio).
+ * ou desligamento de profissional via WhatsApp.
  */
 export interface AbsenceNotificationPort {
   notifyAffectedAppointments(payload: AbsenceNotificationPayload): Promise<void>;

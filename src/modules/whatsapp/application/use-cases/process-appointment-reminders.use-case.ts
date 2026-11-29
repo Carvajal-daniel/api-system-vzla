@@ -73,11 +73,11 @@ function buildReminderMessage(
   const whenLabel = windowType === "24H" ? "amanhã" : "em breve (daqui a ~2h)";
 
   return [
-    `Olá, ${appt.clientName}! 👋`,
-    `Lembrando do seu agendamento na *${appt.companyName}* ${whenLabel}:`,
+    `Olá, ${appt.clientName}! ✂️`,
+    `⏰ Lembrando do seu agendamento na *${appt.companyName}* ${whenLabel}:`,
     `• Serviço: *${appt.serviceName}*`,
     `• Profissional: *${appt.collaboratorName}*`,
-    `• Data/Hora: *${local.dateString} às ${hh}:${mm}*`,
+    `• Data/Hora: *${formattedDate} às ${hh}:${mm}*`,
     "",
     "Se precisar confirmar, reagendar ou cancelar, é só responder esta mensagem por aqui!",
   ].join("\n");

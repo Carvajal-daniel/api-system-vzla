@@ -30,6 +30,7 @@ export class ScheduleBlocksController {
       startsAt: body.startsAt,
       endsAt: body.endsAt,
       reason: body.reason ?? null,
+      notifyClientsViaWhatsApp: body.notifyClientsViaWhatsApp,
     });
 
     return reply.status(201).send(result);
@@ -47,6 +48,7 @@ export class ScheduleBlocksController {
       startsAt: body.startsAt,
       endsAt: body.endsAt,
       reason: body.reason ?? null,
+      notifyClientsViaWhatsApp: body.notifyClientsViaWhatsApp,
     });
 
     return reply.status(201).send(result);

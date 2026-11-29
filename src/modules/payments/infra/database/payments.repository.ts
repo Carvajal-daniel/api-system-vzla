@@ -17,6 +17,10 @@ import { getLocalDateTimeParts, localDateTimeToUtc, parseLocalDateString } from 
 import { hasOnlineOrderForAppointment } from "../../../finance/infra/database/repositories/online-order.js";
 import { FinancialDocumentTable, ReceiptTable } from "../../../finance/infra/database/schema/collections-schema.js";
 import { FinanceOrderPaymentTable, FinanceOrderTable } from "../../../finance/infra/database/schema/orders-schema.js";
+import type {
+  ClubSubscriptionWelcomePayload,
+  ClubSubscriptionWelcomePort,
+} from "../../domain/club-subscription-welcome.port.js";
 import type { ChargeReference, GatewayPaymentEvent, PaymentGatewayPort, PaymentProvider, SubscriptionMethod, WebhookSignatureContext } from "../../domain/payment-gateway.js";
 import { missingPaymentResource, nextMonthlyDate, paymentConflict } from "../../domain/payment-policy.js";
 import {
@@ -220,7 +224,10 @@ async function refreshOverdue(tx: PaymentTransaction, companyId: string, today: 
 }
 
 export class PaymentsRepository {
-  constructor(private readonly transport: typeof fetch = fetch) {}
+  constructor(
+    private readonly transport: typeof fetch = fetch,
+    private readonly clubWelcomeNotifier?: ClubSubscriptionWelcomePort,
+  ) {}
 
   listPlans(companyId: string) {
     return db.select().from(SubscriptionPlanTable).where(eq(SubscriptionPlanTable.companyId, companyId)).orderBy(SubscriptionPlanTable.name);
@@ -817,8 +824,9 @@ export class PaymentsRepository {
     return event ? this.settle("MERCADO_PAGO", event, undefined, config.companyId) : { processed: false };
   }
 
-  private settle(provider: PaymentProvider, event: GatewayPaymentEvent, signature?: string, trustedCompanyId?: string) {
-    return db.transaction(async (tx) => {
+  private async settle(provider: PaymentProvider, event: GatewayPaymentEvent, signature?: string, trustedCompanyId?: string) {
+    let welcomePayload: ClubSubscriptionWelcomePayload | null = null;
+    const outcome = await db.transaction(async (tx) => {
       const [initial] = await tx.select().from(PaymentChargeTable).where(and(
         eq(PaymentChargeTable.paymentProvider, provider),
         trustedCompanyId ? eq(PaymentChargeTable.companyId, trustedCompanyId) : undefined,
@@ -888,10 +896,18 @@ export class PaymentsRepository {
       if (!recorded) throw paymentConflict("PAYMENT_EVENT_REUSED", "O evento já foi registrado para outra cobrança.");
 
       if (charge!.referenceType === "ORDER") await this.closeOrder(tx, companyId, charge!.referenceId, event);
-      if (charge!.referenceType === "SUBSCRIPTION") await this.activateSubscription(tx, companyId, charge!.referenceId, event);
+      if (charge!.referenceType === "SUBSCRIPTION") {
+        welcomePayload = await this.activateSubscription(tx, companyId, charge!.referenceId, event);
+      }
       if (charge!.referenceType === "APPOINTMENT_DEPOSIT") await this.confirmDeposit(tx, companyId, charge!.referenceId, event.paidAt);
       return { processed: true };
     });
+
+    // Dispara mensagem comemorativa via WhatsApp fora da transação SQL (best-effort) para nunca bloquear ou reverter o webhook.
+    if (outcome.processed && welcomePayload && this.clubWelcomeNotifier) {
+      await this.clubWelcomeNotifier.notifySubscriptionActivated(welcomePayload).catch(() => undefined);
+    }
+    return outcome;
   }
 
   private async closeOrder(tx: PaymentTransaction, companyId: string, orderId: string, event: GatewayPaymentEvent) {
@@ -907,7 +923,12 @@ export class PaymentsRepository {
     await tx.update(FinanceOrderTable).set({ status: "CLOSED", paidCents: order.totalCents, updatedAt: event.paidAt }).where(match);
   }
 
-  private async activateSubscription(tx: PaymentTransaction, companyId: string, id: string, event: GatewayPaymentEvent) {
+  private async activateSubscription(
+    tx: PaymentTransaction,
+    companyId: string,
+    id: string,
+    event: GatewayPaymentEvent,
+  ): Promise<ClubSubscriptionWelcomePayload | null> {
     const match = and(eq(ClientSubscriptionTable.companyId, companyId), eq(ClientSubscriptionTable.id, id));
     const [subscription] = await tx.select().from(ClientSubscriptionTable).where(match).for("update");
     if (!subscription || subscription.status === "CANCELED" ||
@@ -916,7 +937,7 @@ export class PaymentsRepository {
       throw paymentConflict("SUBSCRIPTION_EVENT_MISMATCH", "A confirmação não corresponde à assinatura.");
     }
     const due = event.dueDate ?? subscription.nextBillingDate;
-    if (due < subscription.nextBillingDate) return;
+    if (due < subscription.nextBillingDate) return null;
     const company = await tenant(tx, companyId);
     const next = nextMonthlyDate(due);
     const currentPeriodStart = localMidnight(due, company.timezone);
@@ -925,6 +946,40 @@ export class PaymentsRepository {
       status: "ACTIVE", currentPeriodStart, currentPeriodEnd, nextBillingDate: next, paymentMethod: event.method,
     }).where(match);
     await refreshOverdue(tx, company.id, new Date());
+
+    const [client] = await tx
+      .select({ id: ClientTable.id, name: ClientTable.name, phone: ClientTable.phone })
+      .from(ClientTable)
+      .where(and(eq(ClientTable.companyId, companyId), eq(ClientTable.id, subscription.clientId)))
+      .limit(1);
+    const [plan] = await tx
+      .select()
+      .from(SubscriptionPlanTable)
+      .where(and(eq(SubscriptionPlanTable.companyId, companyId), eq(SubscriptionPlanTable.id, subscription.planId)))
+      .limit(1);
+
+    if (!client || !plan) return null;
+
+    const includedServices = plan.includedServiceIds.length > 0
+      ? await tx
+          .select({ name: ServiceTable.name })
+          .from(ServiceTable)
+          .where(and(eq(ServiceTable.companyId, companyId), inArray(ServiceTable.id, plan.includedServiceIds)))
+      : [];
+
+    return {
+      companyId,
+      companyName: company.companyName,
+      subscriptionId: subscription.id,
+      clientId: client.id,
+      clientName: client.name,
+      clientPhone: client.phone,
+      planName: plan.name,
+      includedServiceNames: includedServices.map((s) => s.name),
+      maxMonthlyUses: plan.maxMonthlyUses ?? null,
+      allowMultipleBookingsPerDay: plan.allowMultipleBookingsPerDay,
+      periodStartIso: currentPeriodStart.toISOString(),
+    };
   }
 
   private async confirmDeposit(tx: PaymentTransaction, companyId: string, id: string, paidAt: Date) {

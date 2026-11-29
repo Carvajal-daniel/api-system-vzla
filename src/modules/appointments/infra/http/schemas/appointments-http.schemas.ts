@@ -28,12 +28,14 @@ export const createOwnerScheduleBlockBodySchema = z.object({
   startsAt: isoDateTimeSchema,
   endsAt: isoDateTimeSchema,
   reason: z.string().trim().max(500).nullable().optional(),
+  notifyClientsViaWhatsApp: z.boolean().optional(),
 });
 
 export const createCollaboratorScheduleBlockBodySchema = z.object({
   startsAt: isoDateTimeSchema,
   endsAt: isoDateTimeSchema,
   reason: z.string().trim().max(500).nullable().optional(),
+  notifyClientsViaWhatsApp: z.boolean().optional(),
 });
 
 export const listScheduleBlocksQuerySchema = z.object({
@@ -76,7 +78,7 @@ export const createPublicAppointmentBodySchema = z.object({
   clientData: clientDataSchema.optional(),
 });
 
-// Payload interno do OWNER permite escolher initialStatus (PENDING ou CONFIRMED), mas nunca endsAt.
+// Payload interno do OWNER permite escolher initialStatus (CONFIRMED por padrão), mas nunca endsAt.
 export const createOwnerAppointmentBodySchema = z.object({
   serviceId: z.string().uuid("Invalid serviceId."),
   collaboratorId: z.string().uuid("Invalid collaboratorId."),
@@ -84,6 +86,7 @@ export const createOwnerAppointmentBodySchema = z.object({
   clientName: z.string().trim().min(2, "Client name is too short.").max(120),
   clientPhone: z.string().trim().min(10, "Invalid phone number.").max(30),
   notes: z.string().trim().max(1000).optional(),
+  dependentName: z.string().trim().min(2).max(120).optional(),
   isGuest: z.boolean().optional(),
   payFullPrice: z.boolean().optional(),
   initialStatus: z.enum(["PENDING", "CONFIRMED"]).optional(),
@@ -161,7 +164,7 @@ export const scheduleBlockOpenApiSchema = {
 
 export const createScheduleBlockResponseOpenApiSchema = {
   type: "object",
-  required: ["block", "affectedAppointments"],
+  required: ["block", "affectedAppointments", "whatsappNotificationsDispatched"],
   properties: {
     block: scheduleBlockOpenApiSchema,
     affectedAppointments: {
@@ -190,6 +193,7 @@ export const createScheduleBlockResponseOpenApiSchema = {
         },
       },
     },
+    whatsappNotificationsDispatched: { type: "boolean" },
   },
 } as const;
 
