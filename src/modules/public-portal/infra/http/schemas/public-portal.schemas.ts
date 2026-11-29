@@ -81,7 +81,7 @@ export const publicPaymentChargeOpenApiSchema = {
   properties: {
     paymentId: { type: "string", format: "uuid", nullable: true },
     amountCents: { type: "integer" },
-    status: { type: "string", enum: ["PENDING", "CONFIRMED", "EXPIRED", "CANCELED"] },
+    status: { type: "string", enum: ["PENDING", "CONFIRMED", "EXPIRED", "CANCELED", "REFUNDED", "RETAINED"] },
     qrCodeBase64: { type: "string", nullable: true },
     copyPaste: { type: "string", nullable: true },
     checkoutUrl: { type: "string", nullable: true },
@@ -132,6 +132,7 @@ export const publicStorefrontResponseOpenApiSchema = {
       properties: {
         enabled: { type: "boolean" },
         depositPercentage: { type: "integer" },
+        fixedAmountCents: { type: "integer", nullable: true },
         autoRefundHours: { type: "integer" },
         noShowPolicy: { type: "string" },
         hasActivePaymentProvider: { type: "boolean" },
@@ -330,7 +331,7 @@ export const publicPaymentStatusResponseOpenApiSchema = {
   required: ["paymentId", "status", "expiresAt", "paidAt"],
   properties: {
     paymentId: { type: "string", format: "uuid" },
-    status: { type: "string", enum: ["PENDING", "CONFIRMED", "EXPIRED", "CANCELED"] },
+    status: { type: "string", enum: ["PENDING", "CONFIRMED", "EXPIRED", "CANCELED", "REFUNDED", "RETAINED"] },
     expiresAt: { type: "string", format: "date-time", nullable: true },
     paidAt: { type: "string", format: "date-time", nullable: true },
   },

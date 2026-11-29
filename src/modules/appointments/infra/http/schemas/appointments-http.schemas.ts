@@ -58,6 +58,7 @@ export const availabilityQuerySchema = z.object({
 
 export const ownerAvailabilityQuerySchema = availabilityQuerySchema.omit({ date: true, timezone: true }).extend({
   appointmentId: z.string().uuid().optional(),
+  durationMinutes: z.coerce.number().int().positive().max(720).optional(),
 });
 
 const clientDataSchema = z.object({
@@ -81,6 +82,7 @@ export const createPublicAppointmentBodySchema = z.object({
 // Payload interno do OWNER permite escolher initialStatus (CONFIRMED por padrão), mas nunca endsAt.
 export const createOwnerAppointmentBodySchema = z.object({
   serviceId: z.string().uuid("Invalid serviceId."),
+  additionalServiceIds: z.array(z.string().uuid("Invalid additionalServiceId.")).max(10).optional(),
   collaboratorId: z.string().uuid("Invalid collaboratorId."),
   startsAt: isoDateTimeSchema,
   clientName: z.string().trim().min(2, "Client name is too short.").max(120),
@@ -237,6 +239,19 @@ export const appointmentOpenApiSchema = {
     commissionPercentageSnapshot: { type: "number" },
     createdAt: { type: "string", format: "date-time" },
     updatedAt: { type: "string", format: "date-time" },
+    replacedAppointment: {
+      type: "object",
+      nullable: true,
+      properties: {
+        id: { type: "string", format: "uuid" },
+        startsAt: { type: "string", format: "date-time" },
+        endsAt: { type: "string", format: "date-time" },
+        serviceId: { type: "string", format: "uuid" },
+        serviceName: { type: "string" },
+        collaboratorId: { type: "string", format: "uuid" },
+        status: { type: "string" },
+      },
+    },
   },
 } as const;
 

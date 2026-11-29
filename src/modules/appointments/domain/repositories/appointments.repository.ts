@@ -51,6 +51,13 @@ export interface CreateAppointmentAuditLogInput {
   afterSnapshot?: Record<string, unknown> | null;
 }
 
+export type ClubCoverageStatus = "COVERED" | "OUT_OF_PLAN_COVERAGE";
+
+export interface ClubCoverageEvaluation {
+  status: ClubCoverageStatus;
+  notice: string | null;
+}
+
 export interface BookingPolicyOptions {
   now: Date;
   ai: boolean;
@@ -61,6 +68,18 @@ export interface BookingPolicyOptions {
   localDayEnd?: Date | undefined;
   dayOfWeek: number;
   expected?: Pick<Appointment, "status" | "startsAt" | "collaboratorId">;
+  onReplacedAppointment?: ((replaced: ReplacedAppointmentSummary) => void) | undefined;
+  onCoverageEvaluated?: ((coverage: ClubCoverageEvaluation) => void) | undefined;
+}
+
+export interface ReplacedAppointmentSummary {
+  id: string;
+  startsAt: string;
+  endsAt: string;
+  serviceId: string;
+  serviceName: string;
+  collaboratorId: string;
+  status: string;
 }
 
 export interface AppointmentsRepository {
@@ -68,7 +87,11 @@ export interface AppointmentsRepository {
    * Cria o agendamento de forma atômica sob lock exclusivo por (companyId, collaboratorId),
    * rejeitando com AppointmentTimeConflictError caso exista qualquer agendamento ativo sobreposto.
    */
-  createWithLock(appointment: Appointment, details?: PublicBookingDetails, policy?: BookingPolicyOptions): Promise<void | Appointment>;
+  createWithLock(
+    appointment: Appointment,
+    details?: PublicBookingDetails,
+    policy?: BookingPolicyOptions,
+  ): Promise<void | Appointment>;
 
   /**
    * Reprograma o agendamento de forma atômica sob lock exclusivo por (companyId, collaboratorId),

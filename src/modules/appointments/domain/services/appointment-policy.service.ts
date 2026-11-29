@@ -116,11 +116,10 @@ export class AppointmentPolicyService {
       now.getTime() < membership.dueAt.getTime() + membership.gracePeriodDays * 86_400_000;
     if (payFullPrice || (membership.status !== "ACTIVE" && !inGracePeriod)) return false;
 
+    // Nunca bloqueia o agendamento quando o dia da semana não é coberto pelo Clube VIP:
+    // segue como atendimento avulso pelo preço cheio, mantendo a isenção de sinal do assinante.
     if (membership.allowedDaysOfWeek !== null && !membership.allowedDaysOfWeek.includes(dayOfWeek)) {
-      throw new AppointmentPolicyError(
-        "PLAN_DAY_RESTRICTED",
-        "O benefício não vale nesse dia. Ofereça agendamento avulso pelo preço cheio ou upgrade de plano.",
-      );
+      return false;
     }
     return true;
   }

@@ -294,8 +294,11 @@ export class PublicPortalService {
     );
 
     const depositPolicy = company.depositPolicy;
+    const hasFixedOrPercentageDeposit =
+      (typeof depositPolicy.fixedAmountCents === "number" && depositPolicy.fixedAmountCents > 0) ||
+      depositPolicy.depositPercentage > 0;
     const depositRequiredByPolicy =
-      !isActiveSubscriber && depositPolicy.enabled && depositPolicy.depositPercentage > 0;
+      !isActiveSubscriber && depositPolicy.enabled && hasFixedOrPercentageDeposit;
 
     // Comportamento fail-closed: se o estabelecimento exige sinal mas não há provedor online ativo,
     // rejeita antes de criar o agendamento para não furar a política anti-no-show.

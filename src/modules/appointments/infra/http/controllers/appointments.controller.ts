@@ -98,6 +98,7 @@ export class AppointmentsController {
     const appointment = await this.createAppointmentUseCase.executeInternal({
       actor,
       serviceId: body.serviceId,
+      additionalServiceIds: body.additionalServiceIds,
       collaboratorId: body.collaboratorId,
       startsAt: body.startsAt,
       clientName: body.clientName,

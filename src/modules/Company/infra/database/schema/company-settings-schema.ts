@@ -25,9 +25,13 @@ const mapsUrl = z.string().trim().max(2048).url().refine((raw) => {
       (url.hostname.startsWith("maps.") || /^\/maps(?:\/|$)/.test(url.pathname)));
 }, "Informe um link HTTPS do Google Maps.");
 const onlinePayment = z.object({
-  enabled: z.boolean(), depositPercentage: z.number().int().min(0).max(100),
-  pixKeyType: z.enum(["CNPJ", "EMAIL", "PHONE", "EVP"]), pixKey: z.string().trim().max(160),
-  autoRefundHours: z.number().int().min(0).max(720), noShowPolicy: z.string().trim().max(1000),
+  enabled: z.boolean(),
+  depositPercentage: z.number().int().min(0).max(100),
+  fixedAmountCents: z.number().int().min(0).nullable().optional(),
+  pixKeyType: z.enum(["CNPJ", "EMAIL", "PHONE", "EVP"]),
+  pixKey: z.string().trim().max(160),
+  autoRefundHours: z.number().int().min(0).max(720),
+  noShowPolicy: z.string().trim().max(1000),
 });
 const reminders = z.object({
   enabled: z.boolean(), hours: z.literal([1, 2, 4, 24]),
@@ -109,7 +113,27 @@ const clientFieldsPatch = publicClientFields.partial().catchall(mode).refine((fi
   Object.keys(fields).every((key) => Object.hasOwn(publicClientFields.shape, key) || privateClientFieldKeys.has(key)),
   "Campo de cliente desconhecido.",
 );
+export const onlineBookingPatchSchema = z.object({
+  slotIntervalMinutes: z.literal([0, 15, 20, 30, 60]).optional(),
+  bookingInterval: z.literal([0, 15, 20, 30, 60]).optional(),
+  maxAdvanceDays: z.number().int().min(1).nullable().optional(),
+  maxAdvanceBookingDays: z.number().int().min(1).nullable().optional(),
+  minAdvanceMinutes: z.literal([0, 30, 60, 120, 1440]).optional(),
+  leadTime: z.literal([0, 30, 60, 120, 1440]).optional(),
+  allowClientCancel: z.boolean().optional(),
+  cancelDeadlineHours: z.number().int().min(0).optional(),
+  cancelLeadTime: z.number().int().min(0).optional(),
+  allowClientConfirm: z.boolean().optional(),
+  allowClientReschedule: z.boolean().optional(),
+  maxActiveBookingsPerClient: z.number().int().min(1).nullable().optional(),
+  autoCancelPreviousBooking: z.boolean().optional(),
+  newBookingCancelsPrevious: z.boolean().optional(),
+});
+
 export const settingsPatchSchema = settingsSchema.partial().extend({
+  pauseAiAfterBooking: settingsSchema.shape.pauseAiAfterBooking.removeDefault().optional(),
+  offerClubToNewClients: settingsSchema.shape.offerClubToNewClients.removeDefault().optional(),
+  storeKnowledge: settingsSchema.shape.storeKnowledge.removeDefault().optional(),
   countryCode: settingsSchema.shape.countryCode.removeDefault().optional(),
   maxAdvanceBookingDays: settingsSchema.shape.maxAdvanceBookingDays.removeDefault().optional(),
   allowClientCancel: settingsSchema.shape.allowClientCancel.removeDefault().optional(),
@@ -117,6 +141,7 @@ export const settingsPatchSchema = settingsSchema.partial().extend({
   allowClientReschedule: settingsSchema.shape.allowClientReschedule.removeDefault().optional(),
   maxActiveBookingsPerClient: settingsSchema.shape.maxActiveBookingsPerClient.removeDefault().optional(),
   newBookingCancelsPrevious: settingsSchema.shape.newBookingCancelsPrevious.removeDefault().optional(),
+  onlineBooking: onlineBookingPatchSchema.optional(),
   clientFields: clientFieldsPatch.optional(),
   reminders: reminders.refine((value) =>
     (value.template !== "whatsapp" || !!value.servicePhone) && (value.template !== "external" || !!value.externalUrl),

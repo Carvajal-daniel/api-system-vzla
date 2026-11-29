@@ -25,10 +25,9 @@ describe("AppointmentPolicyService", () => {
       .toThrow(expect.objectContaining({ reasonCode: "SUBSCRIBER_ACTIVE_APPOINTMENT_EXISTS", currentAppointment: current }));
   });
 
-  it("allows plan benefit only on eligible days, with an explicit full-price option", () => {
+  it("allows plan benefit only on eligible days and falls back to full price without blocking on non-covered days", () => {
     expect(AppointmentPolicyService.evaluate(booking)).toBe(true);
-    expect(() => AppointmentPolicyService.evaluate({ ...booking, dayOfWeek: 0 }))
-      .toThrow(expect.objectContaining({ reasonCode: "PLAN_DAY_RESTRICTED" }));
+    expect(AppointmentPolicyService.evaluate({ ...booking, dayOfWeek: 0 })).toBe(false);
     expect(AppointmentPolicyService.evaluate({ ...booking, dayOfWeek: 0, payFullPrice: true })).toBe(false);
     expect(AppointmentPolicyService.evaluate({ ...booking, dayOfWeek: 0, membership: { ...active, allowedDaysOfWeek: null } })).toBe(true);
   });

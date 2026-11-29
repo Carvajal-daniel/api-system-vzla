@@ -78,20 +78,25 @@ describe.skipIf(!process.env.PHASE_1_TEST_DATABASE_URL)("Phase 1 on PostgreSQL",
     });
   }
 
-  it("serializes concurrent bookings by the same subscriber across professionals", async () => {
+  it("serializes concurrent bookings by the same subscriber across professionals and replaces the previous active booking", async () => {
     await enroll();
+    const replaced: string[] = [];
     const pending = await Promise.allSettled([
-      repository.createWithLock(appointment(120), undefined, policy),
-      repository.createWithLock(appointment(180, phone, collaboratorIds[1]), undefined, policy),
+      repository.createWithLock(appointment(120), undefined, {
+        ...policy,
+        onReplacedAppointment: (item) => replaced.push(item.id),
+      }),
+      repository.createWithLock(appointment(180, phone, collaboratorIds[1]), undefined, {
+        ...policy,
+        onReplacedAppointment: (item) => replaced.push(item.id),
+      }),
     ]);
-    const created = pending.find((result) => result.status === "fulfilled")?.value;
-    const rejected = pending.find((result) => result.status === "rejected")?.reason;
-    expect(created?.servicePriceInCentsSnapshot).toBe(0);
-    expect(rejected).toMatchObject({
-      reasonCode: "SUBSCRIBER_ACTIVE_APPOINTMENT_EXISTS",
-      currentAppointment: { id: created?.id },
-    });
-    expect(await repository.list({ companyId })).toHaveLength(1);
+    const fulfilled = pending.filter((result) => result.status === "fulfilled");
+    expect(fulfilled).toHaveLength(2);
+    expect(replaced).toHaveLength(1);
+    const all = await repository.list({ companyId });
+    expect(all.filter((item) => item.status === "CONFIRMED")).toHaveLength(1);
+    expect(all.filter((item) => item.status === "CANCELED")).toHaveLength(1);
   });
 
   it("rolls back the cancellation on slot conflict and replaces the booking atomically after retry", async () => {
@@ -112,16 +117,14 @@ describe.skipIf(!process.env.PHASE_1_TEST_DATABASE_URL)("Phase 1 on PostgreSQL",
       .toEqual([expect.objectContaining({ appointmentsCreatedByAi: 2, appointmentsCreatedManual: 1 })]);
   });
 
-  it("returns the day restriction, accepts an explicit full-price booking, and keeps guests at full price", async () => {
+  it("allows booking at full price without blocking on non-covered days and keeps guests at full price", async () => {
     await enroll([2]);
-    await expect(repository.createWithLock(appointment(120), undefined, policy))
-      .rejects.toMatchObject({ reasonCode: "PLAN_DAY_RESTRICTED" });
-    const guest = await repository.createWithLock(appointment(120), undefined, { ...policy, isGuest: true });
-    const paid = await repository.createWithLock(appointment(180), undefined, { ...policy, payFullPrice: true });
-    expect([guest.servicePriceInCentsSnapshot, paid.servicePriceInCentsSnapshot]).toEqual([5000, 5000]);
+    const outOfPlan = await repository.createWithLock(appointment(120), undefined, policy);
+    const guest = await repository.createWithLock(appointment(180), undefined, { ...policy, isGuest: true });
+    expect([outOfPlan.servicePriceInCentsSnapshot, guest.servicePriceInCentsSnapshot]).toEqual([5000, 5000]);
     const rows = await db.select().from(AppointmentTable).where(eq(AppointmentTable.companyId, companyId));
+    expect(rows.find((row) => row.id === outOfPlan.id)).toMatchObject({ isGuest: false, usesClubBenefit: false });
     expect(rows.find((row) => row.id === guest.id)).toMatchObject({ isGuest: true, usesClubBenefit: false });
-    expect(rows.find((row) => row.id === paid.id)).toMatchObject({ isGuest: false, usesClubBenefit: false });
   });
 
   it("honors recorded grace days and charges full price when the grace period ends", async () => {

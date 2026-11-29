@@ -26,6 +26,7 @@ import {
   LoyaltyRewardsTable,
 } from "../../../loyalty/infra/database/schema/loyalty-schema.js";
 import { PaymentChargeTable } from "../../../payments/infra/database/schema/payments-schema.js";
+import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
@@ -224,8 +225,15 @@ export class DrizzleAiBookingContextProvider
       this.scheduleBlocksRepository,
       this.appointmentsRepository,
     );
+  private readonly depositCancellationService = new DepositCancellationService();
   private readonly updateAppointmentStatusUseCase =
-    new UpdateAppointmentStatusUseCase(this.appointmentsRepository);
+    new UpdateAppointmentStatusUseCase(
+      this.appointmentsRepository,
+      undefined,
+      undefined,
+      undefined,
+      this.depositCancellationService,
+    );
   private readonly paymentsRepository = new PaymentsRepository();
 
   private async loadCatalog(companyId: string): Promise<{
@@ -1344,6 +1352,13 @@ export class DrizzleAiBookingContextProvider
             initialStatus: requiresDeposit ? "PENDING" : "CONFIRMED",
           });
 
+          const replacedAppointment = created.replacedAppointment
+            ? {
+                ...created.replacedAppointment,
+                ...formatLocalSlot(created.replacedAppointment.startsAt),
+              }
+            : null;
+
           if (!requiresDeposit) {
             return {
               success: true,
@@ -1356,10 +1371,13 @@ export class DrizzleAiBookingContextProvider
               serviceName: created.serviceNameSnapshot,
               collaboratorId: created.collaboratorId,
               coveredByClub: created.usesClubBenefit,
+              ...(created.coverageStatus ? { coverageStatus: created.coverageStatus } : {}),
+              ...(created.coverageNotice ? { coverageNotice: created.coverageNotice } : {}),
               requiresDeposit: false,
               pauseAiAfterBooking: operationalRules.pauseAiAfterBooking ?? true,
               depositAmountCents: 0,
               payment: null,
+              replacedAppointment,
             };
           }
 
@@ -1394,6 +1412,7 @@ export class DrizzleAiBookingContextProvider
                 checkoutUrl: null,
                 expiresAt: charge.expiresAt ? charge.expiresAt.toISOString() : null,
               },
+              replacedAppointment,
             };
           } catch (paymentError) {
             // Libera a pré-reserva PENDING caso a geração do Pix do sinal falhe.

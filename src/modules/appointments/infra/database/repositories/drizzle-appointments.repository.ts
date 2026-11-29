@@ -184,6 +184,14 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         const dayEnd = policy.localDayEnd ?? new Date(dayStart.getTime() + 86_400_000);
 
         const membership = await findMembership(tx, appointment, policy.now);
+        const allowsDependents =
+          membership?.status === "ACTIVE" && membership.allowMultipleBookingsPerDay === true;
+        const hasDependentLabel = Boolean(
+          (policy.dependentName && policy.dependentName.trim().length >= 2) ||
+            (appointment.notes && /dependente\s*[:\-]/i.test(appointment.notes)),
+        );
+        const isDistinctDependentBooking = allowsDependents && hasDependentLabel;
+
         const sameDayRows = await tx.select().from(AppointmentTable).where(and(
           eq(AppointmentTable.companyId, appointment.companyId),
           clientPhoneMatch,
@@ -193,22 +201,57 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
           lt(AppointmentTable.startsAt, dayEnd),
         )).orderBy(asc(AppointmentTable.startsAt)).limit(3);
 
-        const [existing] = membership?.status === "ACTIVE" ? await tx.select().from(AppointmentTable).where(and(
+        const futureActiveRows = await tx.select().from(AppointmentTable).where(and(
           eq(AppointmentTable.companyId, appointment.companyId),
           clientPhoneMatch,
           eq(AppointmentTable.isGuest, false),
           inArray(AppointmentTable.status, [...ACTIVE_BOOKING_STATUSES]),
           gt(AppointmentTable.startsAt, new Date(Math.max(Date.now(), policy.now.getTime()))),
-        )).orderBy(asc(AppointmentTable.startsAt)).limit(1) : [];
+        )).orderBy(asc(AppointmentTable.startsAt)).limit(10);
 
-        const firstSameDay = sameDayRows[0];
+        // Regra de substituição automática: quando o cliente já possui agendamento futuro ativo
+        // e não se trata de dependente distinto no plano Pai & Filho, cancela automaticamente
+        // o(s) anterior(es) dentro da mesma transação antes de criar o novo.
+        const toReplaceById = new Map<string, (typeof futureActiveRows)[number]>();
+        if (!isDistinctDependentBooking) {
+          for (const row of futureActiveRows) toReplaceById.set(row.id, row);
+          for (const row of sameDayRows) toReplaceById.set(row.id, row);
+        }
+
+        const toReplace = Array.from(toReplaceById.values());
+        if (toReplace.length > 0) {
+          await tx.update(AppointmentTable).set({
+            status: "CANCELED",
+            cancellationReason: policy.ai
+              ? "Substituído automaticamente por novo agendamento via WhatsApp IA."
+              : "Substituído automaticamente por novo agendamento do cliente.",
+            updatedAt: policy.now,
+          }).where(and(
+            eq(AppointmentTable.companyId, appointment.companyId),
+            inArray(AppointmentTable.id, toReplace.map((row) => row.id)),
+          ));
+
+          const primaryReplaced = toReplace[0]!;
+          policy.onReplacedAppointment?.({
+            id: primaryReplaced.id,
+            startsAt: primaryReplaced.startsAt.toISOString(),
+            endsAt: primaryReplaced.endsAt.toISOString(),
+            serviceId: primaryReplaced.serviceId,
+            serviceName: primaryReplaced.serviceNameSnapshot,
+            collaboratorId: primaryReplaced.collaboratorId,
+            status: primaryReplaced.status,
+          });
+        }
+
+        const effectiveSameDayRows = toReplace.length > 0 ? [] : sameDayRows;
+        const firstSameDay = effectiveSameDayRows[0];
         usesClubBenefit = AppointmentPolicyService.evaluate({
           membership,
           dayOfWeek: policy.dayOfWeek,
           now: policy.now,
           isGuest,
           payFullPrice: policy.payFullPrice === true || membership?.included === false,
-          sameDayCount: sameDayRows.length,
+          sameDayCount: effectiveSameDayRows.length,
           dependentName: policy.dependentName,
           notes: appointment.notes,
           ...(firstSameDay ? { sameDayExisting: {
@@ -220,16 +263,29 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
             collaboratorId: firstSameDay.collaboratorId,
             status: firstSameDay.status,
           } } : {}),
-          ...(existing ? { existing: {
-            id: existing.id,
-            startsAt: existing.startsAt.toISOString(),
-            endsAt: existing.endsAt.toISOString(),
-            serviceId: existing.serviceId,
-            serviceName: existing.serviceNameSnapshot,
-            collaboratorId: existing.collaboratorId,
-            status: existing.status,
-          } } : {}),
         });
+
+        // Reporta status de cobertura VIP para que API e Recepcionista IA comuniquem cobrança avulsa sem bloqueio nem sinal.
+        if (membership && !isGuest) {
+          if (usesClubBenefit) {
+            policy.onCoverageEvaluated?.({ status: "COVERED", notice: null });
+          } else if (membership.status === "ACTIVE") {
+            const outOfDay =
+              membership.allowedDaysOfWeek !== null &&
+              !membership.allowedDaysOfWeek.includes(policy.dayOfWeek);
+            const outOfService = membership.included === false;
+            const reasonText =
+              outOfDay && outOfService
+                ? "este dia e serviço"
+                : outOfDay
+                  ? "este dia"
+                  : "este serviço";
+            policy.onCoverageEvaluated?.({
+              status: "OUT_OF_PLAN_COVERAGE",
+              notice: `Seu plano VIP não cobre ${reasonText}; o atendimento foi agendado no valor avulso, mantendo sua isenção de sinal.`,
+            });
+          }
+        }
       }
 
       await acquireSlotLock(tx, appointment);

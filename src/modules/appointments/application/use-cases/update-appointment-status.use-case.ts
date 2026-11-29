@@ -38,12 +38,23 @@ export interface OnAppointmentCompletedSurveyHook {
   }): Promise<unknown>;
 }
 
+export interface OnAppointmentDepositPolicyHook {
+  resolveForAppointmentStatusChange(input: {
+    companyId: string;
+    appointmentId: string;
+    targetStatus: "CANCELED" | "NO_SHOW";
+    startsAt: Date;
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 export class UpdateAppointmentStatusUseCase {
   constructor(
     private readonly appointmentsRepository: AppointmentsRepository,
     private readonly waitlistHook?: OnAppointmentCanceledHook,
     private readonly loyaltyReleaseHook?: OnAppointmentLoyaltyReleaseHook,
     private readonly completedSurveyHook?: OnAppointmentCompletedSurveyHook,
+    private readonly depositPolicyHook?: OnAppointmentDepositPolicyHook,
   ) {}
 
   async execute(
@@ -107,6 +118,24 @@ export class UpdateAppointmentStatusUseCase {
         );
       } catch {
         // Isola falhas de fidelidade para nunca abortar a atualização de status.
+      }
+    }
+
+    // Política Anti-Falta e Reembolso de Sinal: reembolsa se cancelado no prazo, retém se fora do prazo ou NO_SHOW.
+    if (
+      (input.status === "CANCELED" || input.status === "NO_SHOW") &&
+      this.depositPolicyHook
+    ) {
+      try {
+        await this.depositPolicyHook.resolveForAppointmentStatusChange({
+          companyId: actor.companyId,
+          appointmentId: appointment.id,
+          targetStatus: input.status,
+          startsAt,
+          now,
+        });
+      } catch {
+        // Isola falhas no processamento do sinal para nunca reverter a transição de status já persistida.
       }
     }
 

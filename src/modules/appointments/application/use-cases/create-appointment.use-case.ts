@@ -8,7 +8,12 @@ import {
   SchedulingServiceNotFoundError,
   UnauthorizedSchedulingActionError,
 } from "../../domain/errors/appointment-errors.js";
-import type { AppointmentsRepository, PublicBookingDetails } from "../../domain/repositories/appointments.repository.js";
+import type {
+  AppointmentsRepository,
+  ClubCoverageEvaluation,
+  PublicBookingDetails,
+  ReplacedAppointmentSummary,
+} from "../../domain/repositories/appointments.repository.js";
 import type { ScheduleBlocksRepository } from "../../domain/repositories/schedule-blocks.repository.js";
 import type { SchedulingContextLookupRepository } from "../../domain/repositories/scheduling-context-lookup.repository.js";
 import { AvailabilityCalculator, companySlotStep, getCompanyHours, isWithinPublicBookingWindow } from "../../domain/services/availability-calculator.js";
@@ -61,6 +66,7 @@ export class CreateAppointmentUseCase {
     return this.createValidatedAppointment({
       companyId: input.actor.companyId,
       serviceId: input.serviceId,
+      additionalServiceIds: input.additionalServiceIds,
       collaboratorId: input.collaboratorId,
       startsAt: input.startsAt,
       clientName: input.clientName,
@@ -78,6 +84,7 @@ export class CreateAppointmentUseCase {
   private async createValidatedAppointment(params: {
     companyId: string;
     serviceId: string;
+    additionalServiceIds?: string[] | undefined;
     collaboratorId: string;
     startsAt: Date;
     clientName: string;
@@ -142,9 +149,33 @@ export class CreateAppointmentUseCase {
       throw new CollaboratorNotEnabledForServiceError();
     }
 
-    // Deriva sempre endsAt a partir de startsAt + service.durationMinutes no backend.
+    // Resolve serviços adicionais ativos para unificar duração total e preço entre disponibilidade e criação.
+    const uniqueAdditionalIds = [...new Set(params.additionalServiceIds ?? [])].filter(
+      (id) => id !== service.id,
+    );
+    const additionalServices = uniqueAdditionalIds.length
+      ? (
+          await Promise.all(
+            uniqueAdditionalIds.map((id) =>
+              this.lookupRepository.findServiceById(params.companyId, id),
+            ),
+          )
+        ).filter((item): item is NonNullable<typeof item> => Boolean(item?.active))
+      : [];
+
+    const totalDurationMinutes =
+      service.durationMinutes +
+      additionalServices.reduce((sum, item) => sum + item.durationMinutes, 0);
+    const totalPriceInCents =
+      service.priceInCents +
+      additionalServices.reduce((sum, item) => sum + item.priceInCents, 0);
+    const combinedServiceName = additionalServices.length
+      ? [service.name, ...additionalServices.map((item) => item.name)].join(" + ")
+      : service.name;
+
+    // Deriva sempre endsAt a partir de startsAt + duração total no backend.
     const derivedEndsAt = new Date(
-      params.startsAt.getTime() + service.durationMinutes * 60_000,
+      params.startsAt.getTime() + totalDurationMinutes * 60_000,
     );
     const localStart = getLocalDateTimeParts(params.startsAt, company.timezone);
     if (params.publicBooking && !isWithinPublicBookingWindow(company, params.now, localStart.dateString)) {
@@ -168,7 +199,7 @@ export class CreateAppointmentUseCase {
     // Validação integral no domínio (futuro, expediente, descanso e bloqueios) sem assumir consulta prévia a /availability.
     AvailabilityCalculator.validateSlotAvailability({
       startsAt: params.startsAt,
-      serviceDurationMinutes: service.durationMinutes,
+      serviceDurationMinutes: totalDurationMinutes,
       timezone: company.timezone,
       now: new Date(params.now.getTime() + (params.publicBooking ? company.leadTime ?? 0 : 0) * 60_000),
       step: companySlotStep(company, params.publicBooking),
@@ -216,13 +247,15 @@ export class CreateAppointmentUseCase {
       startsAt: params.startsAt,
       initialStatus: params.initialStatus,
       notes: effectiveNotes,
-      serviceNameSnapshot: service.name,
-      servicePriceInCentsSnapshot: service.priceInCents,
-      serviceDurationMinutesSnapshot: service.durationMinutes,
+      serviceNameSnapshot: combinedServiceName,
+      servicePriceInCentsSnapshot: totalPriceInCents,
+      serviceDurationMinutesSnapshot: totalDurationMinutes,
       commissionPercentageSnapshot: enabledCollaborator.commissionPercentage,
     });
 
     // Persistência atômica sob lock exclusivo por (companyId, collaboratorId) contra double-booking.
+    let replacedAppointment: ReplacedAppointmentSummary | null = null;
+    let coverage: ClubCoverageEvaluation | null = null;
     const saved = await this.appointmentsRepository.createWithLock(appointment, details, {
       now: params.now,
       ai: params.ai ?? false,
@@ -232,8 +265,14 @@ export class CreateAppointmentUseCase {
       dependentName: trimmedDependent,
       isGuest: params.isGuest,
       payFullPrice: params.payFullPrice,
+      onReplacedAppointment: (replaced) => {
+        replacedAppointment = replaced;
+      },
+      onCoverageEvaluated: (evaluated) => {
+        coverage = evaluated;
+      },
     });
 
-    return toAppointmentOutputDTO(saved ?? appointment);
+    return toAppointmentOutputDTO(saved ?? appointment, replacedAppointment, coverage);
   }
 }

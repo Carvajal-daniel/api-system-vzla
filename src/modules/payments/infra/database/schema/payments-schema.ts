@@ -65,6 +65,9 @@ export const PaymentChargeTable = pgTable("payment_charges", {
   pixCopyPaste: text("pix_copy_paste"),
   expiresAt: timestamp("expires_at", { withTimezone: true }),
   paidAt: timestamp("paid_at", { withTimezone: true }),
+  refundedAt: timestamp("refunded_at", { withTimezone: true }),
+  retainedAt: timestamp("retained_at", { withTimezone: true }),
+  policyNote: text("policy_note"),
 }, (t) => [
   foreignKey({ name: "payment_charges_client_fk", columns: [t.companyId, t.clientId], foreignColumns: [ClientTable.companyId, ClientTable.id] }).onDelete("restrict"),
   uniqueIndex("payment_charges_external_idx").on(t.companyId, t.paymentProvider, t.externalId),
@@ -73,7 +76,7 @@ export const PaymentChargeTable = pgTable("payment_charges", {
   check("payment_charges_reference_check", sql`${t.referenceType} in ('ORDER','SUBSCRIPTION','APPOINTMENT_DEPOSIT')`),
   check("payment_charges_method_check", sql`${t.method} in ('PIX_DYNAMIC','PIX_STATIC','CREDIT_CARD')`),
   check("payment_charges_payment_provider_check", sql`${t.paymentProvider} in ('NONE','ASAAS','MERCADO_PAGO','SANDBOX')`),
-  check("payment_charges_status_check", sql`${t.status} in ('PENDING','CONFIRMED','EXPIRED','CANCELED') and ${t.amountCents} > 0`),
+  check("payment_charges_status_check", sql`${t.status} in ('PENDING','CONFIRMED','EXPIRED','CANCELED','REFUNDED','RETAINED') and ${t.amountCents} > 0`),
 ]);
 
 export const PaymentWebhookEventTable = pgTable("payment_webhook_events", {

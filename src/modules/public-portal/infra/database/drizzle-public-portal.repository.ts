@@ -129,6 +129,7 @@ export class DrizzlePublicPortalRepository implements PublicPortalReadPort {
       depositPolicy: {
         enabled: Boolean(onlinePayment?.enabled),
         depositPercentage: onlinePayment?.depositPercentage ?? 0,
+        fixedAmountCents: onlinePayment?.fixedAmountCents ?? null,
         autoRefundHours: onlinePayment?.autoRefundHours ?? 0,
         noShowPolicy: onlinePayment?.noShowPolicy ?? "",
         hasActivePaymentProvider: isOnlineProviderOperational(provider),

@@ -5,6 +5,7 @@ export type CompanyPaymentProvider = "NONE" | PaymentProvider;
 export interface PublicDepositPolicyDTO {
   enabled: boolean;
   depositPercentage: number;
+  fixedAmountCents?: number | null;
   autoRefundHours: number;
   noShowPolicy: string;
   hasActivePaymentProvider: boolean;
@@ -68,7 +69,7 @@ export interface PublicActiveSubscriptionCoverage {
 export interface PublicPaymentChargeDTO {
   paymentId: string | null;
   amountCents: number;
-  status: "PENDING" | "CONFIRMED" | "EXPIRED" | "CANCELED";
+  status: "PENDING" | "CONFIRMED" | "EXPIRED" | "CANCELED" | "REFUNDED" | "RETAINED";
   qrCodeBase64: string | null;
   copyPaste: string | null;
   checkoutUrl: string | null;
@@ -77,7 +78,7 @@ export interface PublicPaymentChargeDTO {
 
 export interface PublicPaymentStatusDTO {
   paymentId: string;
-  status: "PENDING" | "CONFIRMED" | "EXPIRED" | "CANCELED";
+  status: "PENDING" | "CONFIRMED" | "EXPIRED" | "CANCELED" | "REFUNDED" | "RETAINED";
   expiresAt: string | null;
   paidAt: string | null;
 }

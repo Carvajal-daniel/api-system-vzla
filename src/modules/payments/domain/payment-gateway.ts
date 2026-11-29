@@ -5,7 +5,7 @@ export const chargeReferences = ["ORDER", "SUBSCRIPTION", "APPOINTMENT_DEPOSIT"]
 export const subscriptionStatuses = ["PENDING_PAYMENT", "ACTIVE", "PAST_DUE", "SUSPENDED", "CANCELED"] as const;
 export const subscriptionMethods = ["PIX", "CREDIT_CARD"] as const;
 export const chargeMethods = ["PIX_DYNAMIC", "PIX_STATIC", "CREDIT_CARD"] as const;
-export const chargeStatuses = ["PENDING", "CONFIRMED", "EXPIRED", "CANCELED"] as const;
+export const chargeStatuses = ["PENDING", "CONFIRMED", "EXPIRED", "CANCELED", "REFUNDED", "RETAINED"] as const;
 
 export type ChargeReference = typeof chargeReferences[number];
 export type PaymentProvider = typeof onlinePaymentProviders[number];

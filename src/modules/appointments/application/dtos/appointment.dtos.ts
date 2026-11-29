@@ -1,7 +1,10 @@
 import type { ActorContext } from "../../../../shared/auth/actor-context.js";
 import type {
   AppointmentAuditLogRecord,
+  ClubCoverageEvaluation,
+  ClubCoverageStatus,
   PublicBookingDetails,
+  ReplacedAppointmentSummary,
 } from "../../domain/repositories/appointments.repository.js";
 import type { Appointment } from "../../domain/entities/appointment.entity.js";
 import type {
@@ -35,6 +38,9 @@ export interface AppointmentOutputDTO {
   commissionPercentageSnapshot: number;
   createdAt: string;
   updatedAt: string;
+  replacedAppointment?: ReplacedAppointmentSummary | null;
+  coverageStatus?: ClubCoverageStatus | undefined;
+  coverageNotice?: string | null | undefined;
 }
 
 export interface CreatePublicAppointmentInputDTO {
@@ -55,6 +61,7 @@ export interface CreatePublicAppointmentInputDTO {
 export interface CreateInternalAppointmentInputDTO {
   actor: ActorContext;
   serviceId: string;
+  additionalServiceIds?: string[] | undefined;
   collaboratorId: string;
   startsAt: Date;
   clientName: string;
@@ -135,6 +142,8 @@ export function toAppointmentAuditLogOutputDTO(
 
 export function toAppointmentOutputDTO(
   appointment: Appointment,
+  replacedAppointment?: ReplacedAppointmentSummary | null,
+  coverage?: ClubCoverageEvaluation | null,
 ): AppointmentOutputDTO {
   return {
     id: appointment.id,
@@ -156,5 +165,7 @@ export function toAppointmentOutputDTO(
     commissionPercentageSnapshot: appointment.commissionPercentageSnapshot,
     createdAt: appointment.createdAt.toISOString(),
     updatedAt: appointment.updatedAt.toISOString(),
+    ...(replacedAppointment !== undefined ? { replacedAppointment } : {}),
+    ...(coverage ? { coverageStatus: coverage.status, coverageNotice: coverage.notice } : {}),
   };
 }

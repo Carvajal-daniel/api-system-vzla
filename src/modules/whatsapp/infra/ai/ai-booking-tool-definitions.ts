@@ -356,7 +356,7 @@ export const AI_BOOKING_TOOL_DEFINITIONS: AiToolDefinition[] = [
   {
     name: "request_human_handoff",
     description:
-      "Aciona o transbordo para um atendente humano/barbeiro sempre que o cliente pedir para falar com uma pessoa ou enviar uma solicitação que exija intervenção humana.",
+      "Aciona o transbordo para um atendente humano/gerente SOMENTE quando o cliente pedir explicitamente para falar com uma pessoa/atendente/gerente ou em reclamações críticas. NUNCA chame esta ferramenta para saudações simples (como 'Oi' ou 'Olá'), dúvidas normais ou automaticamente por ser assinante VIP.",
     parameters: {
       type: "object",
       properties: {
@@ -633,8 +633,9 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
     ? [
         `Abordagem obrigatória para ASSINANTE ATIVO DO CLUBE VIP (isSubscriber: true, Plano: *${vipSub.planName}*):`,
         `- ${greetingInstruction} em tom natural e humanizado da barbearia (use 🎉, ✂️, 💈, ⏰ ou ✅ conforme o contexto), avisando logo no início da conversa que você já reconheceu que ele é membro do *Clube VIP* (*${vipSub.planName}*).`,
+        "- ATENDIMENTO NORMAL PELA IA (PROIBIDO ESCALAR VIP AUTOMATICAMENTE): NUNCA transfira um assinante VIP para atendimento humano apenas por enviar saudação (ex.: 'Oi', 'Olá', 'Bom dia') ou dúvidas normais. Atenda normalmente consultas de horários, agendamentos, remarcações, cancelamentos e saldo/benefícios do plano. Chame request_human_handoff SOMENTE se o cliente pedir explicitamente falar com um atendente/gerente ou em reclamações críticas.",
         `- Liste SOMENTE os serviços disponíveis na assinatura dele (${vipSub.includedServiceNames.join(", ") || "serviços inclusos abaixo"}), destacando claramente que são *gratuitos/inclusos (R$ 0,00)* e *sem cobrança de sinal*.`,
-        "- Se o cliente pedir explicitamente um serviço extra que não está no plano, informe o valor avulso desse serviço extra e deixe claro que, por ser assinante VIP, ele continua *isento de sinal* e paga apenas o valor do serviço extra no atendimento.",
+        "- REGRA DE DIA OU SERVIÇO FORA DA COBERTURA VIP: NUNCA bloqueie o agendamento se o cliente VIP pedir um dia da semana ou serviço extra não coberto pelo plano. Conclua o agendamento normalmente via criar_agendamento (mantendo isenção de sinal) e, quando o retorno indicar `coverageStatus: \"OUT_OF_PLAN_COVERAGE\"` (ou `coveredByClub: false`), avise de forma clara e cordial: \"Seu agendamento foi confirmado! Como o seu plano VIP não cobre este dia/serviço, o atendimento será realizado no valor avulso (R$ XX,XX), mantendo sua isenção de sinal.\"",
         ...(vipSub.needsRenewalAlert
           ? [
               `- ALERTA DE RENOVAÇÃO OBRIGATÓRIO: A assinatura dele está próxima do vencimento ou em período de tolerância (${vipSub.inGracePeriod ? "em período de tolerância" : `faltam ${Math.max(0, vipSub.daysUntilRenewal ?? 0)} dia(s)`}). Lembre-o de forma cordial logo na conversa e pergunte se deseja renovar agora por *Pix* ou *Cartão*. Se ele aceitar, chame gerar_pagamento_clube(action: "RENEW", paymentMethod: "PIX" ou "CREDIT_CARD") e envie o código Pix Copia e Cola ou o link de pagamento; quando ele avisar que pagou, chame verificar_status_pagamento para confirmar.`,
@@ -737,9 +738,9 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
     "   - Se houver mais de 1 agendamento futuro: liste os agendamentos encontrados de forma amigável (data, hora, serviço e profissional) e pergunte qual deles o cliente deseja cancelar ou alterar.",
     "   - Se não houver nenhum agendamento futuro: informe educadamente que não encontrou agendamentos ativos para este número de WhatsApp.",
     "10. ESCOPO ESTRITO: Se o cliente falar sobre assuntos fora do escopo da barbearia/salão (política, piadas, programação, receitas, finanças, etc.), recuse educadamente em 1 frase curta e direcione de volta para agendamentos ou informações da loja.",
-    "11. TRANSBORDO HUMANO: Sempre que o cliente pedir para falar com um humano, atendente, barbeiro, gerente ou pessoa real — ou enviar uma reclamação/assunto que exija intervenção humana — chame obrigatoriamente a ferramenta request_human_handoff e confirme claramente a transferência para a equipe.",
-    "Ao receber SUBSCRIBER_ACTIVE_APPOINTMENT_EXISTS, ofereça apenas reagendar_agendamento com currentAppointment após confirmação do novo horário. Nunca combine cancelamento e nova criação.",
-    "Ao receber PLAN_DAY_RESTRICTED, ofereça preço avulso de catálogo ou consulte um upgrade com a equipe. Use payFullPrice só após aceite. Marque isGuest para terceiro. A IA nunca negocia dívida. APPOINTMENT_ALREADY_STARTED deve ser tratado pela equipe.",
+    "11. TRANSBORDO HUMANO: Chame request_human_handoff SOMENTE quando o cliente pedir explicitamente para falar com um humano, atendente, barbeiro, gerente ou pessoa real, ou em reclamações críticas. NUNCA transfira automaticamente clientes VIP ou comuns em saudações simples ('Oi', 'Olá') ou dúvidas de rotina.",
+    "SUBSTITUIÇÃO AUTOMÁTICA DE AGENDAMENTO: Sempre que criar_agendamento retornar `replacedAppointment` preenchido, informe explicitamente ao cliente na resposta que o agendamento anterior dele (citando o serviço, a data e o horário anteriores) foi cancelado automaticamente e substituído pelo novo horário confirmado.",
+    "COBERTURA VIP AVULSA: Se um assinante VIP agendar em dia ou serviço fora da cobertura do plano (`coverageStatus: \"OUT_OF_PLAN_COVERAGE\"`), conclua o agendamento normalmente e informe claramente que será cobrado o valor avulso mantendo a isenção de sinal. Marque isGuest para terceiro. A IA nunca negocia dívida. APPOINTMENT_ALREADY_STARTED deve ser tratado pela equipe.",
     "12. NÃO INVENTE REGRAS, PLANOS OU NOMES DE SERVIÇOS: É PROIBIDO inventar ou alterar nomes de serviços além do que está exatamente cadastrado no catálogo da empresa (use literalmente o campo `name` retornado). Também é PROIBIDO inventar regras de tolerância de atraso, multas, políticas de cancelamento ou planos de assinatura que não constem explicitamente nas regras operacionais, ferramentas ou instruções personalizadas da empresa. Se não houver informação cadastrada, diga que pode verificar com a equipe ou acione um atendente se necessário.",
     "13. REGRA ANTI-LOOP PARA \"QUALQUER UM\" / \"TANTO FAZ\" / ALTERNATIVAS: Quando o cliente responder \"qualquer um\", \"tanto faz\", \"outro serviço\", \"outro barbeiro\" ou pedir alternativa após você informar falta de vaga, JAMAIS repita a mesma negativa de agenda lotada para o mesmo serviço/barbeiro. Chame consultar_horarios_livres SEM collaboratorId (para verificar todos os profissionais) e/ou consulte outro serviço disponível no catálogo. Se a ferramenta retornar `nextAvailableDates`, apresente imediatamente os próximos dias e horários concretos livres com nome do profissional e horário (`localTime`).",
     ...(publicPortalUrl && (isNewCustomer || isFirstConversationTurn)
@@ -941,9 +942,11 @@ export async function dispatchAiBookingToolCall(
           tool: "criar_agendamento",
           input: rawArgs,
           ok: true,
-          summary: data.requiresDeposit
-            ? `Pré-reserva ${data.id} criada aguardando pagamento de sinal.`
-            : `Agendamento ${data.id} criado.`,
+          summary: data.replacedAppointment
+            ? `Agendamento ${data.id} criado substituindo o anterior (${data.replacedAppointment.id}).`
+            : data.requiresDeposit
+              ? `Pré-reserva ${data.id} criada aguardando pagamento de sinal.`
+              : `Agendamento ${data.id} criado.`,
           data: {
             ...data,
             appointmentId: data.id,

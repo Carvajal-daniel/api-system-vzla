@@ -21,6 +21,7 @@ import {
 import { WaitlistUseCase } from "../../../../operations/application/waitlist.use-case.js";
 import { PostVisitSurveyV2Service } from "../../../../operations/application/post-visit-survey-v2.service.js";
 import { LoyaltyService } from "../../../../loyalty/application/loyalty.service.js";
+import { DepositCancellationService } from "../../../../payments/infra/database/deposit-cancellation.service.js";
 import { DrizzleOperationsRepository } from "../../../../operations/infra/database/repositories/drizzle-operations.repository.js";
 import { WhatsAppOperationsNotificationAdapter } from "../../../../operations/infra/notifications/whatsapp-operations-notification.adapter.js";
 import type { AppointmentsRepository } from "../../../domain/repositories/appointments.repository.js";
@@ -121,6 +122,7 @@ export function makeAppointmentsControllers(
 
   const loyaltyService = new LoyaltyService();
   const postVisitSurveyV2Service = new PostVisitSurveyV2Service();
+  const depositCancellationService = new DepositCancellationService();
 
   const appointmentsController = new AppointmentsController(
     new GetAvailabilityUseCase(
@@ -139,6 +141,7 @@ export function makeAppointmentsControllers(
       waitlistHook,
       loyaltyService,
       postVisitSurveyV2Service,
+      depositCancellationService,
     ),
     new RescheduleAppointmentUseCase(
       lookupRepository,

@@ -16,6 +16,8 @@ import { updateCompanyCurrency } from "../database/repositories/update-company-c
 import { CompanyTable } from "../database/schema/companies-schema.js";
 import { AppointmentTable } from "../../../appointments/infra/database/schema/appointments-schema.js";
 import { CollaboratorReviewTable } from "../../../Collaborators/infra/database/schema/collaborator-reviews-schema.js";
+import { CompanyPaymentConfigTable } from "../../../payments/infra/database/schema/payments-schema.js";
+import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
 import { appearanceSchema, ClientProfileFieldsTable, CompanySettingsTable, defaults, publicClientFields, selectedClientFields, settingsPatchSchema, settingsSchema, SurveyTable, type Settings } from "../database/schema/company-settings-schema.js";
 
 async function readSettingsSnapshot(companyId: string) {
@@ -43,8 +45,22 @@ async function snapshot(companyId: string) {
       enablePostVisitSurvey: CompanyTable.enablePostVisitSurvey,
     }).from(CompanyTable).where(eq(CompanyTable.id, companyId)).limit(1),
   ]);
+  const effectiveCancelLeadTime = settings.cancelLeadTime ?? settings.leadTime;
   return {
     ...settings,
+    cancelLeadTime: effectiveCancelLeadTime,
+    onlineBooking: {
+      slotIntervalMinutes: settings.bookingInterval,
+      maxAdvanceDays: settings.maxAdvanceBookingDays,
+      minAdvanceMinutes: settings.leadTime,
+      allowClientCancel: settings.allowClientCancel,
+      cancelDeadlineHours: Math.round(effectiveCancelLeadTime / 60),
+      cancelLeadTime: effectiveCancelLeadTime,
+      allowClientConfirm: settings.allowClientConfirm,
+      allowClientReschedule: settings.allowClientReschedule,
+      maxActiveBookingsPerClient: settings.maxActiveBookingsPerClient,
+      autoCancelPreviousBooking: settings.newBookingCancelsPrevious,
+    },
     slug: companyRow?.slug ?? null,
     countryCodeConfigured,
     googleReviewUrl: companyRow?.googleReviewUrl ?? null,
@@ -131,6 +147,7 @@ export async function companySettingsRoutes(app: FastifyInstance) {
     const { companyId: target } = z.object({ companyId: z.uuid().optional() }).parse(request.params ?? {});
     if (target && target !== companyId) return reply.code(403).send({ message: "Acesso restrito à própria empresa." });
     const body = settingsPatchSchema.extend({
+      country: z.enum(["BR", "VE"]).optional(),
       slug: z.string().trim().min(2).max(120).optional(),
       appearance: appearanceSchema.partial().optional(), palette: appearanceSchema.shape.palette.optional(),
       mode: appearanceSchema.shape.mode.optional(), theme: appearanceSchema.shape.mode.optional(),
@@ -138,7 +155,56 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       googleReviewUrl: z.string().trim().url().max(500).nullable().optional(),
       enablePostVisitSurvey: z.boolean().optional(),
     }).parse(request.body);
-    const { slug: rawSlug, appearance: nested, palette, mode, theme, region, googleReviewUrl, enablePostVisitSurvey, ...preferences } = body;
+    const { country, slug: rawSlug, appearance: nested, palette, mode, theme, region, googleReviewUrl, enablePostVisitSurvey, onlineBooking, ...rawPreferences } = body;
+    // Normaliza o objeto `onlineBooking` (quando enviado) para os campos persistidos em `preferences`,
+    // mantendo compatibilidade total com os campos planos existentes.
+    const normalizedOnlineBooking = onlineBooking
+      ? {
+          ...(onlineBooking.bookingInterval !== undefined
+            ? { bookingInterval: onlineBooking.bookingInterval }
+            : onlineBooking.slotIntervalMinutes !== undefined
+              ? { bookingInterval: onlineBooking.slotIntervalMinutes }
+              : {}),
+          ...(onlineBooking.maxAdvanceBookingDays !== undefined
+            ? { maxAdvanceBookingDays: onlineBooking.maxAdvanceBookingDays }
+            : onlineBooking.maxAdvanceDays !== undefined
+              ? { maxAdvanceBookingDays: onlineBooking.maxAdvanceDays }
+              : {}),
+          ...(onlineBooking.leadTime !== undefined
+            ? { leadTime: onlineBooking.leadTime }
+            : onlineBooking.minAdvanceMinutes !== undefined
+              ? { leadTime: onlineBooking.minAdvanceMinutes }
+              : {}),
+          ...(onlineBooking.allowClientCancel !== undefined ? { allowClientCancel: onlineBooking.allowClientCancel } : {}),
+          ...(onlineBooking.cancelLeadTime !== undefined
+            ? { cancelLeadTime: onlineBooking.cancelLeadTime }
+            : onlineBooking.cancelDeadlineHours !== undefined
+              ? { cancelLeadTime: onlineBooking.cancelDeadlineHours * 60 }
+              : {}),
+          ...(onlineBooking.allowClientConfirm !== undefined ? { allowClientConfirm: onlineBooking.allowClientConfirm } : {}),
+          ...(onlineBooking.allowClientReschedule !== undefined ? { allowClientReschedule: onlineBooking.allowClientReschedule } : {}),
+          ...(onlineBooking.maxActiveBookingsPerClient !== undefined
+            ? { maxActiveBookingsPerClient: onlineBooking.maxActiveBookingsPerClient }
+            : {}),
+          ...(onlineBooking.newBookingCancelsPrevious !== undefined
+            ? { newBookingCancelsPrevious: onlineBooking.newBookingCancelsPrevious }
+            : onlineBooking.autoCancelPreviousBooking !== undefined
+              ? { newBookingCancelsPrevious: onlineBooking.autoCancelPreviousBooking }
+              : {}),
+        }
+      : {};
+    const mergedRawPreferences = { ...normalizedOnlineBooking, ...rawPreferences };
+    const preferences = country && mergedRawPreferences.countryCode === undefined
+      ? { ...mergedRawPreferences, countryCode: country }
+      : mergedRawPreferences;
+    // Ao informar country explicitamente sem region, aplica o fuso horário e a moeda padrão do país (ex.: VE -> America/Caracas + USD).
+    const effectiveRegion = region ?? (
+      country === "VE"
+        ? { timezone: "America/Caracas", currency: "USD" as const }
+        : country === "BR"
+          ? { timezone: "America/Sao_Paulo", currency: "BRL" as const }
+          : undefined
+    );
     const companyColumnUpdates: Partial<typeof CompanyTable.$inferInsert> = {};
     if (googleReviewUrl !== undefined) companyColumnUpdates.googleReviewUrl = googleReviewUrl;
     if (enablePostVisitSurvey !== undefined) companyColumnUpdates.enablePostVisitSurvey = enablePostVisitSurvey;
@@ -188,10 +254,10 @@ export async function companySettingsRoutes(app: FastifyInstance) {
         },
       });
     try {
-      if (region) {
+      if (effectiveRegion) {
         await db.transaction(async (tx) => {
-          await updateCompanyCurrency(tx, companyId, region.currency);
-          await tx.update(CompanyTable).set({ timezone: region.timezone, ...companyColumnUpdates, updatedAt: new Date() })
+          await updateCompanyCurrency(tx, companyId, effectiveRegion.currency);
+          await tx.update(CompanyTable).set({ timezone: effectiveRegion.timezone, ...companyColumnUpdates, updatedAt: new Date() })
             .where(eq(CompanyTable.id, companyId));
           await writePreferences(tx);
         });
@@ -215,8 +281,22 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       }
       throw error;
     }
+
+    // Sincroniza a chave PIX estática na tabela de pagamentos quando atualizada nas regras de sinal.
+    if (preferences.onlinePayment?.pixKey !== undefined) {
+      const normalizedPixKey = preferences.onlinePayment.pixKey.trim() || null;
+      await db
+        .insert(CompanyPaymentConfigTable)
+        .values({ companyId, paymentProvider: "NONE", staticPixKey: normalizedPixKey })
+        .onConflictDoUpdate({
+          target: CompanyPaymentConfigTable.companyId,
+          set: { staticPixKey: normalizedPixKey },
+        });
+    }
+
     return snapshot(companyId);
   }
+  app.patch("/companies/me", owner, patchSettings);
   app.patch("/companies/me/settings", owner, patchSettings);
   app.patch("/companies/:companyId/settings", owner, patchSettings);
   app.patch("/companies/:companyId", owner, patchSettings);
@@ -294,8 +374,21 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       .set({ status: "CANCELED", cancellationReason: "Cancelado pelo cliente", updatedAt: new Date() })
       .where(and(match, inArray(AppointmentTable.status, ["PENDING", "CONFIRMED"]),
         gt(AppointmentTable.startsAt, new Date(Date.now() + effectiveCancelLeadTime * 60_000))))
-      .returning({ id: AppointmentTable.id });
+      .returning({ id: AppointmentTable.id, startsAt: AppointmentTable.startsAt });
     if (!updated) return rejection(409, "PUBLIC_CANCEL_CONFLICT", "Esta reserva não pode mais ser cancelada por este link.");
+
+    // Aplica política anti-falta/reembolso para sinais pagos neste agendamento cancelado pelo cliente.
+    try {
+      await new DepositCancellationService().resolveForAppointmentStatusChange({
+        companyId,
+        appointmentId: updated.id,
+        targetStatus: "CANCELED",
+        startsAt: updated.startsAt,
+      });
+    } catch {
+      // Isola falhas no processamento do sinal para não reverter o cancelamento já confirmado.
+    }
+
     return reply.code(204).send();
   });
 

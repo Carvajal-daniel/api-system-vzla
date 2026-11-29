@@ -1,4 +1,4 @@
-﻿import fastify from "fastify";
+import fastify from "fastify";
 import jwt from "jsonwebtoken";
 import { afterEach, describe, expect, it } from "vitest";
 import { analyticsRoutes } from "./analytics.routes.js";
@@ -34,6 +34,18 @@ describe("GET /analytics/executive-summary access and query contract", () => {
     await app.register(analyticsRoutes);
     const badRange = await app.inject({ method: "GET", url: "/analytics/executive-summary?from=2026-01-08&to=2026-01-01", headers: { authorization: `Bearer ${ownerToken}` } });
     expect(badRange.statusCode).toBe(400);
+
+    const badRevenueRange = await app.inject({ method: "GET", url: "/analytics/revenue-breakdown?from=2026-01-08&to=2026-01-01", headers: { authorization: `Bearer ${ownerToken}` } });
+    expect(badRevenueRange.statusCode).toBe(400);
+
+    const badExpensesRange = await app.inject({ method: "GET", url: "/analytics/expenses-breakdown?from=2026-01-08&to=2026-01-01", headers: { authorization: `Bearer ${ownerToken}` } });
+    expect(badExpensesRange.statusCode).toBe(400);
+
+    const badAiRange = await app.inject({ method: "POST", url: "/analytics/expenses-ai-insights", headers: { authorization: `Bearer ${ownerToken}` }, payload: { from: "2026-01-08", to: "2026-01-01" } });
+    expect(badAiRange.statusCode).toBe(400);
+
+    const collabExpenses = await app.inject({ method: "GET", url: "/analytics/expenses-breakdown?from=2026-01-01&to=2026-01-07", headers: { authorization: `Bearer ${collaboratorToken}` } });
+    expect(collabExpenses.statusCode).toBe(403);
     await app.close();
   });
 });

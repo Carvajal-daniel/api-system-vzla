@@ -241,6 +241,11 @@ export async function appointmentsRoutes(
           required: ["serviceId", "collaboratorId", "startsAt", "clientName", "clientPhone"],
           properties: {
             serviceId: { type: "string", format: "uuid" },
+            additionalServiceIds: {
+              type: "array",
+              items: { type: "string", format: "uuid" },
+              maxItems: 10,
+            },
             collaboratorId: { type: "string", format: "uuid" },
             startsAt: { type: "string", format: "date-time" },
             clientName: { type: "string", minLength: 2, maxLength: 120 },
@@ -278,6 +283,11 @@ export async function appointmentsRoutes(
           required: ["serviceId", "collaboratorId", "startsAt", "clientName", "clientPhone"],
           properties: {
             serviceId: { type: "string", format: "uuid" },
+            additionalServiceIds: {
+              type: "array",
+              items: { type: "string", format: "uuid" },
+              maxItems: 10,
+            },
             collaboratorId: { type: "string", format: "uuid" },
             startsAt: { type: "string", format: "date-time" },
             clientName: { type: "string", minLength: 2, maxLength: 120 },

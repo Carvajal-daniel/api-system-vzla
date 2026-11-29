@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  evaluateDepositCancellationOutcome,
   evaluateDepositPolicy,
   evaluateSubscriptionRenewalAlert,
   isActiveClubSubscriber,
@@ -42,6 +43,30 @@ describe("Unified anti-no-show deposit policy & VIP AI prompt", () => {
     expect(result).toEqual({
       requiresDeposit: true,
       depositAmountCents: 2400,
+      exemptReason: null,
+    });
+  });
+
+  it("prioritizes fixedAmountCents over depositPercentage and caps at total service price", () => {
+    const fixedNormal = evaluateDepositPolicy({
+      policy: { enabled: true, depositPercentage: 50, fixedAmountCents: 1500 },
+      isActiveSubscriber: false,
+      servicePriceInCents: 8000,
+    });
+    expect(fixedNormal).toEqual({
+      requiresDeposit: true,
+      depositAmountCents: 1500,
+      exemptReason: null,
+    });
+
+    const fixedCapped = evaluateDepositPolicy({
+      policy: { enabled: true, depositPercentage: 0, fixedAmountCents: 10000 },
+      isActiveSubscriber: false,
+      servicePriceInCents: 4500,
+    });
+    expect(fixedCapped).toEqual({
+      requiresDeposit: true,
+      depositAmountCents: 4500,
       exemptReason: null,
     });
   });
@@ -116,5 +141,59 @@ describe("Unified anti-no-show deposit policy & VIP AI prompt", () => {
     expect(prompt).toContain("ALERTA DE RENOVAÇÃO OBRIGATÓRIO");
     expect(prompt).toContain("gerar_pagamento_clube");
     expect(prompt).not.toContain("Platinado (id: svc-quimica");
+  });
+
+  it("refunds confirmed deposit when canceled within allowed refund window", () => {
+    const result = evaluateDepositCancellationOutcome({
+      targetStatus: "CANCELED",
+      startsAt: new Date("2026-11-30T18:00:00Z"),
+      now: new Date("2026-11-29T12:00:00Z"), // 30h antes (>= 24h)
+      autoRefundHours: 24,
+      chargeStatus: "CONFIRMED",
+    });
+
+    expect(result.outcome).toBe("REFUND");
+    expect(result.hoursUntilStart).toBe(30);
+    expect(result.policyNote).toContain("Reembolso automático");
+  });
+
+  it("retains confirmed deposit when canceled outside refund window", () => {
+    const result = evaluateDepositCancellationOutcome({
+      targetStatus: "CANCELED",
+      startsAt: new Date("2026-11-29T20:00:00Z"),
+      now: new Date("2026-11-29T12:00:00Z"), // 8h antes (< 24h)
+      autoRefundHours: 24,
+      chargeStatus: "CONFIRMED",
+    });
+
+    expect(result.outcome).toBe("RETAIN");
+    expect(result.hoursUntilStart).toBe(8);
+    expect(result.policyNote).toContain("Sinal retido");
+  });
+
+  it("always retains confirmed deposit when appointment is marked as NO_SHOW", () => {
+    const result = evaluateDepositCancellationOutcome({
+      targetStatus: "NO_SHOW",
+      startsAt: new Date("2026-12-05T15:00:00Z"),
+      now: new Date("2026-11-29T12:00:00Z"),
+      autoRefundHours: 24,
+      chargeStatus: "CONFIRMED",
+    });
+
+    expect(result.outcome).toBe("RETAIN");
+    expect(result.policyNote).toContain("No-Show");
+  });
+
+  it("returns NONE when deposit charge is not confirmed", () => {
+    const result = evaluateDepositCancellationOutcome({
+      targetStatus: "CANCELED",
+      startsAt: new Date("2026-12-05T15:00:00Z"),
+      now: new Date("2026-11-29T12:00:00Z"),
+      autoRefundHours: 24,
+      chargeStatus: "PENDING",
+    });
+
+    expect(result.outcome).toBe("NONE");
+    expect(result.policyNote).toBeNull();
   });
 });

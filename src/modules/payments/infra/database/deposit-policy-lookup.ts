@@ -79,6 +79,7 @@ export async function loadTenantDepositPolicy(
   return {
     enabled: Boolean(onlinePayment?.enabled),
     depositPercentage: onlinePayment?.depositPercentage ?? 0,
+    fixedAmountCents: onlinePayment?.fixedAmountCents ?? null,
     autoRefundHours: onlinePayment?.autoRefundHours ?? 24,
     noShowPolicy: onlinePayment?.noShowPolicy ?? "",
     hasActivePaymentProvider: isOnlineProviderOperational(provider),

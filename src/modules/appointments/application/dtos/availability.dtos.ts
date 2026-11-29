@@ -6,6 +6,7 @@ export interface GetAvailabilityInputDTO {
   date: string; // YYYY-MM-DD
   collaboratorId?: string | undefined;
   appointmentId?: string | undefined;
+  durationMinutes?: number | undefined;
   timezone?: string | undefined;
   now?: Date | undefined;
   actorSource?: SchedulingActorSource | undefined;

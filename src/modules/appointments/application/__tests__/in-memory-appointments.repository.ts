@@ -4,8 +4,10 @@ import { AppointmentTimeConflictError } from "../../domain/errors/appointment-er
 import type {
   AppointmentAuditLogRecord,
   AppointmentsRepository,
+  BookingPolicyOptions,
   CreateAppointmentAuditLogInput,
   ListAppointmentsFilter,
+  PublicBookingDetails,
 } from "../../domain/repositories/appointments.repository.js";
 import { TimeRange } from "../../domain/value-objects/time-range.vo.js";
 
@@ -42,13 +44,54 @@ export class InMemoryAppointmentsRepository implements AppointmentsRepository {
     }
   }
 
-  async createWithLock(appointment: Appointment): Promise<void> {
+  async createWithLock(
+    appointment: Appointment,
+    _details?: PublicBookingDetails,
+    policy?: BookingPolicyOptions,
+  ): Promise<void> {
     await this.withCollaboratorLock(
       appointment.companyId,
       appointment.collaboratorId,
       async () => {
         // Simula latência assíncrona real de banco para comprovar que o lock serializa chamadas simultâneas.
         await Promise.resolve();
+
+        // Espelha a regra de substituição automática de agendamento futuro ativo do mesmo cliente
+        // quando não se trata de dependente distinto ou convidado.
+        if (policy && !policy.isGuest && !policy.dependentName) {
+          const phoneDigits = appointment.clientPhone.replace(/\D/g, "");
+          const targetSuffix = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
+          const activeExisting = this.items.filter((existing) => {
+            if (existing.companyId !== appointment.companyId) return false;
+            if (!existing.blocksAvailability() || existing.isGuest) return false;
+            const existingDigits = existing.clientPhone.replace(/\D/g, "");
+            const existingSuffix =
+              existingDigits.length >= 10 ? existingDigits.slice(-10) : existingDigits;
+            if (existingSuffix !== targetSuffix) return false;
+            return existing.startsAt.getTime() > policy.now.getTime();
+          });
+
+          if (activeExisting.length > 0) {
+            const primary = activeExisting[0]!;
+            for (const old of activeExisting) {
+              old.transitionStatus(
+                "CANCELED",
+                policy.ai
+                  ? "Substituído automaticamente por novo agendamento via WhatsApp IA."
+                  : "Substituído automaticamente por novo agendamento do cliente.",
+              );
+            }
+            policy.onReplacedAppointment?.({
+              id: primary.id,
+              startsAt: primary.startsAt.toISOString(),
+              endsAt: primary.endsAt.toISOString(),
+              serviceId: primary.serviceId,
+              serviceName: primary.serviceNameSnapshot,
+              collaboratorId: primary.collaboratorId,
+              status: "CONFIRMED",
+            });
+          }
+        }
 
         const candidateRange = appointment.toTimeRange();
         const hasConflict = this.items.some(

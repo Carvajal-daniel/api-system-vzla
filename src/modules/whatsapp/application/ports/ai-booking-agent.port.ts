@@ -175,6 +175,18 @@ export interface AiBookingPaymentLinkInfo {
   expiresAt: string | null;
 }
 
+export interface AiBookingReplacedAppointmentInfo {
+  id: string;
+  startsAt: string;
+  endsAt: string;
+  localDate?: string;
+  localTime?: string;
+  serviceId: string;
+  serviceName: string;
+  collaboratorId: string;
+  status: string;
+}
+
 export type AiBookingCreateAppointmentResult =
   | {
       success?: true;
@@ -188,10 +200,13 @@ export type AiBookingCreateAppointmentResult =
       collaboratorId: string;
       servicePriceInCents?: number;
       coveredByClub?: boolean;
+      coverageStatus?: "COVERED" | "OUT_OF_PLAN_COVERAGE" | undefined;
+      coverageNotice?: string | null | undefined;
       requiresDeposit?: boolean;
       pauseAiAfterBooking?: boolean;
       depositAmountCents?: number;
       payment?: AiBookingPaymentLinkInfo | null;
+      replacedAppointment?: AiBookingReplacedAppointmentInfo | null;
     }
   | {
       success: false;

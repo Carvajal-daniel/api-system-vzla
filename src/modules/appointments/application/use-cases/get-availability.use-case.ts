@@ -69,7 +69,12 @@ export class GetAvailabilityUseCase {
     ]);
     if (input.appointmentId && (!existing || existing.serviceId !== serviceId)) throw new AppointmentNotFoundError();
     if ((!service || !service.active) && !existing) throw new SchedulingServiceNotFoundError();
-    const duration = existing?.serviceDurationMinutesSnapshot ?? service!.durationMinutes;
+    // Unifica duração total quando múltiplos serviços são selecionados no modal de agendamento.
+    const baseDuration = existing?.serviceDurationMinutesSnapshot ?? service!.durationMinutes;
+    const duration =
+      input.durationMinutes && input.durationMinutes > baseDuration
+        ? input.durationMinutes
+        : baseDuration;
 
     const results = days.map((day) => ({ ...empty(day.date), serviceDurationMinutes: day.hours === false ? 0 : duration }));
     if (!open.length) return results;

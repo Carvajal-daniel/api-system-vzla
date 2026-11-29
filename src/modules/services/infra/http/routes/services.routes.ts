@@ -27,14 +27,18 @@ export async function servicesRoutes(
   const aiDescriptionRouteOptions = {
     preHandler: staffGuard,
     schema: {
-      tags: ["Services (Owner)"],
-      summary: "Generate a short commercial service description using AI",
+      tags: ["Services (Owner)", "Intelligence (Owner)"],
+      summary: "Generate a short commercial description using AI for services, products, packages, club plans, or promotions",
       security: [{ bearerAuth: [] }],
       body: {
         type: "object",
         required: ["title"],
         properties: {
           title: { type: "string", minLength: 3, maxLength: 120 },
+          context: {
+            type: "string",
+            enum: ["service", "product", "package", "club_plan", "promotion"],
+          },
           durationMinutes: { type: "integer", minimum: 5, maximum: 480 },
           price: { type: "number", minimum: 0 },
           category: { type: "string", maxLength: 80 },
@@ -63,6 +67,18 @@ export async function servicesRoutes(
 
   app.post(
     "/services/ai-description",
+    aiDescriptionRouteOptions,
+    servicesController.generateAiDescription.bind(servicesController),
+  );
+
+  app.post(
+    "/v1/ai/generate-description",
+    aiDescriptionRouteOptions,
+    servicesController.generateAiDescription.bind(servicesController),
+  );
+
+  app.post(
+    "/ai/generate-description",
     aiDescriptionRouteOptions,
     servicesController.generateAiDescription.bind(servicesController),
   );
