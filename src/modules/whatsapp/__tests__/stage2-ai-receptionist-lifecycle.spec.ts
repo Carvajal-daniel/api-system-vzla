@@ -651,6 +651,19 @@ describe("Stage 2 — Block 1: Enriched Context, 10-message Sliding Window & Gem
         collaborators: [
           { id: "c1", name: "Nicolas", specialty: "Barba", serviceIds: ["s1"] },
         ],
+        subscriptionPlans: {
+          enabled: true,
+          notes: null,
+          plans: [
+            {
+              id: "plan-1",
+              name: "Clube Corte & Barba",
+              priceInCents: 14900,
+              includedServiceNames: ["Corte + Barba"],
+              maxMonthlyUses: 4,
+            },
+          ],
+        },
         customerContext: {
           ...recurringSummary,
           registeredName: "Rafael Costa",
@@ -663,7 +676,7 @@ describe("Stage 2 — Block 1: Enriched Context, 10-message Sliding Window & Gem
       tools: {} as AiBookingToolExecutor,
     });
 
-    expect(recurringPrompt).toContain("CLIENTE RECORRENTE (isNewCustomer: false)");
+    expect(recurringPrompt).toContain("CLIENTE RECORRENTE (FREQUENT_CLIENT / não-assinante)");
     expect(recurringPrompt).toContain("*Rafael*");
     expect(recurringPrompt).toContain("Serviço mais frequente: Corte + Barba");
     expect(recurringPrompt).toContain("Profissional preferido: Nicolas (id: c1)");
@@ -672,11 +685,11 @@ describe("Stage 2 — Block 1: Enriched Context, 10-message Sliding Window & Gem
       "Vi no seu histórico que você costuma fazer *Corte + Barba* com o *Nicolas* (geralmente às terças-feiras).",
     );
     expect(recurringPrompt).toContain("PRIORIDADE DO BARBEIRO HABITUAL (*Nicolas*, id: c1)");
+    expect(recurringPrompt).toContain("1 - Agendar horário hoje");
     expect(recurringPrompt).toContain(
-      "1️⃣ *Agendar o de sempre* (basta dizer o dia e horário)",
+      "2 - Assinar o Clube VIP (economize e não pague sinal)",
     );
-    expect(recurringPrompt).toContain("2️⃣ *Ver catálogo de serviços e planos*");
-    expect(recurringPrompt).toContain("3️⃣ *Falar com um atendente*");
+    expect(recurringPrompt).toContain("3 - Ver outros serviços/horários");
 
     // Rede de segurança do formatador remove emojis de calendário e converte **Markdown**.
     expect(

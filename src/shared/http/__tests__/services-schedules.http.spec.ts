@@ -9,6 +9,7 @@ import { CollaboratorServiceEntity } from "../../../modules/services/domain/enti
 import { ServiceEntity } from "../../../modules/services/domain/entities/service.entity.js";
 import { servicesRoutes } from "../../../modules/services/infra/http/routes/services.routes.js";
 import { app } from "../App.js";
+import { getCorsOrigins } from "../../config/env.js";
 import { resetActorStatusVerifier, setActorStatusVerifier } from "../auth/authenticate.js";
 import { registerErrorHandler } from "../error-handler.js";
 
@@ -79,9 +80,10 @@ describe("Services & Work Schedules HTTP Layer (JWT, RBAC, Zod, OpenAPI)", () =>
     });
     expect(collabCreateService.statusCode).toBe(403);
 
+    const otherCollaboratorId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
     const collabUpsertSchedule = await app.inject({
       method: "PUT",
-      url: `/collaborators/${collaboratorId}/work-schedules`,
+      url: `/collaborators/${otherCollaboratorId}/work-schedules`,
       headers: { authorization: `Bearer ${collaboratorToken}` },
       payload: { schedules: [{ dayOfWeek: 1, isWorkingDay: false }] },
     });
@@ -156,17 +158,23 @@ describe("Services & Work Schedules HTTP Layer (JWT, RBAC, Zod, OpenAPI)", () =>
   });
 
   it("handles CORS preflight and allows configured local frontend origin while blocking unknown origins", async () => {
+    const configuredOrigins = getCorsOrigins();
+    const allowedOrigin =
+      Array.isArray(configuredOrigins) && configuredOrigins[0]
+        ? configuredOrigins[0]
+        : "http://localhost:5173";
+
     const preflightAllowed = await app.inject({
       method: "OPTIONS",
       url: "/services",
       headers: {
-        origin: "http://localhost:5173",
+        origin: allowedOrigin,
         "access-control-request-method": "GET",
         "access-control-request-headers": "authorization,content-type",
       },
     });
     expect(preflightAllowed.statusCode).toBe(204);
-    expect(preflightAllowed.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+    expect(preflightAllowed.headers["access-control-allow-origin"]).toBe(allowedOrigin);
 
     const blockedOrigin = await app.inject({
       method: "GET",

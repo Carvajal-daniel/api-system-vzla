@@ -1,13 +1,31 @@
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import type { GatewayCustomer, GatewayPaymentEvent, PaymentGatewayPort, WebhookSignatureContext } from "../../domain/payment-gateway.js";
+import type {
+  CancelChargeResult,
+  CreatePixChargeInput,
+  CreatePixChargeResult,
+  CreateSubscriptionLinkInput,
+  CreateSubscriptionLinkResult,
+  GatewayChargeStatus,
+  GatewayChargeStatusResult,
+  GatewayCustomer,
+  GatewayPaymentEvent,
+  PaymentEnvironment,
+  PaymentGatewayPort,
+  RefundChargeResult,
+  ValidateWebhookSignatureInput,
+  WebhookSignatureContext,
+} from "../../domain/payment-gateway.js";
 import { PaymentError, paymentConflict } from "../../domain/payment-policy.js";
 
 const providerId = z.union([z.string().min(1).max(160), z.number().int().positive()]).transform(String);
 const apiDate = z.iso.datetime({ offset: true }).transform((value) => new Date(value));
 const subscription = z.object({
-  id: providerId, external_reference: providerId.nullish(), init_point: z.url().nullish(),
+  id: providerId,
+  external_reference: providerId.nullish(),
+  init_point: z.url().nullish(),
+  sandbox_init_point: z.url().nullish(),
 });
 const subscriptionPage = z.object({
   results: z.array(subscription),
@@ -148,14 +166,18 @@ function subscriptionReturnUrl() {
 }
 
 export class MercadoPagoPaymentAdapter implements PaymentGatewayPort {
-  constructor(private readonly accessToken: string, private readonly transport = fetch) {}
+  constructor(
+    private readonly accessToken: string,
+    private readonly transport = fetch,
+    private readonly environment: PaymentEnvironment = "PRODUCTION",
+  ) {}
 
   private async request<T>(schema: z.ZodType<T>, path: string, options: {
-    body?: object; idempotencyKey?: string;
+    body?: object; idempotencyKey?: string; method?: "GET" | "POST" | "PUT";
   } = {}): Promise<T> {
     try {
       const response = await this.transport("https://api.mercadopago.com" + path, {
-        method: options.body ? "POST" : "GET",
+        method: options.method ?? (options.body ? "POST" : "GET"),
         headers: {
           Authorization: "Bearer " + this.accessToken,
           Accept: "application/json",
@@ -286,6 +308,157 @@ export class MercadoPagoPaymentAdapter implements PaymentGatewayPort {
       method,
       paidAt: data.date_approved,
       dueDate: cycle?.debit_date.slice(0, 10),
+    };
+  }
+
+  validateWebhookSignature(input: ValidateWebhookSignatureInput): boolean {
+    return this.verifyWebhookSignature(input.receivedSignature, input.expectedSecret, {
+      resourceId: input.resourceId ?? "",
+      requestId: input.requestId ?? "",
+    });
+  }
+
+  async createPixCharge(input: CreatePixChargeInput): Promise<CreatePixChargeResult> {
+    // O Mercado Pago exige validade mínima de 30 minutos para Pix; ajustamos para +31 min
+    // quando o hold interno for de 15 min e o job de expiração cancela explicitamente aos 15 min.
+    const minExpiryMs = Date.now() + 31 * 60_000;
+    const providerExpiresAt =
+      input.expiresAt.getTime() < minExpiryMs ? new Date(minExpiryMs) : input.expiresAt;
+
+    const email = z.email().safeParse(input.customer.email?.trim()).success
+      ? input.customer.email!.trim()
+      : "cliente@atendimento.local";
+
+    const result = await this.request(pixPayment, "/v1/payments", {
+      idempotencyKey: input.txid,
+      body: {
+        payment_method_id: "pix",
+        transaction_amount: input.amountCents / 100,
+        external_reference: input.txid,
+        date_of_expiration: providerExpiresAt.toISOString(),
+        description: input.description.slice(0, 200),
+        payer: {
+          email,
+          ...(input.customer.document
+            ? {
+                identification: {
+                  type: input.customer.document.length === 11 ? "CPF" : "CNPJ",
+                  number: input.customer.document,
+                },
+              }
+            : {}),
+        },
+      },
+    });
+    const { qr_code, qr_code_base64 } = result.point_of_interaction.transaction_data;
+    return {
+      txid: input.txid,
+      externalId: result.id,
+      method: "PIX_DYNAMIC",
+      pixQrCodeBase64: qr_code_base64,
+      pixCopyPaste: qr_code,
+      expiresAt: input.expiresAt,
+    };
+  }
+
+  async createSubscriptionLink(
+    input: CreateSubscriptionLinkInput,
+  ): Promise<CreateSubscriptionLinkResult> {
+    const email = mercadoPagoPayerEmail(input.customer);
+    const backUrl = input.backUrl ?? subscriptionReturnUrl();
+    const result = await this.request(subscription, "/preapproval", {
+      idempotencyKey: input.reference,
+      body: {
+        reason: input.description,
+        payer_email: email,
+        external_reference: input.reference,
+        back_url: backUrl,
+        status: input.cardToken ? "authorized" : "pending",
+        ...(input.cardToken ? { card_token_id: input.cardToken } : {}),
+        auto_recurring: {
+          frequency: 1,
+          frequency_type: "months",
+          currency_id: "BRL",
+          transaction_amount: input.amountCents / 100,
+        },
+      },
+    });
+    const checkoutUrl =
+      this.environment === "SANDBOX"
+        ? result.sandbox_init_point ?? result.init_point ?? null
+        : result.init_point ?? null;
+    if (!checkoutUrl || !checkoutUrl.startsWith("https://")) {
+      throw paymentConflict(
+        "MERCADO_PAGO_CHECKOUT_UNAVAILABLE",
+        "O Mercado Pago não retornou um checkout HTTPS.",
+      );
+    }
+    return {
+      externalSubscriptionId: result.id,
+      checkoutUrl,
+    };
+  }
+
+  async getChargeStatus(externalId: string): Promise<GatewayChargeStatusResult> {
+    const data = await this.request(
+      payment,
+      `/v1/payments/${encodeURIComponent(externalId)}`,
+    );
+    const lower = data.status.toLowerCase();
+    let status: GatewayChargeStatus = "PENDING";
+    if (lower === "approved") status = "PAID";
+    else if (lower === "cancelled") status = "CANCELED";
+    else if (lower === "refunded" || lower === "charged_back") status = "REFUNDED";
+    else if (lower === "rejected" || lower === "expired") status = "EXPIRED";
+
+    const method =
+      data.payment_method_id === "pix"
+        ? "PIX"
+        : data.payment_type_id === "credit_card"
+          ? "CREDIT_CARD"
+          : "PIX";
+
+    return {
+      externalId: data.id,
+      status,
+      amountCents: Math.round(data.transaction_amount * 100),
+      paidAt: data.date_approved ?? null,
+      method,
+      reference: data.external_reference ?? undefined,
+    };
+  }
+
+  async cancelCharge(externalId: string): Promise<CancelChargeResult> {
+    const res = await this.request(
+      z.object({ id: providerId, status: z.string() }),
+      `/v1/payments/${encodeURIComponent(externalId)}`,
+      {
+        method: "PUT",
+        body: { status: "cancelled" },
+      },
+    );
+    return {
+      externalId: res.id,
+      canceled: res.status.toLowerCase() === "cancelled",
+    };
+  }
+
+  async refundCharge(
+    externalId: string,
+    amountCents?: number,
+  ): Promise<RefundChargeResult> {
+    const res = await this.request(
+      z.object({ id: providerId, status: z.string().optional() }),
+      `/v1/payments/${encodeURIComponent(externalId)}/refunds`,
+      {
+        idempotencyKey: `refund-${externalId}-${amountCents ?? "full"}`,
+        body: typeof amountCents === "number" && amountCents > 0 ? { amount: amountCents / 100 } : {},
+      },
+    );
+    return {
+      externalId,
+      refunded: true,
+      refundId: res.id,
     };
   }
 }

@@ -52,7 +52,7 @@ export class InvalidAppointmentStatusTransitionError extends DomainError {
 
 export class AppointmentCompletionTooEarlyError extends DomainError {
   constructor() {
-    super("Cannot complete an appointment before it starts.", "VALIDATION");
+    super("Cannot complete an appointment before it ends.", "VALIDATION");
   }
 }
 

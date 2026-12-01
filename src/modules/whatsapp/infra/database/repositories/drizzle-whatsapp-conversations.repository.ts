@@ -2,9 +2,11 @@ import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import {
   WhatsAppConversation,
+  type PendingConversationQuestion,
   type WhatsAppAssignedMode,
   type WhatsAppConversationStatus,
 } from "../../../domain/entities/whatsapp-conversation.entity.js";
+import type { ProactiveOfferSlot } from "../../../domain/services/proactive-slots.service.js";
 import type {
   ListWhatsAppConversationsFilter,
   WhatsAppConversationListItem,
@@ -30,6 +32,13 @@ function mapRow(
     lastAiSessionAt: row.lastAiSessionAt,
     hourlyMessageCount: row.hourlyMessageCount,
     hourlyWindowStartAt: row.hourlyWindowStartAt,
+    pendingQuestion: row.pendingQuestion ?? null,
+    offerId: row.offerId ?? null,
+    offeredSlots: row.offeredSlots ?? null,
+    offerExpiresAt: row.offerExpiresAt ?? null,
+    offTopicStrikeCount: row.offTopicStrikeCount ?? 0,
+    misunderstandingCount: row.misunderstandingCount ?? 0,
+    sessionContext: row.sessionContext ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   });
@@ -312,12 +321,26 @@ export class DrizzleWhatsAppConversationsRepository
     conversationId: string;
     aiPausedUntil: Date | null;
     assignedMode?: WhatsAppAssignedMode | undefined;
+    status?: WhatsAppConversationStatus | undefined;
+    resetSessionFlags?: boolean | undefined;
   }): Promise<WhatsAppConversation | null> {
     const [row] = await db
       .update(WhatsAppConversationsTable)
       .set({
         aiPausedUntil: input.aiPausedUntil,
         ...(input.assignedMode ? { assignedMode: input.assignedMode } : {}),
+        ...(input.status ? { status: input.status } : {}),
+        ...(input.resetSessionFlags
+          ? {
+              offTopicStrikeCount: 0,
+              misunderstandingCount: 0,
+              pendingQuestion: null,
+              offerId: null,
+              offeredSlots: null,
+              offerExpiresAt: null,
+              sessionContext: null,
+            }
+          : {}),
         updatedAt: new Date(),
       })
       .where(
@@ -344,6 +367,44 @@ export class DrizzleWhatsAppConversationsRepository
         hourlyWindowStartAt: input.hourlyWindowStartAt,
         updatedAt: new Date(),
       })
+      .where(
+        and(
+          eq(WhatsAppConversationsTable.companyId, input.companyId),
+          eq(WhatsAppConversationsTable.id, input.conversationId),
+        ),
+      )
+      .returning();
+
+    return row ? mapRow(row) : null;
+  }
+
+  async updateSessionState(input: {
+    companyId: string;
+    conversationId: string;
+    pendingQuestion?: PendingConversationQuestion | null | undefined;
+    offerId?: string | null | undefined;
+    offeredSlots?: ProactiveOfferSlot[] | null | undefined;
+    offerExpiresAt?: Date | null | undefined;
+    offTopicStrikeCount?: number | undefined;
+    misunderstandingCount?: number | undefined;
+    sessionContext?: Record<string, unknown> | null | undefined;
+  }): Promise<WhatsAppConversation | null> {
+    const patch: Record<string, unknown> = { updatedAt: new Date() };
+    if (input.pendingQuestion !== undefined) patch.pendingQuestion = input.pendingQuestion;
+    if (input.offerId !== undefined) patch.offerId = input.offerId;
+    if (input.offeredSlots !== undefined) patch.offeredSlots = input.offeredSlots;
+    if (input.offerExpiresAt !== undefined) patch.offerExpiresAt = input.offerExpiresAt;
+    if (input.offTopicStrikeCount !== undefined) {
+      patch.offTopicStrikeCount = Math.max(0, Math.trunc(input.offTopicStrikeCount));
+    }
+    if (input.misunderstandingCount !== undefined) {
+      patch.misunderstandingCount = Math.max(0, Math.trunc(input.misunderstandingCount));
+    }
+    if (input.sessionContext !== undefined) patch.sessionContext = input.sessionContext;
+
+    const [row] = await db
+      .update(WhatsAppConversationsTable)
+      .set(patch)
       .where(
         and(
           eq(WhatsAppConversationsTable.companyId, input.companyId),

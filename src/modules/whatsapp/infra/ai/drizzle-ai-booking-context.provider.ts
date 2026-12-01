@@ -25,13 +25,19 @@ import {
   LoyaltyBalancesTable,
   LoyaltyRewardsTable,
 } from "../../../loyalty/infra/database/schema/loyalty-schema.js";
-import { PaymentChargeTable } from "../../../payments/infra/database/schema/payments-schema.js";
+import {
+  ClientSubscriptionTable,
+  CompanyPaymentConfigTable,
+  PaymentChargeTable,
+} from "../../../payments/infra/database/schema/payments-schema.js";
 import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import { CompanySettingsTable } from "../../../Company/infra/database/schema/company-settings-schema.js";
 import {
+  evaluateDepositCancellationOutcome,
+  evaluateDepositPolicy,
   evaluateSubscriptionRenewalAlert,
   isActiveClubSubscriber,
 } from "../../../payments/domain/deposit-policy.service.js";
@@ -39,11 +45,24 @@ import {
   buildFlexiblePhoneMatch,
   evaluateTenantDepositForClient,
   findActiveClubSubscriptionByPhone,
+  findLatestClubSubscriptionByPhone,
   loadTenantDepositPolicy,
 } from "../../../payments/infra/database/deposit-policy-lookup.js";
 import { PaymentsRepository } from "../../../payments/infra/database/payments.repository.js";
 import { CollaboratorServiceTable } from "../../../services/infra/database/schema/collaborator-services-schema.js";
 import { ServiceTable } from "../../../services/infra/database/schema/services-schema.js";
+import {
+  classifyClientSegmentStrict,
+  shouldRequireDepositForSegment,
+  type ClientSegment,
+  type ClientSegmentationInput,
+} from "../../domain/services/client-segmentation.service.js";
+import { computeClientHabit } from "../../domain/services/habit-engine.service.js";
+import {
+  DEFAULT_AI_LEAD_TIME_MINUTES,
+  selectProactiveSlots,
+  type AvailabilitySlotCandidate,
+} from "../../domain/services/proactive-slots.service.js";
 import type {
   AiBookingCollaboratorSummary,
   AiBookingCompanyContext,
@@ -102,17 +121,8 @@ export interface CustomerVisitHistorySummary {
   habitualWeekday: string | null;
 }
 
-export function classifyClientSegment(input: {
-  hasActiveAppointment: boolean;
-  isSubscriber: boolean;
-  completedVisits: number;
-  habitualWeekday: string | null;
-}): "HAS_ACTIVE_APPOINTMENT" | "CLUB_SUBSCRIBER" | "FREQUENT_FIXED_DAY" | "FREQUENT_FLEXIBLE" | "NEW_CLIENT" {
-  if (input.hasActiveAppointment) return "HAS_ACTIVE_APPOINTMENT";
-  if (input.isSubscriber) return "CLUB_SUBSCRIBER";
-  if (input.completedVisits >= 3 && input.habitualWeekday) return "FREQUENT_FIXED_DAY";
-  if (input.completedVisits >= 2) return "FREQUENT_FLEXIBLE";
-  return "NEW_CLIENT";
+export function classifyClientSegment(input: ClientSegmentationInput): ClientSegment {
+  return classifyClientSegmentStrict(input);
 }
 
 // Resume o histórico de atendimentos concluídos/agendados do cliente para diferenciar clientes novos
@@ -477,13 +487,24 @@ export class DrizzleAiBookingContextProvider
     timezone: string;
     now: Date;
     servicesById: ReadonlyMap<string, string>;
+    activeCollaboratorIds: ReadonlySet<string>;
+    activeServiceIds: ReadonlySet<string>;
   }): Promise<AiBookingCustomerContext> {
     const phone = normalizeCustomerPhone(params.customerPhone);
     if (!phone) {
       return {
+        clientSegment: "NEW_CLIENT",
+        clientSegmentStrict: "NEW_CLIENT",
         isNewCustomer: true,
+        isBlocked: false,
+        openDebtCents: 0,
+        pendingBalanceCents: 0,
+        openChargesCount: 0,
         isSubscriber: false,
         subscription: null,
+        expiredSubscription: null,
+        habit: null,
+        lastClubInviteAt: null,
         totalVisits: 0,
         registeredName: sanitizeCustomerName(params.pushName),
       };
@@ -502,7 +523,7 @@ export class DrizzleAiBookingContextProvider
       phone,
     );
 
-    const [clientRows, conversationRows, historyRows, upcomingResult, clubSubscription] =
+    const [clientRows, conversationRows, historyRows, upcomingResult, latestSubscription] =
       await Promise.all([
         db
           .select({
@@ -510,6 +531,7 @@ export class DrizzleAiBookingContextProvider
             name: ClientTable.name,
             tags: ClientTable.tags,
             birthDate: ClientTable.birthDate,
+            lastClubInviteAt: ClientTable.lastClubInviteAt,
           })
           .from(ClientTable)
           .where(
@@ -530,7 +552,9 @@ export class DrizzleAiBookingContextProvider
           .limit(5),
         db
           .select({
+            serviceId: AppointmentTable.serviceId,
             serviceName: AppointmentTable.serviceNameSnapshot,
+            collaboratorId: AppointmentTable.collaboratorId,
             collaboratorName: CollaboratorTable.name,
             startsAt: AppointmentTable.startsAt,
             status: AppointmentTable.status,
@@ -546,7 +570,7 @@ export class DrizzleAiBookingContextProvider
           .where(
             and(
               eq(AppointmentTable.companyId, params.companyId),
-              inArray(AppointmentTable.status, ["COMPLETED", "CONFIRMED", "PENDING"]),
+              inArray(AppointmentTable.status, ["COMPLETED", "CONFIRMED", "PENDING", "PENDING_PAYMENT"]),
               phoneMatcher,
             ),
           )
@@ -559,8 +583,9 @@ export class DrizzleAiBookingContextProvider
           // Retrocede 2h para incluir agendamentos de hoje em caso de atraso do cliente.
           now: new Date(params.now.getTime() - 2 * 60 * 60 * 1000),
         }),
-        findActiveClubSubscriptionByPhone(params.companyId, params.customerPhone, params.now),
+        findLatestClubSubscriptionByPhone(params.companyId, params.customerPhone, params.now),
       ]);
+    const clubSubscription = latestSubscription.active;
 
     const validClientName =
       clientRows
@@ -634,13 +659,15 @@ export class DrizzleAiBookingContextProvider
 
     // Perfil 360º: consulta em paralelo pendências financeiras, fidelidade (pontos + prêmios EARNED) e aniversário.
     const clientIds = clientRows.map((row) => row.id);
+    let openDebtCents = 0;
     let pendingBalanceCents = 0;
     let openChargesCount = 0;
     let loyaltyPoints = 0;
     let loyaltyAvailableRewards: Array<{ id: string; rewardName: string; rewardType: string }> = [];
+    let pendingPayment: AiBookingCustomerContext["pendingPayment"] = null;
 
     if (clientIds.length > 0) {
-      const [openOrders, pendingCharges, loyaltyBalances, earnedRewards] = await Promise.all([
+      const [openOrders, pendingCharges, loyaltyBalances, earnedRewards, paymentConfigRow] = await Promise.all([
         db
           .select({
             totalCents: FinanceOrderTable.totalCents,
@@ -657,7 +684,12 @@ export class DrizzleAiBookingContextProvider
           .limit(20),
         db
           .select({
+            id: PaymentChargeTable.id,
+            referenceType: PaymentChargeTable.referenceType,
+            referenceId: PaymentChargeTable.referenceId,
             amountCents: PaymentChargeTable.amountCents,
+            pixCopyPaste: PaymentChargeTable.pixCopyPaste,
+            expiresAt: PaymentChargeTable.expiresAt,
           })
           .from(PaymentChargeTable)
           .where(
@@ -667,6 +699,7 @@ export class DrizzleAiBookingContextProvider
               eq(PaymentChargeTable.status, "PENDING"),
             ),
           )
+          .orderBy(desc(PaymentChargeTable.expiresAt))
           .limit(20),
         db
           .select({
@@ -694,17 +727,84 @@ export class DrizzleAiBookingContextProvider
             ),
           )
           .limit(10),
+        db
+          .select({
+            environment: CompanyPaymentConfigTable.environment,
+            paymentProvider: CompanyPaymentConfigTable.paymentProvider,
+          })
+          .from(CompanyPaymentConfigTable)
+          .where(eq(CompanyPaymentConfigTable.companyId, params.companyId))
+          .limit(1)
+          .then((rows) => rows[0] ?? null),
       ]);
+
+      const environment: "SANDBOX" | "PRODUCTION" =
+        paymentConfigRow?.environment === "SANDBOX" ||
+        paymentConfigRow?.paymentProvider === "SANDBOX"
+          ? "SANDBOX"
+          : "PRODUCTION";
+
+      const activePendingCharges = pendingCharges.filter(
+        (c) => !c.expiresAt || c.expiresAt > params.now,
+      );
+
+      const latestCharge = activePendingCharges.find(
+        (c) =>
+          c.referenceType === "APPOINTMENT_DEPOSIT" || c.referenceType === "SUBSCRIPTION",
+      );
+      if (latestCharge) {
+        let checkoutUrl: string | null = null;
+        let planId: string | null = null;
+        let label: string | null =
+          latestCharge.referenceType === "APPOINTMENT_DEPOSIT" ? "Sinal de agendamento" : "Clube VIP";
+        if (latestCharge.referenceType === "SUBSCRIPTION") {
+          const [subRow] = await db
+            .select({
+              planId: ClientSubscriptionTable.planId,
+              checkoutUrl: ClientSubscriptionTable.checkoutUrl,
+              planName: SubscriptionPlanTable.name,
+            })
+            .from(ClientSubscriptionTable)
+            .leftJoin(
+              SubscriptionPlanTable,
+              and(
+                eq(SubscriptionPlanTable.companyId, params.companyId),
+                eq(SubscriptionPlanTable.id, ClientSubscriptionTable.planId),
+              ),
+            )
+            .where(eq(ClientSubscriptionTable.id, latestCharge.referenceId))
+            .limit(1);
+          checkoutUrl = subRow?.checkoutUrl ?? null;
+          planId = subRow?.planId ?? null;
+          if (subRow?.planName) label = subRow.planName;
+        }
+        pendingPayment = {
+          chargeId: latestCharge.id,
+          kind: latestCharge.referenceType === "APPOINTMENT_DEPOSIT" ? "DEPOSIT" : "CLUB",
+          amountCents: latestCharge.amountCents,
+          status: "PENDING",
+          expiresAt: latestCharge.expiresAt ? latestCharge.expiresAt.toISOString() : null,
+          pixCopyPaste: latestCharge.pixCopyPaste ?? null,
+          checkoutUrl,
+          environment,
+          referenceId: latestCharge.referenceId,
+          planId,
+          label,
+        };
+      }
 
       const orderBalance = openOrders.reduce(
         (sum, order) => sum + Math.max(0, order.totalCents - order.paidCents),
         0,
       );
-      const chargeBalance = pendingCharges.reduce((sum, c) => sum + c.amountCents, 0);
-      pendingBalanceCents = Math.max(orderBalance, chargeBalance);
+      const openOrderChargesBalance = activePendingCharges
+        .filter((c) => c.referenceType === "ORDER")
+        .reduce((sum, c) => sum + c.amountCents, 0);
+      openDebtCents = Math.max(orderBalance, openOrderChargesBalance);
+      pendingBalanceCents = openDebtCents;
       openChargesCount =
         openOrders.filter((order) => order.totalCents > order.paidCents).length +
-        pendingCharges.length;
+        activePendingCharges.filter((c) => c.referenceType === "ORDER").length;
       loyaltyPoints = loyaltyBalances.reduce((sum, b) => sum + (b.currentPoints ?? 0), 0);
       loyaltyAvailableRewards = earnedRewards.map((r) => ({
         id: r.id,
@@ -731,6 +831,27 @@ export class DrizzleAiBookingContextProvider
       }
     }
 
+    const completedVisits = historyRows
+      .filter((row) => row.status === "COMPLETED")
+      .map((row) => ({
+        startsAt: row.startsAt,
+        serviceId: row.serviceId,
+        serviceName: row.serviceName,
+        collaboratorId: row.collaboratorId,
+        collaboratorName: row.collaboratorName,
+      }));
+    const habit = computeClientHabit({
+      completedVisits,
+      timezone: params.timezone,
+      activeCollaboratorIds: params.activeCollaboratorIds,
+      activeServiceIds: params.activeServiceIds,
+      now: params.now,
+    });
+    const lastClubInviteAt =
+      clientRows
+        .map((row) => row.lastClubInviteAt ?? null)
+        .find((value): value is Date => value !== null) ?? null;
+
     const activeSub = isActiveClubSubscriber(clubSubscription, params.now);
     const renewalAlert = evaluateSubscriptionRenewalAlert(clubSubscription, params.now, 5);
     const remainingUses =
@@ -738,20 +859,23 @@ export class DrizzleAiBookingContextProvider
         ? Math.max(0, clubSubscription.maxMonthlyUses - clubSubscription.usedThisPeriod)
         : null;
 
-    const completedCount = historyRows.filter((row) => row.status === "COMPLETED").length;
+    const completedCount = completedVisits.length;
     const activeAppointments = upcomingResult.appointments.filter((appt) => Date.parse(appt.startsAt) >= params.now.getTime());
-    const clientSegment = classifyClientSegment({
-      hasActiveAppointment: activeAppointments.length > 0,
-      isSubscriber: activeSub,
-      completedVisits: completedCount,
-      habitualWeekday: historySummary.habitualWeekday,
+    const clientSegmentStrict = classifyClientSegment({
+      isBlocked,
+      hasActiveSubscription: activeSub,
+      hasExpiredOrCanceledSubscription: !activeSub && Boolean(latestSubscription.expired),
+      completedVisitsCount: completedCount,
     });
     return {
-      clientSegment,
-      isNewCustomer: !activeSub && historySummary.isNewCustomer,
+      clientSegment: clientSegmentStrict,
+      clientSegmentStrict,
+      isNewCustomer: !activeSub && !latestSubscription.expired && completedCount === 0,
       isBlocked,
+      openDebtCents,
       pendingBalanceCents,
       openChargesCount,
+      pendingPayment,
       loyaltyPoints,
       loyaltyAvailableRewards,
       birthdayBenefit,
@@ -779,11 +903,25 @@ export class DrizzleAiBookingContextProvider
               allowMultipleBookingsPerDay: clubSubscription.allowMultipleBookingsPerDay ?? false,
             }
           : null,
+      expiredSubscription:
+        !activeSub && latestSubscription.expired
+          ? {
+              subscriptionId: latestSubscription.expired.subscriptionId,
+              planId: latestSubscription.expired.planId,
+              planName: latestSubscription.expired.planName,
+              status: latestSubscription.expired.status,
+              expiredAt: latestSubscription.expired.expiredAt
+                ? latestSubscription.expired.expiredAt.toISOString()
+                : null,
+            }
+          : null,
+      habit,
+      lastClubInviteAt: lastClubInviteAt ? lastClubInviteAt.toISOString() : null,
       totalVisits: historySummary.totalVisits,
       registeredName: effectiveName,
-      mostFrequentServiceName: historySummary.mostFrequentServiceName,
+      mostFrequentServiceName: habit.preferredServiceName ?? historySummary.mostFrequentServiceName,
       lastCompletedVisit: historySummary.lastCompletedVisit,
-      preferredCollaboratorName: historySummary.preferredCollaboratorName,
+      preferredCollaboratorName: habit.preferredCollaboratorName ?? historySummary.preferredCollaboratorName,
       habitualWeekday: historySummary.habitualWeekday,
       activePackagesOrTags,
       todayAppointments,
@@ -817,37 +955,87 @@ export class DrizzleAiBookingContextProvider
     }
 
     const referenceNow = input.now ?? new Date();
-    const rows = await db
-      .select({
-        appointmentId: AppointmentTable.id,
-        serviceName: AppointmentTable.serviceNameSnapshot,
-        collaboratorName: CollaboratorTable.name,
-        startsAt: AppointmentTable.startsAt,
-        status: AppointmentTable.status,
-      })
-      .from(AppointmentTable)
-      .innerJoin(
-        CollaboratorTable,
-        and(
-          eq(AppointmentTable.collaboratorId, CollaboratorTable.id),
-          eq(AppointmentTable.companyId, CollaboratorTable.companyId),
-        ),
-      )
-      .where(
-        and(
-          eq(AppointmentTable.companyId, input.companyId),
-          inArray(AppointmentTable.status, ["PENDING", "CONFIRMED"]),
-          gte(AppointmentTable.startsAt, referenceNow),
-          sql`RIGHT(regexp_replace(${AppointmentTable.clientPhone}, '[^0-9]', '', 'g'), 10) = RIGHT(${phone}, 10)`,
-        ),
-      )
-      .orderBy(asc(AppointmentTable.startsAt));
+    const [rows, settingsPrefRow] = await Promise.all([
+      db
+        .select({
+          appointmentId: AppointmentTable.id,
+          serviceName: AppointmentTable.serviceNameSnapshot,
+          collaboratorName: CollaboratorTable.name,
+          startsAt: AppointmentTable.startsAt,
+          status: AppointmentTable.status,
+          depositPaidCents: AppointmentTable.depositPaidCents,
+          usesClubBenefit: AppointmentTable.usesClubBenefit,
+        })
+        .from(AppointmentTable)
+        .innerJoin(
+          CollaboratorTable,
+          and(
+            eq(AppointmentTable.collaboratorId, CollaboratorTable.id),
+            eq(AppointmentTable.companyId, CollaboratorTable.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(AppointmentTable.companyId, input.companyId),
+            inArray(AppointmentTable.status, ["PENDING", "PENDING_PAYMENT", "CONFIRMED"]),
+            gte(AppointmentTable.startsAt, referenceNow),
+            sql`RIGHT(regexp_replace(${AppointmentTable.clientPhone}, '[^0-9]', '', 'g'), 10) = RIGHT(${phone}, 10)`,
+          ),
+        )
+        .orderBy(asc(AppointmentTable.startsAt)),
+      db
+        .select({ preferences: CompanySettingsTable.preferences })
+        .from(CompanySettingsTable)
+        .where(eq(CompanySettingsTable.companyId, input.companyId))
+        .limit(1)
+        .then((res) => res[0] ?? null),
+    ]);
+
+    const autoRefundHours = settingsPrefRow?.preferences?.onlinePayment?.autoRefundHours ?? 24;
+    const apptIds = rows.map((r) => r.appointmentId);
+    const confirmedDeposits = apptIds.length > 0
+      ? await db
+          .select({
+            referenceId: PaymentChargeTable.referenceId,
+            amountCents: PaymentChargeTable.amountCents,
+          })
+          .from(PaymentChargeTable)
+          .where(
+            and(
+              eq(PaymentChargeTable.companyId, input.companyId),
+              eq(PaymentChargeTable.referenceType, "APPOINTMENT_DEPOSIT"),
+              inArray(PaymentChargeTable.referenceId, apptIds),
+              eq(PaymentChargeTable.status, "CONFIRMED"),
+            ),
+          )
+      : [];
+    const depositByAppointmentId = new Map<string, number>();
+    for (const dep of confirmedDeposits) {
+      depositByAppointmentId.set(
+        dep.referenceId,
+        Math.max(depositByAppointmentId.get(dep.referenceId) ?? 0, dep.amountCents),
+      );
+    }
 
     return {
       appointments: rows.map((row) => {
         const parts = getLocalDateTimeParts(row.startsAt, timezone);
         const hh = String(parts.hour).padStart(2, "0");
         const mm = String(parts.minute).padStart(2, "0");
+        const depositPaidCents = Math.max(
+          row.depositPaidCents ?? 0,
+          depositByAppointmentId.get(row.appointmentId) ?? 0,
+        );
+        const depositRefundEligible =
+          depositPaidCents > 0
+            ? evaluateDepositCancellationOutcome({
+                targetStatus: "CANCELED",
+                startsAt: row.startsAt,
+                now: referenceNow,
+                autoRefundHours,
+                chargeStatus: "CONFIRMED",
+              }).outcome === "REFUND"
+            : null;
         return {
           appointmentId: row.appointmentId,
           serviceName: row.serviceName,
@@ -856,6 +1044,9 @@ export class DrizzleAiBookingContextProvider
           localTime: `${hh}:${mm}`,
           startsAt: row.startsAt.toISOString(),
           status: row.status,
+          depositPaidCents,
+          usesClubBenefit: row.usesClubBenefit,
+          depositRefundEligible,
         };
       }),
     };
@@ -894,12 +1085,26 @@ export class DrizzleAiBookingContextProvider
       : `${frontendBase}/book/${companyRow.id}`;
 
     const now = new Date();
-    const [catalog, operationalRules, depositPolicy] = await Promise.all([
+    const [catalog, operationalRules, depositPolicy, settingsPrefRow] = await Promise.all([
       this.loadCatalog(companyId),
       this.loadOperationalRules(companyId),
       loadTenantDepositPolicy(companyId),
+      db
+        .select({ preferences: CompanySettingsTable.preferences })
+        .from(CompanySettingsTable)
+        .where(eq(CompanySettingsTable.companyId, companyId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
     ]);
+    const configuredLeadTime = settingsPrefRow?.preferences?.leadTime;
+    const leadTimeMinutes =
+      typeof configuredLeadTime === "number" && configuredLeadTime > 0
+        ? configuredLeadTime
+        : DEFAULT_AI_LEAD_TIME_MINUTES;
+
     const servicesById = new Map(catalog.services.map((s) => [s.id, s.name]));
+    const activeCollaboratorIds = new Set(catalog.collaborators.map((c) => c.id));
+    const activeServiceIds = new Set(catalog.services.map((s) => s.id));
     const customerContext = await this.loadCustomerContext({
       companyId,
       pushName: clientName,
@@ -907,6 +1112,8 @@ export class DrizzleAiBookingContextProvider
       timezone: companyRow.timezone,
       now,
       servicesById,
+      activeCollaboratorIds,
+      activeServiceIds,
     });
 
     const ensureClientRecord = async (fallbackName: string) => {
@@ -1018,6 +1225,147 @@ export class DrizzleAiBookingContextProvider
         return freshCatalog.subscriptionPlans;
       },
 
+      computeProactiveSlots: async ({
+        serviceId,
+        explicitDate,
+        explicitPeriod,
+        explicitTimeMinutes,
+        collaboratorId,
+        now: overrideNow,
+      }) => {
+        const refNow = overrideNow ?? new Date();
+        const chosenService =
+          (serviceId ? catalog.services.find((s) => s.id === serviceId) : undefined) ??
+          (customerContext.habit?.preferredServiceId
+            ? catalog.services.find((s) => s.id === customerContext.habit?.preferredServiceId)
+            : undefined) ??
+          catalog.services.find((s) => !isSubscriptionPlanService(s)) ??
+          catalog.services[0];
+
+        if (!chosenService) {
+          return {
+            scenario: "NO_SLOTS_14_DAYS",
+            targetDate: null,
+            slots: [],
+          };
+        }
+
+        const isCoveredByClub = Boolean(
+          customerContext.isSubscriber &&
+            customerContext.subscription?.includedServiceIds.includes(chosenService.id),
+        );
+        const depositEval = evaluateDepositPolicy({
+          policy: depositPolicy,
+          isActiveSubscriber: Boolean(customerContext.isSubscriber),
+          servicePriceInCents: chosenService.priceInCents,
+        });
+        const segment = customerContext.clientSegmentStrict ?? "NEW_CLIENT";
+        const requiresDeposit = shouldRequireDepositForSegment({
+          segment,
+          tenantDepositEnabled: depositEval.requiresDeposit,
+          depositAmountCents: depositEval.depositAmountCents,
+          hasActivePaymentProvider: depositPolicy.hasActivePaymentProvider,
+        });
+        const depositCents = requiresDeposit ? depositEval.depositAmountCents : 0;
+
+        const todayLocal = getLocalDateTimeParts(refNow, companyRow.timezone).dateString;
+        const [y, m, d] = todayLocal.split("-").map(Number);
+        const candidatesByDate = new Map<string, AvailabilitySlotCandidate[]>();
+
+        const fetchDateSlots = async (dateStr: string) => {
+          if (candidatesByDate.has(dateStr)) return;
+          const avail = await this.getAvailabilityUseCase
+            .execute({
+              companyId,
+              serviceId: chosenService.id,
+              date: dateStr,
+              timezone: companyRow.timezone,
+              actorSource: "WHATSAPP_AI",
+              now: refNow,
+            })
+            .catch(() => null);
+
+          const list: AvailabilitySlotCandidate[] = (avail?.slots ?? []).map((s) => {
+            const startsAt = new Date(s.startsAt);
+            const endsAt = new Date(s.endsAt);
+            const local = getLocalDateTimeParts(startsAt, companyRow.timezone);
+            const hh = String(local.hour).padStart(2, "0");
+            const mm = String(local.minute).padStart(2, "0");
+            return {
+              startsAt,
+              endsAt,
+              localDate: local.dateString,
+              localTime: `${hh}:${mm}`,
+              minutesOfDay: local.minutesFromMidnight,
+              collaboratorId: s.collaboratorId,
+              collaboratorName: s.collaboratorName,
+            };
+          });
+          candidatesByDate.set(dateStr, list);
+        };
+
+        if (explicitDate) {
+          await fetchDateSlots(explicitDate);
+        } else {
+          // Hoje-Primeiro: consulta hoje; só avança para amanhã e até 14 dias se estiver 100% lotado.
+          for (let offset = 0; offset <= 14; offset++) {
+            const probe = new Date(Date.UTC(y!, m! - 1, d! + offset));
+            const dateStr = `${probe.getUTCFullYear()}-${String(probe.getUTCMonth() + 1).padStart(2, "0")}-${String(probe.getUTCDate()).padStart(2, "0")}`;
+            await fetchDateSlots(dateStr);
+            const eligible = (candidatesByDate.get(dateStr) ?? []).filter(
+              (s) => s.startsAt.getTime() >= refNow.getTime() + leadTimeMinutes * 60_000,
+            );
+            if (eligible.length > 0) break;
+          }
+        }
+
+        const workScheduleRows = await db
+          .select({
+            collaboratorId: WorkScheduleTable.collaboratorId,
+            dayOfWeek: WorkScheduleTable.dayOfWeek,
+            isWorkingDay: WorkScheduleTable.isWorkingDay,
+          })
+          .from(WorkScheduleTable)
+          .where(eq(WorkScheduleTable.companyId, companyId));
+
+        const activeWorkingDaysByCollaborator = new Map<string, Set<number>>();
+        for (const pro of catalog.collaborators) {
+          activeWorkingDaysByCollaborator.set(pro.id, new Set<number>());
+        }
+        for (const ws of workScheduleRows) {
+          if (!ws.isWorkingDay) continue;
+          const set = activeWorkingDaysByCollaborator.get(ws.collaboratorId) ?? new Set<number>();
+          set.add(ws.dayOfWeek);
+          activeWorkingDaysByCollaborator.set(ws.collaboratorId, set);
+        }
+
+        return selectProactiveSlots({
+          candidatesByDate,
+          now: refNow,
+          timezone: companyRow.timezone,
+          leadTimeMinutes,
+          service: {
+            id: chosenService.id,
+            name: chosenService.name,
+            durationMinutes: chosenService.durationMinutes,
+            priceCents: chosenService.priceInCents,
+          },
+          depositCents,
+          isCoveredByClub,
+          habit: customerContext.habit ?? null,
+          activeWorkingDaysByCollaborator,
+          explicitRequest:
+            explicitDate || explicitPeriod || explicitTimeMinutes != null || collaboratorId
+              ? {
+                  date: explicitDate ?? null,
+                  period: explicitPeriod ?? null,
+                  targetMinutesOfDay: explicitTimeMinutes ?? null,
+                  collaboratorId: collaboratorId ?? null,
+                }
+              : null,
+        });
+      },
+
       checkAvailability: async ({ serviceId, date, collaboratorId }) => {
         // Trava real antes mesmo de listar horários: clientes bloqueados não consultam vagas via IA.
         if (normalizedCustomerContext.isBlocked) {
@@ -1096,6 +1444,42 @@ export class DrizzleAiBookingContextProvider
                 startsAt: activeBlock.startsAt.toISOString(),
                 endsAt: activeBlock.endsAt.toISOString(),
               };
+            } else if (result.slots.length === 0) {
+              const targetDayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+              const [daySchedule, collabRow] = await Promise.all([
+                db
+                  .select({ isWorkingDay: WorkScheduleTable.isWorkingDay })
+                  .from(WorkScheduleTable)
+                  .where(
+                    and(
+                      eq(WorkScheduleTable.companyId, companyId),
+                      eq(WorkScheduleTable.collaboratorId, normalizedCollaboratorId),
+                      eq(WorkScheduleTable.dayOfWeek, targetDayOfWeek),
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null),
+                db
+                  .select({ name: CollaboratorTable.name })
+                  .from(CollaboratorTable)
+                  .where(
+                    and(
+                      eq(CollaboratorTable.companyId, companyId),
+                      eq(CollaboratorTable.id, normalizedCollaboratorId),
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null),
+              ]);
+              if (!daySchedule || !daySchedule.isWorkingDay) {
+                blockedCollaborator = {
+                  collaboratorId: normalizedCollaboratorId,
+                  name: collabRow?.name ?? "Profissional",
+                  reason: "Profissional sem jornada de trabalho (folga) neste dia da semana.",
+                  startsAt: dayStartUtc.toISOString(),
+                  endsAt: dayEndUtc.toISOString(),
+                };
+              }
             }
           }
         }
@@ -1337,6 +1721,7 @@ export class DrizzleAiBookingContextProvider
           depositCheck.evaluation.requiresDeposit && depositCheck.policy.hasActivePaymentProvider;
 
         try {
+          const bookingNow = new Date();
           const created = await this.createAppointmentUseCase.executeInternal({
             actor: aiActor,
             actorSource: "WHATSAPP_AI",
@@ -1349,7 +1734,9 @@ export class DrizzleAiBookingContextProvider
             isGuest,
             payFullPrice,
             notes: notes?.trim() || "Agendado via WhatsApp IA",
-            initialStatus: requiresDeposit ? "PENDING" : "CONFIRMED",
+            initialStatus: requiresDeposit ? "PENDING_PAYMENT" : "CONFIRMED",
+            holdExpiresAt: requiresDeposit ? new Date(bookingNow.getTime() + 15 * 60_000) : null,
+            now: bookingNow,
           });
 
           const replacedAppointment = created.replacedAppointment
@@ -1480,25 +1867,99 @@ export class DrizzleAiBookingContextProvider
         const clientRecord = await ensureClientRecord(effectiveClientName);
 
         try {
+          let canceledPreviousPix = false;
+          if (paymentMethod === "CREDIT_CARD") {
+            const canceledCount = await this.paymentsRepository.cancelPendingClubPixCharges(
+              companyId,
+              clientRecord.id,
+            );
+            canceledPreviousPix = canceledCount > 0;
+          }
+
           if (action === "RENEW") {
             const currentSub = await findActiveClubSubscriptionByPhone(companyId, clientPhone, new Date());
-            if (!currentSub || currentSub.subscriptionId.startsWith("legacy:")) {
+            const effectivePlanId =
+              planId ??
+              currentSub?.planId ??
+              customerContext.pendingPayment?.planId ??
+              customerContext.expiredSubscription?.planId ??
+              catalog.subscriptionPlans.plans[0]?.id;
+            if (!currentSub || currentSub.subscriptionId.startsWith("legacy:") || currentSub.status === "PAST_DUE") {
+              if (!effectivePlanId) {
+                return {
+                  ok: false,
+                  code: "SUBSCRIPTION_NOT_FOUND",
+                  message: "Não encontrei uma assinatura digital vinculada para renovação automática.",
+                };
+              }
+              // Para assinaturas antigas/canceladas ou em troca para Cartão, gera assinatura/link no método escolhido.
+              const renewedSub =
+                currentSub && !currentSub.subscriptionId.startsWith("legacy:") && paymentMethod === "CREDIT_CARD"
+                  ? await this.paymentsRepository.generateCardCheckoutForSubscription(
+                      companyId,
+                      currentSub.subscriptionId,
+                      document,
+                    )
+                  : await this.paymentsRepository.enroll(companyId, {
+                      clientId: clientRecord.id,
+                      planId: effectivePlanId,
+                      paymentMethod,
+                      document,
+                    });
+              if (paymentMethod === "CREDIT_CARD") {
+                return {
+                  ok: true,
+                  subscriptionId: renewedSub.id,
+                  canceledPreviousPix,
+                  payment: {
+                    paymentId: null,
+                    amountCents: renewedSub.priceCents,
+                    status: renewedSub.status,
+                    pixCopyPaste: null,
+                    checkoutUrl: renewedSub.checkoutUrl ?? null,
+                    expiresAt: null,
+                  },
+                  message: "Link de renovação da assinatura gerado com sucesso.",
+                };
+              }
+              const charge = await this.paymentsRepository.createPix(companyId, {
+                referenceType: "SUBSCRIPTION",
+                referenceId: renewedSub.id,
+                clientId: clientRecord.id,
+                document,
+              });
               return {
-                ok: false,
-                code: "SUBSCRIPTION_NOT_FOUND",
-                message: "Não encontrei uma assinatura digital vinculada para renovação automática.",
+                ok: true,
+                subscriptionId: renewedSub.id,
+                payment: {
+                  paymentId: charge.id,
+                  amountCents: charge.amountCents,
+                  status: charge.status,
+                  pixCopyPaste: charge.pixCopyPaste ?? null,
+                  checkoutUrl: null,
+                  expiresAt: charge.expiresAt ? charge.expiresAt.toISOString() : null,
+                },
+                message: "Cobrança Pix de renovação do Clube VIP gerada com sucesso.",
               };
             }
-            if (currentSub.checkoutUrl && paymentMethod === "CREDIT_CARD") {
+            if (paymentMethod === "CREDIT_CARD") {
+              const cardSub = currentSub.checkoutUrl
+                ? null
+                : await this.paymentsRepository.generateCardCheckoutForSubscription(
+                    companyId,
+                    currentSub.subscriptionId,
+                    document,
+                  );
               return {
                 ok: true,
                 subscriptionId: currentSub.subscriptionId,
+                canceledPreviousPix,
                 payment: {
                   paymentId: null,
-                  amountCents: currentSub.priceCents ?? 0,
-                  status: "PENDING",
+                  amountCents: cardSub?.priceCents ?? currentSub.priceCents ?? 0,
+                  status: cardSub?.status ?? "PENDING",
                   pixCopyPaste: null,
-                  checkoutUrl: currentSub.checkoutUrl,
+                  checkoutUrl: cardSub?.checkoutUrl ?? currentSub.checkoutUrl ?? null,
                   expiresAt: null,
                 },
                 message: "Link de renovação da assinatura gerado com sucesso.",
@@ -1518,14 +1979,32 @@ export class DrizzleAiBookingContextProvider
                 amountCents: charge.amountCents,
                 status: charge.status,
                 pixCopyPaste: charge.pixCopyPaste ?? null,
-                checkoutUrl: currentSub.checkoutUrl ?? null,
+                checkoutUrl: null,
                 expiresAt: charge.expiresAt ? charge.expiresAt.toISOString() : null,
               },
               message: "Cobrança Pix de renovação do Clube VIP gerada com sucesso.",
             };
           }
 
-          if (!planId) {
+          let resolvedPlanId =
+            planId ??
+            customerContext.pendingPayment?.planId ??
+            customerContext.expiredSubscription?.planId;
+          if (!resolvedPlanId) {
+            const [pendingSub] = await db
+              .select({ planId: ClientSubscriptionTable.planId })
+              .from(ClientSubscriptionTable)
+              .where(
+                and(
+                  eq(ClientSubscriptionTable.companyId, companyId),
+                  eq(ClientSubscriptionTable.clientId, clientRecord.id),
+                ),
+              )
+              .limit(1);
+            resolvedPlanId = pendingSub?.planId ?? catalog.subscriptionPlans.plans[0]?.id;
+          }
+
+          if (!resolvedPlanId) {
             return {
               ok: false,
               code: "PLAN_ID_REQUIRED",
@@ -1535,15 +2014,16 @@ export class DrizzleAiBookingContextProvider
 
           const subscription = await this.paymentsRepository.enroll(companyId, {
             clientId: clientRecord.id,
-            planId,
+            planId: resolvedPlanId,
             paymentMethod,
             document,
           });
 
-          if (subscription.paymentProvider === "MERCADO_PAGO" || paymentMethod === "CREDIT_CARD") {
+          if (paymentMethod === "CREDIT_CARD" || subscription.paymentProvider === "MERCADO_PAGO") {
             return {
               ok: true,
               subscriptionId: subscription.id,
+              canceledPreviousPix,
               payment: {
                 paymentId: null,
                 amountCents: subscription.priceCents,
@@ -1571,7 +2051,7 @@ export class DrizzleAiBookingContextProvider
               amountCents: charge.amountCents,
               status: charge.status,
               pixCopyPaste: charge.pixCopyPaste ?? null,
-              checkoutUrl: subscription.checkoutUrl ?? null,
+              checkoutUrl: null,
               expiresAt: charge.expiresAt ? charge.expiresAt.toISOString() : null,
             },
             message: "Código Pix para ativação do Clube VIP gerado com sucesso.",
@@ -1650,6 +2130,7 @@ export class DrizzleAiBookingContextProvider
         return {
           id: updated.id,
           status: updated.status,
+          depositResolution: updated.depositResolution ?? null,
         };
       },
 
@@ -1664,14 +2145,18 @@ export class DrizzleAiBookingContextProvider
         companyId: companyRow.id,
         companyName: companyRow.companyName,
         timezone: companyRow.timezone,
+        leadTimeMinutes,
         publicPortalUrl,
         aiSystemPrompt,
         services: catalog.services,
         collaborators: catalog.collaborators,
+        subscriptionPlans: catalog.subscriptionPlans,
         operationalRules,
         depositPolicy: {
           enabled: depositPolicy.enabled,
           depositPercentage: depositPolicy.depositPercentage,
+          fixedAmountCents: depositPolicy.fixedAmountCents ?? null,
+          autoRefundHours: depositPolicy.autoRefundHours,
           hasActivePaymentProvider: depositPolicy.hasActivePaymentProvider,
         },
         customerContext: normalizedCustomerContext,

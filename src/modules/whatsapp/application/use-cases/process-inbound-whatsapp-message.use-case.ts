@@ -29,6 +29,8 @@ import {
   DEFAULT_INBOUND_DEBOUNCE_MS,
   WhatsAppAiTurnOrchestrator,
 } from "../services/whatsapp-ai-turn-orchestrator.js";
+import { renderCanonicalTemplate } from "../../domain/services/canonical-templates.service.js";
+import type { DeterministicReceptionistService } from "../services/deterministic-receptionist.service.js";
 import type { AnalyzeWhatsAppConversationUseCase } from "./analyze-whatsapp-conversation.use-case.js";
 
 export const ANTI_SPAM_HOURLY_LIMIT = 15;
@@ -97,6 +99,8 @@ export interface ProcessInboundWhatsAppMessageOptions {
   proactiveInsightsWriter?: ProactiveInsightsWriterPort | undefined;
   npsReplyHandler?: InboundNpsReplyHandlerPort | undefined;
   onHumanModeInbound?: ((input: { companyId: string; conversationId: string; phone: string }) => Promise<void>) | undefined;
+  deterministicReceptionist?: DeterministicReceptionistService | undefined;
+  onClubInviteShown?: ((clientId: string, now: Date) => Promise<void>) | undefined;
 }
 
 // Adapta o router legado para a porta hexagonal WhatsAppGatewayPort quando testes antigos não injetam o gateway novo.
@@ -128,6 +132,8 @@ export class ProcessInboundWhatsAppMessageUseCase {
   private readonly proactiveInsightsWriter?: ProactiveInsightsWriterPort | undefined;
   private readonly npsReplyHandler?: InboundNpsReplyHandlerPort | undefined;
   private readonly onHumanModeInbound?: ProcessInboundWhatsAppMessageOptions["onHumanModeInbound"];
+  private readonly deterministicReceptionist?: DeterministicReceptionistService | undefined;
+  private readonly onClubInviteShown?: ((clientId: string, now: Date) => Promise<void>) | undefined;
 
   constructor(
     private readonly clientsRepository: ClientsRepository,
@@ -144,6 +150,8 @@ export class ProcessInboundWhatsAppMessageUseCase {
     this.proactiveInsightsWriter = options?.proactiveInsightsWriter;
     this.npsReplyHandler = options?.npsReplyHandler;
     this.onHumanModeInbound = options?.onHumanModeInbound;
+    this.deterministicReceptionist = options?.deterministicReceptionist;
+    this.onClubInviteShown = options?.onClubInviteShown;
 
     if (options?.turnOrchestrator) {
       this.turnOrchestrator = options.turnOrchestrator;
@@ -671,25 +679,61 @@ export class ProcessInboundWhatsAppMessageUseCase {
       to: params.phone,
     });
 
-    let aiOutput: AiBookingAgentOutput;
+    let aiOutput: AiBookingAgentOutput & { secondBubbleText?: string | null | undefined };
+    let latestConversation = params.conversation;
     try {
-      aiOutput = await this.aiAgent.generateReply({
-        company: contextBundle.company,
-        client: {
-          id: params.clientId,
-          name: params.clientName,
-          phone: params.phone,
-        },
-        history: recentMessages.map((msg) => ({
-          direction: msg.direction,
-          senderType: msg.senderType,
-          content: msg.content,
-          sentAt: msg.sentAt.toISOString(),
-        })),
-        latestClientMessage: params.latestMessage,
-        now: params.now,
-        tools: contextBundle.tools,
-      });
+      const historyMapped = recentMessages.map((msg) => ({
+        direction: msg.direction,
+        senderType: msg.senderType,
+        content: msg.content,
+        sentAt: msg.sentAt.toISOString(),
+      }));
+      if (this.deterministicReceptionist) {
+        const deterministicResult = await this.deterministicReceptionist.handleTurn({
+          company: contextBundle.company,
+          conversation: params.conversation,
+          client: {
+            id: params.clientId,
+            name: params.clientName,
+            phone: params.phone,
+          },
+          history: historyMapped,
+          latestClientMessage: params.latestMessage,
+          now: params.now,
+          tools: contextBundle.tools,
+          conversationsRepository: this.conversationsRepository,
+          aiAgent: this.aiAgent,
+          onClubInviteShown: this.onClubInviteShown,
+        });
+        latestConversation = deterministicResult.updatedConversation;
+        aiOutput = {
+          replyText: deterministicResult.replyText,
+          ...(deterministicResult.secondBubbleText !== undefined
+            ? { secondBubbleText: deterministicResult.secondBubbleText }
+            : {}),
+          provider:
+            deterministicResult.provider === "DETERMINISTIC"
+              ? "GEMINI"
+              : deterministicResult.provider,
+          actions: deterministicResult.actions,
+          converted: deterministicResult.converted,
+          handoffRequested: deterministicResult.handoffRequested,
+          usage: deterministicResult.usage,
+        };
+      } else {
+        aiOutput = await this.aiAgent.generateReply({
+          company: contextBundle.company,
+          client: {
+            id: params.clientId,
+            name: params.clientName,
+            phone: params.phone,
+          },
+          history: historyMapped,
+          latestClientMessage: params.latestMessage,
+          now: params.now,
+          tools: contextBundle.tools,
+        });
+      }
     } finally {
       stopComposingHeartbeat();
     }
@@ -713,7 +757,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
         .catch(() => undefined);
     }
 
-    let currentConversation = params.conversation;
+    let currentConversation = latestConversation;
     const confirmedAppointment = aiOutput.actions.some((action) => {
       if (!action.ok || action.tool !== "criar_agendamento") return false;
       const data = action.data as { status?: string; requiresDeposit?: boolean; pauseAiAfterBooking?: boolean } | undefined;
@@ -731,7 +775,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
         })) ?? currentConversation;
     }
 
-    // Se o modelo sinalizou transbordo humano (request_human_handoff), pausa a IA e passa para HUMAN
+    // Se o modelo sinalizou transbordo humano (request_human_handoff), pausa a IA, passa para HUMAN e registra o motivo
     if (aiOutput.handoffRequested && this.conversationsRepository.updateAiPauseState) {
       const pauseUntil = new Date(params.now.getTime() + AI_AUTO_PAUSE_MS);
       currentConversation =
@@ -741,6 +785,18 @@ export class ProcessInboundWhatsAppMessageUseCase {
           aiPausedUntil: pauseUntil,
           assignedMode: "HUMAN",
         })) ?? currentConversation;
+      if (this.conversationsRepository.updateSessionState) {
+        currentConversation =
+          (await this.conversationsRepository.updateSessionState({
+            companyId: params.companyId,
+            conversationId: currentConversation.id,
+            sessionContext: {
+              ...(currentConversation.sessionContext ?? {}),
+              handoffReason: aiOutput.handoffRequested.reason,
+              handoffAt: params.now.toISOString(),
+            },
+          })) ?? currentConversation;
+      }
     }
     if (confirmedAppointment && this.conversationsRepository.updateAiPauseState) {
       currentConversation =
@@ -753,17 +809,64 @@ export class ProcessInboundWhatsAppMessageUseCase {
     }
 
     const paymentAction = [...aiOutput.actions].reverse().find((action) =>
-      action.ok && (action.tool === "criar_agendamento" || action.tool === "gerar_pagamento_clube"));
+      action.tool === "criar_agendamento" || action.tool === "gerar_pagamento_clube");
     const paymentData = paymentAction?.data as {
+      code?: string;
+      requiresDeposit?: boolean;
       payment?: { amountCents?: number; status?: string; pixCopyPaste?: string | null; checkoutUrl?: string | null; expiresAt?: string | null };
       serviceName?: string; date?: string; localTime?: string;
     } | undefined;
     const payment = paymentData?.payment;
-    const deterministicPayment = Boolean(payment && payment.status === "PENDING" && payment.pixCopyPaste);
-    const amount = ((payment?.amountCents ?? 0) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-    const paymentSummary = deterministicPayment
-      ? `${paymentAction?.tool === "criar_agendamento" ? `Sinal do agendamento ${paymentData?.serviceName ?? ""}${paymentData?.date ? ` em ${paymentData.date}` : ""}${paymentData?.localTime ? ` às ${paymentData.localTime}` : ""}` : "Assinatura do Clube"}: ${amount}.${payment?.expiresAt ? ` Validade: ${new Date(payment.expiresAt).toLocaleString("pt-BR")}.` : ""}${payment?.checkoutUrl ? ` Link para pagar com cartão ou Pix: ${payment.checkoutUrl}.` : ""} Para pagar no Pix agora, copie o código da mensagem abaixo 👇`
-      : aiOutput.replyText;
+    const expectsPix =
+      (paymentAction?.tool === "criar_agendamento" && paymentData?.requiresDeposit === true) ||
+      (paymentAction?.tool === "gerar_pagamento_clube" &&
+        String(paymentAction.input?.paymentMethod ?? "").toUpperCase() === "PIX");
+
+    let handoffForcedOnPaymentFailure = false;
+    let rawSecondBubble = aiOutput.secondBubbleText?.trim() || null;
+    if (!rawSecondBubble && paymentAction?.ok && payment && payment.status === "PENDING" && payment.pixCopyPaste) {
+      rawSecondBubble = payment.pixCopyPaste.trim();
+    }
+
+    // Se o gateway falhou ou não retornou Pix Copia e Cola, NUNCA promete "Pix a seguir" — aciona PAYMENT_ERROR e transbordo.
+    const pixGenerationFailed =
+      expectsPix && (!paymentAction?.ok || !rawSecondBubble);
+
+    let paymentSummary: string;
+    if (pixGenerationFailed) {
+      rawSecondBubble = null;
+      handoffForcedOnPaymentFailure = true;
+      paymentSummary = renderCanonicalTemplate("PAYMENT_ERROR", {
+        nome: params.clientName,
+      });
+      if (this.conversationsRepository.updateAiPauseState) {
+        currentConversation =
+          (await this.conversationsRepository.updateAiPauseState({
+            companyId: params.companyId,
+            conversationId: currentConversation.id,
+            aiPausedUntil: new Date(params.now.getTime() + AI_AUTO_PAUSE_MS),
+            assignedMode: "HUMAN",
+          })) ?? currentConversation;
+      }
+    } else {
+      const hasPendingPixFromTool =
+        !aiOutput.secondBubbleText &&
+        Boolean(paymentAction?.ok && payment && payment.status === "PENDING" && rawSecondBubble);
+      const amount = ((payment?.amountCents ?? 0) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+      paymentSummary = hasPendingPixFromTool
+        ? `${paymentAction?.tool === "criar_agendamento" ? `Sinal do agendamento ${paymentData?.serviceName ?? ""}${paymentData?.date ? ` em ${paymentData.date}` : ""}${paymentData?.localTime ? ` às ${paymentData.localTime}` : ""}` : "Assinatura do Clube VIP"}: ${amount}.${payment?.expiresAt ? ` Validade: ${new Date(payment.expiresAt).toLocaleString("pt-BR")}.` : ""}${payment?.checkoutUrl ? ` Link para pagar com cartão ou Pix: ${payment.checkoutUrl}.` : ""} Para pagar no Pix agora, copie o código *Pix Copia e Cola* da mensagem abaixo 👇`
+        : aiOutput.replyText;
+    }
+
+    // Garante que o Balão 2 contenha exclusivamente o código Pix puro (sem markdown nem crases)
+    // e que o Balão 1 não duplique o código bruto caso a IA tenha incluído no texto.
+    const cleanSecondBubble = rawSecondBubble
+      ? rawSecondBubble.replace(/^`+|`+$/g, "").trim()
+      : null;
+    if (cleanSecondBubble && paymentSummary.includes(cleanSecondBubble)) {
+      paymentSummary = paymentSummary.replace(cleanSecondBubble, "").trim();
+    }
+
     const sentAt = new Date();
     let externalReferenceId: string | null = null;
     let deliveryError: string | null = null;
@@ -795,7 +898,9 @@ export class ProcessInboundWhatsAppMessageUseCase {
         actions: aiOutput.actions,
         ...(aiOutput.handoffRequested
           ? { handoffRequested: aiOutput.handoffRequested }
-          : {}),
+          : handoffForcedOnPaymentFailure
+            ? { handoffRequested: { reason: "Falha ao gerar código Pix Copia e Cola." } }
+            : {}),
         ...(deliveryError ? { deliveryError } : {}),
       },
       sentAt,
@@ -804,28 +909,37 @@ export class ProcessInboundWhatsAppMessageUseCase {
     const { message: savedOutbound } =
       await this.messagesRepository.createIdempotent(outboundEntity);
 
-    if (deterministicPayment && payment?.pixCopyPaste) {
+    if (cleanSecondBubble) {
+      let secondExternalId: string | null = null;
+      let secondDeliveryError: string | null = null;
       try {
         const pixSent = await this.turnOrchestrator.sendImmediateText({
           tenantId: params.companyId,
           to: params.phone,
-          text: payment.pixCopyPaste,
+          text: cleanSecondBubble,
           purpose: "RECEPTION",
         });
-        const pixMessage = WhatsAppMessage.create({
-          companyId: params.companyId,
-          conversationId: currentConversation.id,
-          externalMessageId: pixSent.externalMessageId ?? null,
-          direction: "OUTBOUND",
-          senderType: "AI_AGENT",
-          content: payment.pixCopyPaste,
-          metadata: { aiProvider: aiOutput.provider, paymentPayload: true },
-          sentAt: new Date(sentAt.getTime() + 1),
-        });
-        await this.messagesRepository.createIdempotent(pixMessage);
-      } catch {
-        // O resumo/link já foi enviado; falha na segunda mensagem fica registrada sem interromper a conversa.
+        secondExternalId = pixSent.externalMessageId ?? null;
+      } catch (error) {
+        secondDeliveryError =
+          error instanceof Error ? error.message : "Canal indisponível";
       }
+      // Persiste sempre o Balão 2 na tabela whatsapp_messages contendo exclusivamente o código Pix puro.
+      const pixMessage = WhatsAppMessage.create({
+        companyId: params.companyId,
+        conversationId: currentConversation.id,
+        externalMessageId: secondExternalId,
+        direction: "OUTBOUND",
+        senderType: "AI_AGENT",
+        content: cleanSecondBubble,
+        metadata: {
+          aiProvider: aiOutput.provider,
+          paymentPayload: true,
+          ...(secondDeliveryError ? { deliveryError: secondDeliveryError } : {}),
+        },
+        sentAt: new Date(sentAt.getTime() + 1),
+      });
+      await this.messagesRepository.createIdempotent(pixMessage);
     }
 
     const updatedConversation =
@@ -833,8 +947,10 @@ export class ProcessInboundWhatsAppMessageUseCase {
         companyId: params.companyId,
         conversationId: currentConversation.id,
         sentAt,
-        ...(aiOutput.handoffRequested || confirmedAppointment ? { assignedMode: "HUMAN" as const } : {}),
-        status: aiOutput.converted ? "CONVERTED" : "WAITING_CLIENT",
+        ...(aiOutput.handoffRequested || handoffForcedOnPaymentFailure || confirmedAppointment
+          ? { assignedMode: "HUMAN" as const }
+          : {}),
+        status: aiOutput.converted && !handoffForcedOnPaymentFailure ? "CONVERTED" : "WAITING_CLIENT",
       })) ?? currentConversation;
 
     // Atualiza o insight comercial de forma assíncrona após a resposta da IA (ou conversão de agendamento)

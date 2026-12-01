@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
+import type { ClientSegment } from "../services/client-segmentation.service.js";
+import type { ProactiveOfferSlot } from "../services/proactive-slots.service.js";
 
 export type WhatsAppConversationStatus =
   | "OPEN"
@@ -8,6 +10,7 @@ export type WhatsAppConversationStatus =
   | "ARCHIVED";
 
 export type WhatsAppAssignedMode = "AI_AUTOPILOT" | "HUMAN";
+export type PendingConversationQuestion = "MENU" | "SLOT" | "REPLACE" | "PAYMENT_METHOD";
 
 export interface WhatsAppConversationProps {
   id: string;
@@ -23,8 +26,28 @@ export interface WhatsAppConversationProps {
   lastAiSessionAt: Date | null;
   hourlyMessageCount: number;
   hourlyWindowStartAt: Date | null;
+  pendingQuestion: PendingConversationQuestion | null;
+  offerId: string | null;
+  offeredSlots: ProactiveOfferSlot[] | null;
+  offerExpiresAt: Date | null;
+  offTopicStrikeCount: number;
+  misunderstandingCount: number;
+  sessionContext: Record<string, unknown> | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface WhatsAppConversationPendingPaymentDTO {
+  chargeId: string;
+  kind: "DEPOSIT" | "CLUB";
+  amountCents: number;
+  status: "PENDING" | "PENDING_PAYMENT";
+  expiresAt: string | null;
+  pixCopyPaste: string | null;
+  checkoutUrl: string | null;
+  environment: "SANDBOX" | "PRODUCTION";
+  referenceId?: string | null;
+  label?: string | null;
 }
 
 export interface WhatsAppConversationDTO {
@@ -35,6 +58,9 @@ export interface WhatsAppConversationDTO {
   contactName: string | null;
   status: WhatsAppConversationStatus;
   assignedMode: WhatsAppAssignedMode;
+  isAiPaused: boolean;
+  humanHandoff: boolean;
+  handoffReason?: string | null;
   unreadCount: number;
   lastMessageAt: string;
   aiPausedUntil: string | null;
@@ -44,6 +70,8 @@ export interface WhatsAppConversationDTO {
   createdAt: string;
   updatedAt: string;
   lastMessagePreview?: string | null;
+  clientSegment?: ClientSegment | null;
+  pendingPayment?: WhatsAppConversationPendingPaymentDTO | null;
 }
 
 // Entidade de domínio que representa uma conversa de WhatsApp 1-a-1 isolada por companyId.
@@ -80,6 +108,13 @@ export class WhatsAppConversation {
       lastAiSessionAt: null,
       hourlyMessageCount: 0,
       hourlyWindowStartAt: null,
+      pendingQuestion: null,
+      offerId: null,
+      offeredSlots: null,
+      offerExpiresAt: null,
+      offTopicStrikeCount: 0,
+      misunderstandingCount: 0,
+      sessionContext: null,
       createdAt: now,
       updatedAt: now,
     });
@@ -92,6 +127,13 @@ export class WhatsAppConversation {
       | "lastAiSessionAt"
       | "hourlyMessageCount"
       | "hourlyWindowStartAt"
+      | "pendingQuestion"
+      | "offerId"
+      | "offeredSlots"
+      | "offerExpiresAt"
+      | "offTopicStrikeCount"
+      | "misunderstandingCount"
+      | "sessionContext"
     > &
       Partial<
         Pick<
@@ -100,6 +142,13 @@ export class WhatsAppConversation {
           | "lastAiSessionAt"
           | "hourlyMessageCount"
           | "hourlyWindowStartAt"
+          | "pendingQuestion"
+          | "offerId"
+          | "offeredSlots"
+          | "offerExpiresAt"
+          | "offTopicStrikeCount"
+          | "misunderstandingCount"
+          | "sessionContext"
         >
       >,
   ): WhatsAppConversation {
@@ -109,6 +158,13 @@ export class WhatsAppConversation {
       lastAiSessionAt: props.lastAiSessionAt ?? null,
       hourlyMessageCount: props.hourlyMessageCount ?? 0,
       hourlyWindowStartAt: props.hourlyWindowStartAt ?? null,
+      pendingQuestion: props.pendingQuestion ?? null,
+      offerId: props.offerId ?? null,
+      offeredSlots: props.offeredSlots ?? null,
+      offerExpiresAt: props.offerExpiresAt ?? null,
+      offTopicStrikeCount: props.offTopicStrikeCount ?? 0,
+      misunderstandingCount: props.misunderstandingCount ?? 0,
+      sessionContext: props.sessionContext ?? null,
     });
   }
 
@@ -164,6 +220,34 @@ export class WhatsAppConversation {
     return this.props.hourlyWindowStartAt;
   }
 
+  public get pendingQuestion(): PendingConversationQuestion | null {
+    return this.props.pendingQuestion;
+  }
+
+  public get offerId(): string | null {
+    return this.props.offerId;
+  }
+
+  public get offeredSlots(): ProactiveOfferSlot[] | null {
+    return this.props.offeredSlots;
+  }
+
+  public get offerExpiresAt(): Date | null {
+    return this.props.offerExpiresAt;
+  }
+
+  public get offTopicStrikeCount(): number {
+    return this.props.offTopicStrikeCount;
+  }
+
+  public get misunderstandingCount(): number {
+    return this.props.misunderstandingCount;
+  }
+
+  public get sessionContext(): Record<string, unknown> | null {
+    return this.props.sessionContext;
+  }
+
   public get createdAt(): Date {
     return this.props.createdAt;
   }
@@ -176,7 +260,22 @@ export class WhatsAppConversation {
     return { ...this.props };
   }
 
-  public toDTO(lastMessagePreview?: string | null): WhatsAppConversationDTO {
+  public toDTO(
+    lastMessagePreview?: string | null,
+    enrichment?: {
+      clientSegment?: ClientSegment | null;
+      pendingPayment?: WhatsAppConversationPendingPaymentDTO | null;
+    },
+  ): WhatsAppConversationDTO {
+    const humanHandoff = this.props.assignedMode === "HUMAN";
+    const aiPausedFuture = Boolean(
+      this.props.aiPausedUntil && this.props.aiPausedUntil.getTime() > Date.now(),
+    );
+    const isAiPaused = humanHandoff || aiPausedFuture;
+    const rawReason = this.props.sessionContext?.handoffReason;
+    const handoffReason =
+      typeof rawReason === "string" && rawReason.trim() ? rawReason.trim() : null;
+
     return {
       id: this.props.id,
       companyId: this.props.companyId,
@@ -185,6 +284,9 @@ export class WhatsAppConversation {
       contactName: this.props.contactName,
       status: this.props.status,
       assignedMode: this.props.assignedMode,
+      isAiPaused,
+      humanHandoff,
+      handoffReason,
       unreadCount: this.props.unreadCount,
       lastMessageAt: this.props.lastMessageAt.toISOString(),
       aiPausedUntil: this.props.aiPausedUntil
@@ -200,6 +302,12 @@ export class WhatsAppConversation {
       createdAt: this.props.createdAt.toISOString(),
       updatedAt: this.props.updatedAt.toISOString(),
       ...(lastMessagePreview !== undefined ? { lastMessagePreview } : {}),
+      ...(enrichment?.clientSegment !== undefined
+        ? { clientSegment: enrichment.clientSegment }
+        : {}),
+      ...(enrichment?.pendingPayment !== undefined
+        ? { pendingPayment: enrichment.pendingPayment }
+        : {}),
     };
   }
 }

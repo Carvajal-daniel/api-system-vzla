@@ -1,0 +1,1721 @@
+import { randomUUID } from "node:crypto";
+import { getLocalDateTimeParts } from "../../../appointments/domain/services/timezone-utils.js";
+import { evaluateDepositCancellationOutcome } from "../../../payments/domain/deposit-policy.service.js";
+import { evaluateDepositReplacement } from "../../../payments/domain/deposit-replacement.service.js";
+import type {
+  PendingConversationQuestion,
+  WhatsAppConversation,
+} from "../../domain/entities/whatsapp-conversation.entity.js";
+import type { WhatsAppConversationsRepository } from "../../domain/repositories/whatsapp-conversations.repository.js";
+import {
+  formatCurrencyBrl,
+  formatLocalDateTimeLabel,
+  formatLocalDayLabel,
+  formatSlotOptions,
+  renderCanonicalTemplate,
+  resolveContextualGreeting,
+  validateRenderedReply,
+  type CanonicalTemplateKey,
+} from "../../domain/services/canonical-templates.service.js";
+import {
+  shouldShowClubTipOnConfirmed,
+  type ClientSegment,
+} from "../../domain/services/client-segmentation.service.js";
+import type { HabitPeriod } from "../../domain/services/habit-engine.service.js";
+import type {
+  ProactiveOfferSlot,
+  ProactiveSlotsResult,
+} from "../../domain/services/proactive-slots.service.js";
+import {
+  evaluateScopeTransition,
+  isPureGreetingMessage,
+  isShortDoubtOrPixCheckMessage,
+} from "../../domain/services/scope-shield.service.js";
+import { sanitizeCustomerName } from "../../infra/ai/ai-booking-tool-definitions.js";
+import type {
+  AiBookingAgentOutput,
+  AiBookingAgentPort,
+  AiBookingCompanyContext,
+  AiBookingConversationMessage,
+  AiBookingServiceSummary,
+  AiBookingSubscriptionPlanItem,
+  AiBookingToolExecutor,
+  AiExecutedToolAction,
+} from "../ports/ai-booking-agent.port.js";
+
+const OFFER_TTL_MS = 20 * 60_000;
+
+export interface DeterministicTurnInput {
+  company: AiBookingCompanyContext;
+  conversation: WhatsAppConversation;
+  client: {
+    id: string | null;
+    name: string | null;
+    phone: string;
+  };
+  history: AiBookingConversationMessage[];
+  latestClientMessage: string;
+  now: Date;
+  tools: AiBookingToolExecutor;
+  conversationsRepository: WhatsAppConversationsRepository;
+  aiAgent?: AiBookingAgentPort | undefined;
+  onClubInviteShown?: ((clientId: string, now: Date) => Promise<void>) | undefined;
+  hasConfirmedSubscriberBase?: boolean | undefined;
+}
+
+export interface DeterministicTurnOutput extends Omit<AiBookingAgentOutput, "provider"> {
+  provider: AiBookingAgentOutput["provider"] | "DETERMINISTIC";
+  secondBubbleText?: string | null;
+  updatedConversation: WhatsAppConversation;
+}
+
+function parseNumericChoice(text: string): number | null {
+  const cleaned = text.trim().replace(/\uFE0F?\u20E3/g, "");
+  if (/^[123]$/.test(cleaned)) {
+    return Number(cleaned);
+  }
+  const match = /^(?:op[cç][aã]o\s*)?([123])$/i.exec(cleaned);
+  return match ? Number(match[1]) : null;
+}
+
+function matchOfferedSlotNumberByDirectTime(
+  text: string,
+  offeredSlots: readonly ProactiveOfferSlot[] | null | undefined,
+): number | null {
+  if (!offeredSlots || offeredSlots.length === 0) return null;
+  const norm = text
+    .trim()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (!norm || norm.includes("?")) return null;
+  const match =
+    /^(?:(?:pode\s+ser|quero|escolho|vou\s+de|fica|fechado|entao|ok|beleza|blz)\s+)?(?:as\s+)?([01]?\d|2[0-3])(?::([0-5]\d)|h([0-5]\d)?)\s*[!.]*$/i.exec(
+      norm,
+    );
+  if (!match) return null;
+  const hh = match[1]!.padStart(2, "0");
+  const mm = (match[2] ?? match[3] ?? "00").padStart(2, "0");
+  const normalizedTime = `${hh}:${mm}`;
+  const idx = offeredSlots.findIndex((s) => s.localTime === normalizedTime);
+  return idx >= 0 ? idx + 1 : null;
+}
+
+function addDaysToLocalDate(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d! + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+function normalizeSearch(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+function extractExplicitIntent(
+  message: string,
+  company: AiBookingCompanyContext,
+  now: Date,
+): {
+  hasDirectBookingIntent: boolean;
+  explicitDate?: string;
+  explicitPeriod?: HabitPeriod;
+  explicitTimeMinutes?: number;
+  service?: AiBookingServiceSummary;
+  collaboratorId?: string;
+} {
+  const norm = normalizeSearch(message);
+  const today = getLocalDateTimeParts(now, company.timezone).dateString;
+
+  let explicitDate: string | undefined;
+  if (/\bhoje\b/.test(norm)) explicitDate = today;
+  else if (/\bamanha\b/.test(norm)) explicitDate = addDaysToLocalDate(today, 1);
+  else if (/\bdepois de amanha\b/.test(norm)) explicitDate = addDaysToLocalDate(today, 2);
+
+  let explicitPeriod: HabitPeriod | undefined;
+  if (/\bmanha\b/.test(norm)) explicitPeriod = "MORNING";
+  else if (/\btarde\b/.test(norm)) explicitPeriod = "AFTERNOON";
+  else if (/\bnoite\b/.test(norm)) explicitPeriod = "NIGHT";
+
+  let explicitTimeMinutes: number | undefined;
+  const timeMatch = /\b([01]?\d|2[0-3])(?::([0-5]\d)|\s*h(?:(\d{2}))?)\b/i.exec(norm);
+  if (timeMatch) {
+    const h = Number(timeMatch[1]);
+    const m = Number(timeMatch[2] ?? timeMatch[3] ?? 0);
+    explicitTimeMinutes = h * 60 + m;
+  }
+
+  const matchedService = company.services.find((s) =>
+    norm.includes(normalizeSearch(s.name)),
+  );
+  const matchedPro = company.collaborators.find((c) =>
+    norm.includes(normalizeSearch(c.name)),
+  );
+
+  const bookingVerb = /\b(quero|agendar|marcar|horario|horarios|vaga|vagas|fazer)\b/.test(norm);
+  const hasDirectBookingIntent = Boolean(
+    matchedService ||
+      explicitDate ||
+      explicitPeriod ||
+      explicitTimeMinutes != null ||
+      (bookingVerb && (matchedService || explicitDate || explicitTimeMinutes != null)),
+  );
+
+  return {
+    hasDirectBookingIntent,
+    ...(explicitDate ? { explicitDate } : {}),
+    ...(explicitPeriod ? { explicitPeriod } : {}),
+    ...(explicitTimeMinutes != null ? { explicitTimeMinutes } : {}),
+    ...(matchedService ? { service: matchedService } : {}),
+    ...(matchedPro ? { collaboratorId: matchedPro.id } : {}),
+  };
+}
+
+function pickHighlightedPlan(
+  plans: AiBookingSubscriptionPlanItem[],
+): AiBookingSubscriptionPlanItem | null {
+  if (plans.length === 0) return null;
+  return plans[0] ?? null;
+}
+
+function describePlanBenefits(plan: AiBookingSubscriptionPlanItem): string {
+  const parts: string[] = [];
+  if (plan.includedServiceNames && plan.includedServiceNames.length > 0) {
+    parts.push(plan.includedServiceNames.join(" e "));
+  } else if (plan.description?.trim()) {
+    parts.push(plan.description.trim());
+  } else {
+    parts.push("atendimentos inclusos no plano");
+  }
+  if (plan.maxMonthlyUses !== null && plan.maxMonthlyUses !== undefined) {
+    parts.push(`até ${plan.maxMonthlyUses}x/mês`);
+  } else {
+    parts.push("usos livres na vigência");
+  }
+  return parts.join(" · ");
+}
+
+function extractClientMentionedTimes(message: string): string[] {
+  const matches = message.match(/\b([01]?\d|2[0-3]):[0-5]\d\b/g) ?? [];
+  return matches.map((t) => {
+    const [h, m] = t.split(":");
+    return `${h!.padStart(2, "0")}:${m!}`;
+  });
+}
+
+function formatTimeInTimezone(isoDate: string | null | undefined, timezone: string): string | null {
+  if (!isoDate) return null;
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const parts = getLocalDateTimeParts(parsed, timezone);
+  return `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+}
+
+function collectAllowedValuesFromAiTurn(input: {
+  company: AiBookingCompanyContext;
+  conversation: WhatsAppConversation;
+  latestClientMessage: string;
+  actions: AiExecutedToolAction[];
+}): { allowedTimes: string[]; allowedAmountsBrl: string[] } {
+  const customerCtx = input.company.customerContext;
+  const allowedTimes = new Set<string>([
+    ...(input.conversation.offeredSlots ?? []).map((s) => s.localTime),
+    ...(customerCtx?.upcomingAppointments ?? []).map((a) => a.localTime),
+    ...(customerCtx?.todayAppointments ?? []).map((a) => a.localTime),
+    ...extractClientMentionedTimes(input.latestClientMessage),
+  ]);
+  const pendingExpTime = formatTimeInTimezone(
+    customerCtx?.pendingPayment?.expiresAt,
+    input.company.timezone,
+  );
+  if (pendingExpTime) allowedTimes.add(pendingExpTime);
+
+  const allowedAmounts = new Set<string>([
+    ...input.company.services.map((s) => formatCurrencyBrl(s.priceInCents)),
+    ...(input.company.subscriptionPlans?.plans ?? [])
+      .filter((p) => typeof p.priceInCents === "number")
+      .map((p) => formatCurrencyBrl(p.priceInCents!)),
+    ...(input.conversation.offeredSlots ?? [])
+      .filter((s) => s.depositCents > 0)
+      .map((s) => formatCurrencyBrl(s.depositCents)),
+  ]);
+
+  if (customerCtx?.pendingBalanceCents && customerCtx.pendingBalanceCents > 0) {
+    allowedAmounts.add(formatCurrencyBrl(customerCtx.pendingBalanceCents));
+  }
+  if (customerCtx?.pendingPayment?.amountCents && customerCtx.pendingPayment.amountCents > 0) {
+    allowedAmounts.add(formatCurrencyBrl(customerCtx.pendingPayment.amountCents));
+  }
+  if (input.company.depositPolicy?.enabled) {
+    const pct = input.company.depositPolicy.depositPercentage ?? 0;
+    const fixed = input.company.depositPolicy.fixedAmountCents ?? null;
+    if (fixed && fixed > 0) {
+      allowedAmounts.add(formatCurrencyBrl(fixed));
+    }
+    if (pct > 0) {
+      for (const svc of input.company.services) {
+        const dep = Math.round((svc.priceInCents * pct) / 100);
+        if (dep > 0) allowedAmounts.add(formatCurrencyBrl(dep));
+      }
+    }
+  }
+
+  for (const action of input.actions) {
+    const data = action.data as Record<string, unknown> | undefined;
+    if (!data) continue;
+    if (typeof data.localTime === "string") allowedTimes.add(data.localTime);
+    if (Array.isArray(data.slotTimes)) {
+      for (const t of data.slotTimes) {
+        if (typeof t === "string") allowedTimes.add(t);
+      }
+    }
+    if (Array.isArray(data.nextAvailableTimes)) {
+      for (const t of data.nextAvailableTimes) {
+        if (typeof t === "string") allowedTimes.add(t);
+      }
+    }
+    if (Array.isArray(data.appointments)) {
+      for (const appt of data.appointments) {
+        if (appt && typeof appt === "object" && typeof (appt as Record<string, unknown>).localTime === "string") {
+          allowedTimes.add((appt as Record<string, unknown>).localTime as string);
+        }
+      }
+    }
+    if (Array.isArray(data.services)) {
+      for (const svc of data.services) {
+        if (svc && typeof svc === "object" && typeof (svc as Record<string, unknown>).priceInCents === "number") {
+          allowedAmounts.add(formatCurrencyBrl((svc as Record<string, unknown>).priceInCents as number));
+        }
+      }
+    }
+    if (Array.isArray(data.plans)) {
+      for (const plan of data.plans) {
+        if (plan && typeof plan === "object" && typeof (plan as Record<string, unknown>).priceInCents === "number") {
+          allowedAmounts.add(formatCurrencyBrl((plan as Record<string, unknown>).priceInCents as number));
+        }
+      }
+    }
+    if (typeof data.depositAmountCents === "number") {
+      allowedAmounts.add(formatCurrencyBrl(data.depositAmountCents));
+    }
+    if (typeof data.servicePriceInCents === "number") {
+      allowedAmounts.add(formatCurrencyBrl(data.servicePriceInCents));
+    }
+    const depositRes = data.depositResolution as { amountCents?: number } | undefined;
+    if (depositRes && typeof depositRes.amountCents === "number" && depositRes.amountCents > 0) {
+      allowedAmounts.add(formatCurrencyBrl(depositRes.amountCents));
+    }
+    const payment = data.payment as Record<string, unknown> | undefined;
+    if (payment) {
+      if (typeof payment.amountCents === "number") {
+        allowedAmounts.add(formatCurrencyBrl(payment.amountCents));
+      }
+      if (typeof payment.expiresAt === "string") {
+        const expTime = formatTimeInTimezone(payment.expiresAt, input.company.timezone);
+        if (expTime) allowedTimes.add(expTime);
+      }
+    }
+  }
+
+  return {
+    allowedTimes: Array.from(allowedTimes),
+    allowedAmountsBrl: Array.from(allowedAmounts),
+  };
+}
+
+function formatIsoDateBr(isoOrDate: string | null | undefined): string {
+  if (!isoOrDate) return "data recente";
+  const datePart = isoOrDate.slice(0, 10);
+  const [y, m, d] = datePart.split("-");
+  if (!y || !m || !d) return datePart;
+  return `${d}/${m}/${y}`;
+}
+
+// Orquestrador conversacional determinístico (Seções 3.3 e 4):
+// controla estados da sessão, templates canônicos, blindagem de escopo e transbordo humano.
+export class DeterministicReceptionistService {
+  async handleTurn(input: DeterministicTurnInput): Promise<DeterministicTurnOutput> {
+    const {
+      company,
+      client,
+      history,
+      latestClientMessage,
+      now,
+      tools,
+      conversationsRepository,
+    } = input;
+    let conversation = input.conversation;
+    const customerCtx = company.customerContext;
+    const segment: ClientSegment = customerCtx?.clientSegmentStrict ?? "NEW_CLIENT";
+    const resolvedName = sanitizeCustomerName(customerCtx?.registeredName ?? client.name);
+    const greeting = resolveContextualGreeting(now, company.timezone);
+    const outboundMessages = history
+      .filter((m) => m.direction === "OUTBOUND")
+      .map((m) => m.content);
+    const isFirstSessionMessage = outboundMessages.length === 0;
+    const actions: AiExecutedToolAction[] = [];
+
+    const saveSession = async (patch: {
+      pendingQuestion?: PendingConversationQuestion | null;
+      offerId?: string | null;
+      offeredSlots?: ProactiveOfferSlot[] | null;
+      offerExpiresAt?: Date | null;
+      offTopicStrikeCount?: number;
+      misunderstandingCount?: number;
+      sessionContext?: Record<string, unknown> | null;
+    }) => {
+      if (conversationsRepository.updateSessionState) {
+        conversation =
+          (await conversationsRepository.updateSessionState({
+            companyId: company.companyId,
+            conversationId: conversation.id,
+            ...patch,
+          })) ?? conversation;
+      }
+    };
+
+    const triggerHumanHandoff = async (
+      reason: string,
+      templateKey: "HUMAN" | "BLOCKED" | "PAYMENT_ERROR" = "HUMAN",
+    ): Promise<DeterministicTurnOutput> => {
+      const handoff = tools.requestHumanHandoff
+        ? await tools.requestHumanHandoff({ reason })
+        : { handoff: true as const, reason };
+      actions.push({
+        tool: "request_human_handoff",
+        input: { reason },
+        ok: true,
+        summary: `Transbordo humano solicitado: ${handoff.reason}`,
+        data: handoff,
+      });
+      await saveSession({
+        pendingQuestion: null,
+        offerId: null,
+        offeredSlots: null,
+        offerExpiresAt: null,
+        offTopicStrikeCount: 0,
+        misunderstandingCount: 0,
+      });
+      return {
+        replyText: renderCanonicalTemplate(
+          templateKey,
+          {
+            saudacao: greeting,
+            nome: resolvedName,
+            casa: company.companyName,
+          },
+          { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+        ),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        handoffRequested: { reason: handoff.reason },
+        updatedConversation: conversation,
+      };
+    };
+
+    // 1. Precedência #1: Cliente bloqueado -> aciona transbordo e responde sem expor motivo interno.
+    if (segment === "BLOCKED_CLIENT" || customerCtx?.isBlocked) {
+      return triggerHumanHandoff("Cliente bloqueado no cadastro da empresa.", "BLOCKED");
+    }
+
+    // 2. Blindagem de escopo e controle de desvios (offTopicStrikeCount)
+    const scope = evaluateScopeTransition({
+      message: latestClientMessage,
+      currentStrikes: conversation.offTopicStrikeCount,
+      currentMisunderstandings: conversation.misunderstandingCount,
+      hasPendingQuestion: conversation.pendingQuestion !== null,
+    });
+
+    if (scope.action === "HANDOFF_HUMAN") {
+      return triggerHumanHandoff(scope.handoffReason ?? "Solicitação do cliente.", "HUMAN");
+    }
+
+    if (scope.action === "SEND_OFF_TOPIC_1") {
+      await saveSession({ offTopicStrikeCount: scope.nextStrikes });
+      return {
+        replyText: renderCanonicalTemplate(
+          "OFF_TOPIC_1",
+          { casa: company.companyName },
+          { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+        ),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    }
+
+    if (scope.action === "SEND_OFF_TOPIC_2") {
+      await saveSession({ offTopicStrikeCount: scope.nextStrikes });
+      return {
+        replyText: renderCanonicalTemplate(
+          "OFF_TOPIC_2",
+          { casa: company.companyName },
+          { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+        ),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    }
+
+    if (
+      scope.nextStrikes !== conversation.offTopicStrikeCount ||
+      scope.nextMisunderstandings !== conversation.misunderstandingCount
+    ) {
+      await saveSession({
+        offTopicStrikeCount: scope.nextStrikes,
+        misunderstandingCount: scope.nextMisunderstandings,
+      });
+    }
+
+    // 2.1 Se houver cobrança Pix ativa (PENDING_PAYMENT) e o cliente enviar dúvida curta ("?", "cadê o pix?", "não chegou"),
+    // reenvia imediatamente os 2 balões (resumo + código Pix Copia e Cola puro) sem entrar em OFF_TOPIC nem loop.
+    const activePendingPayment = customerCtx?.pendingPayment;
+    if (
+      activePendingPayment &&
+      (activePendingPayment.status === "PENDING" || activePendingPayment.status === "PENDING_PAYMENT") &&
+      activePendingPayment.pixCopyPaste &&
+      isShortDoubtOrPixCheckMessage(latestClientMessage)
+    ) {
+      const limitDate = activePendingPayment.expiresAt
+        ? new Date(activePendingPayment.expiresAt)
+        : new Date(now.getTime() + 15 * 60_000);
+      const limitParts = getLocalDateTimeParts(limitDate, company.timezone);
+      const horaLimite = `${String(limitParts.hour).padStart(2, "0")}:${String(limitParts.minute).padStart(2, "0")}`;
+      const amountFormatted = formatCurrencyBrl(activePendingPayment.amountCents);
+      const upcoming = customerCtx?.upcomingAppointments?.[0];
+
+      await saveSession({ offTopicStrikeCount: 0, misunderstandingCount: 0 });
+
+      const replyText =
+        activePendingPayment.kind === "DEPOSIT"
+          ? renderCanonicalTemplate(
+              "PIX_DEPOSIT",
+              {
+                nome: resolvedName,
+                horaLimite,
+                servico: upcoming?.serviceName ?? activePendingPayment.label ?? "Atendimento",
+                valorTotal: amountFormatted,
+                profissional: upcoming?.collaboratorName ?? "nossa equipe",
+                dataHora: upcoming
+                  ? formatLocalDateTimeLabel(upcoming.localDate, upcoming.localTime, now, company.timezone)
+                  : "horário pré-reservado",
+                valorSinal: amountFormatted,
+              },
+              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+            )
+          : renderCanonicalTemplate(
+              "CLUB_PIX",
+              {
+                planoNome: activePendingPayment.label ?? "Clube VIP",
+                planoValor: amountFormatted,
+              },
+              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+            );
+
+      return {
+        replyText,
+        secondBubbleText: activePendingPayment.pixCopyPaste,
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    }
+
+    const hasActiveClubPlans = Boolean(
+      company.subscriptionPlans?.enabled && (company.subscriptionPlans?.plans?.length ?? 0) > 0,
+    );
+
+    const renderClubMethodReply = async (): Promise<DeterministicTurnOutput> => {
+      const plan = pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
+      if (!plan) {
+        return triggerHumanHandoff("Sem planos ativos para assinatura.");
+      }
+      await saveSession({
+        pendingQuestion: "PAYMENT_METHOD",
+        offerId: null,
+        offeredSlots: null,
+        offerExpiresAt: null,
+        misunderstandingCount: 0,
+        offTopicStrikeCount: 0,
+        sessionContext: {
+          selectedPlanId: plan.id,
+          selectedPlanName: plan.name,
+          selectedPlanPriceCents: plan.priceInCents ?? 0,
+          clubAction: segment === "CLUB_EXPIRED" ? "RENEW" : "SUBSCRIBE",
+        },
+      });
+      return {
+        replyText: renderCanonicalTemplate(
+          "CLUB_METHOD",
+          {
+            nome: resolvedName,
+            planoNome: plan.name,
+            planoValor: formatCurrencyBrl(plan.priceInCents ?? 0),
+            beneficiosDoPlano: describePlanBenefits(plan),
+          },
+          { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+        ),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    };
+
+    const renderOfferSlotsReply = async (params: {
+      offer: ProactiveSlotsResult;
+      templateOverride?: CanonicalTemplateKey;
+      includeGreeting?: boolean;
+      isPureGreeting?: boolean;
+      extraSessionContext?: Record<string, unknown>;
+    }): Promise<DeterministicTurnOutput> => {
+      if (params.offer.scenario === "NO_SLOTS_14_DAYS" || params.offer.slots.length === 0) {
+        return triggerHumanHandoff("Sem vagas disponíveis nos próximos 14 dias.");
+      }
+
+      const firstSlot = params.offer.slots[0]!;
+      const newOfferId = randomUUID();
+      const expiresAt = new Date(now.getTime() + OFFER_TTL_MS);
+      await saveSession({
+        pendingQuestion: "SLOT",
+        offerId: newOfferId,
+        offeredSlots: params.offer.slots,
+        offerExpiresAt: expiresAt,
+        ...(params.extraSessionContext ? { sessionContext: params.extraSessionContext } : {}),
+      });
+
+      const vagas = formatSlotOptions(params.offer.slots, company.timezone, now);
+      const valor = formatCurrencyBrl(firstSlot.priceCents);
+      const valorSinal =
+        firstSlot.depositCents > 0 ? formatCurrencyBrl(firstSlot.depositCents) : null;
+      const showDepositNotice = Boolean(valorSinal && segment !== "VIP_SUBSCRIBER");
+
+      // Nunca usar USUAL_TIME_TAKEN numa saudação simples ("Oi"): apresentar as vagas com cordialidade.
+      // Nunca usar saudação de retorno ("Bom te ver de volta") para NEW_CLIENT.
+      let key: CanonicalTemplateKey = params.templateOverride ?? "FREQUENT_SLOTS";
+      if (!params.templateOverride) {
+        if (params.offer.scenario === "TODAY_USUAL_TIME_TAKEN" && !params.isPureGreeting) {
+          key = "USUAL_TIME_TAKEN";
+        } else if (params.offer.scenario === "TODAY_PRO_SWITCH") {
+          key = "PRO_SWITCH";
+        } else if (
+          params.offer.scenario === "TOMORROW_FALLBACK" ||
+          params.offer.scenario === "FUTURE_DAY_FALLBACK"
+        ) {
+          key = "AGENDA_HOJE_LOTADA";
+        } else if (segment === "VIP_SUBSCRIBER") {
+          key = "VIP_SLOTS";
+        } else if (segment === "CLUB_EXPIRED") {
+          key = "CLUB_EXPIRED";
+        } else if (segment === "RETURNING_ONCE") {
+          key = "RETURNING_ONCE";
+        } else if (segment === "NEW_CLIENT") {
+          key = "NEW_WELCOME";
+        } else {
+          key = "FREQUENT_SLOTS";
+        }
+      }
+
+      const targetDayLabel = params.offer.targetDate
+        ? formatLocalDayLabel(params.offer.targetDate, now, company.timezone)
+        : "amanhã";
+
+      const replyText = renderCanonicalTemplate(
+        key,
+        {
+          saudacao: greeting,
+          nome: resolvedName,
+          casa: company.companyName,
+          publicBookingUrl: company.publicPortalUrl,
+          servico: firstSlot.serviceName,
+          valor,
+          valorSinal,
+          showDepositNotice,
+          profissional: firstSlot.collaboratorName,
+          profissionalPreferido:
+            params.offer.switchedFromCollaboratorName ??
+            customerCtx?.habit?.preferredCollaboratorName ??
+            firstSlot.collaboratorName,
+          outroProfissional: firstSlot.collaboratorName,
+          periodoHabitual: customerCtx?.habit?.preferredPeriodLabel ?? null,
+          showHabitualPeriodLine: Boolean(
+            customerCtx?.habit?.preferredPeriodLabel &&
+              params.offer.scenario === "TODAY_HABITUAL",
+          ),
+          horarioHabitual: params.offer.usualTimeLabel ?? customerCtx?.habit?.habitualTimeLabel,
+          dia: targetDayLabel,
+          vagas,
+          showOutOfPlanNotice: segment === "VIP_SUBSCRIBER" && !firstSlot.isCoveredByClub,
+          showClubOption: segment === "FREQUENT_CLIENT" && hasActiveClubPlans,
+          dataVencimento: formatIsoDateBr(customerCtx?.expiredSubscription?.expiredAt),
+        },
+        {
+          isFirstSessionMessage: params.includeGreeting ?? isFirstSessionMessage,
+          recentOutboundMessages: outboundMessages,
+        },
+      );
+
+      return {
+        replyText,
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    };
+
+    const normMsg = normalizeSearch(latestClientMessage);
+    const numericChoice = parseNumericChoice(latestClientMessage);
+
+    // 2.2 Troca imediata de método do Clube VIP (Pix pendente -> Cartão): cancela o Pix pendente e envia o link do cartão na hora.
+    if (
+      activePendingPayment &&
+      activePendingPayment.kind === "CLUB" &&
+      (activePendingPayment.status === "PENDING" || activePendingPayment.status === "PENDING_PAYMENT") &&
+      /\b(cart[aã]o|credito|link\s+d[eo]\s+cart[aã]o)\b/.test(normMsg) &&
+      !/\bpix\b/.test(normMsg) &&
+      tools.createClubPayment
+    ) {
+      const sessionCtx = (conversation.sessionContext ?? {}) as {
+        selectedPlanId?: string;
+        selectedPlanName?: string;
+        clubAction?: "SUBSCRIBE" | "RENEW";
+      };
+      const plan =
+        company.subscriptionPlans?.plans.find(
+          (p) => p.id === (activePendingPayment.planId ?? sessionCtx.selectedPlanId),
+        ) ?? pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
+      const clubAction =
+        sessionCtx.clubAction ?? (segment === "CLUB_EXPIRED" ? "RENEW" : "SUBSCRIBE");
+      const result = await tools.createClubPayment({
+        action: clubAction,
+        planId: activePendingPayment.planId ?? plan?.id,
+        paymentMethod: "CREDIT_CARD",
+      });
+      actions.push({
+        tool: "gerar_pagamento_clube",
+        input: {
+          action: clubAction,
+          planId: activePendingPayment.planId ?? plan?.id,
+          paymentMethod: "CREDIT_CARD",
+        },
+        ok: result.ok,
+        summary: result.message,
+        data: result,
+      });
+      if (!result.ok || !result.payment?.checkoutUrl) {
+        return triggerHumanHandoff(
+          result.ok ? "Link de cartão indisponível." : result.message,
+          "PAYMENT_ERROR",
+        );
+      }
+      await saveSession({
+        pendingQuestion: null,
+        sessionContext: null,
+        offTopicStrikeCount: 0,
+        misunderstandingCount: 0,
+      });
+      const planName =
+        plan?.name ??
+        activePendingPayment.label ??
+        sessionCtx.selectedPlanName ??
+        "Clube VIP";
+      return {
+        replyText: renderCanonicalTemplate(
+          "CLUB_CARD",
+          { planoNome: planName, linkCartao: result.payment.checkoutUrl },
+          { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+        ),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: true,
+        updatedConversation: conversation,
+      };
+    }
+
+    // 2.3 Pedido explícito para assinar ou renovar o Clube VIP ("quero assinar o clube", "assinar clube", etc.)
+    const wantsClubSubscriptionDirectly =
+      segment !== "VIP_SUBSCRIBER" &&
+      hasActiveClubPlans &&
+      !/\bnao\s+(quero|desejo|vou|gostaria)\b/.test(normMsg) &&
+      /\b(renovar|assinar(\s+o)?\s+clube|quero\s+(assinar|o\s+clube|entrar\s+no\s+clube|fazer\s+(o\s+)?clube)|clube\s*vip|^clube$)\b/.test(
+        normMsg,
+      );
+    if (wantsClubSubscriptionDirectly && conversation.pendingQuestion !== "PAYMENT_METHOD") {
+      return renderClubMethodReply();
+    }
+
+    // 3. Resolução de perguntas pendentes (pendingQuestion + offerId)
+    if (conversation.pendingQuestion === "SLOT") {
+      const slotChoice =
+        numericChoice ??
+        matchOfferedSlotNumberByDirectTime(latestClientMessage, conversation.offeredSlots);
+      if (
+        /\b(outro dia|amanha|prefere amanha|ver amanha)\b/.test(normMsg) &&
+        !/\b([01]?\d|2[0-3])(:[0-5]\d|\s*h)\b/.test(normMsg) &&
+        tools.computeProactiveSlots
+      ) {
+        const today = getLocalDateTimeParts(now, company.timezone).dateString;
+        const tomorrow = addDaysToLocalDate(today, 1);
+        const tomorrowOffer = await tools.computeProactiveSlots({
+          explicitDate: tomorrow,
+          now,
+        });
+        return renderOfferSlotsReply({
+          offer: tomorrowOffer,
+          includeGreeting: false,
+        });
+      }
+
+      if (slotChoice !== null) {
+        const expired =
+          !conversation.offerId ||
+          !conversation.offeredSlots ||
+          conversation.offeredSlots.length === 0 ||
+          (conversation.offerExpiresAt !== null &&
+            conversation.offerExpiresAt.getTime() < now.getTime());
+
+        if (expired && tools.computeProactiveSlots) {
+          const refreshed = await tools.computeProactiveSlots({ now });
+          return renderOfferSlotsReply({
+            offer: refreshed,
+            templateOverride: "OFFER_EXPIRED",
+            includeGreeting: false,
+          });
+        }
+
+        const chosenSlot = conversation.offeredSlots?.[slotChoice - 1];
+        if (!chosenSlot) {
+          const nextMis = conversation.misunderstandingCount + 1;
+          if (nextMis >= 2) {
+            return triggerHumanHandoff("Cliente escolheu opção inválida repetidamente.");
+          }
+          await saveSession({ misunderstandingCount: nextMis });
+          const refreshed = tools.computeProactiveSlots
+            ? await tools.computeProactiveSlots({ now })
+            : null;
+          if (refreshed) {
+            return renderOfferSlotsReply({
+              offer: refreshed,
+              templateOverride: "OFFER_EXPIRED",
+              includeGreeting: false,
+            });
+          }
+        } else {
+          // Verifica aproveitamento de sinal quando estiver substituindo reserva existente (Seção 3.3).
+          const sessionCtx = (conversation.sessionContext ?? {}) as {
+            replacingAppointmentId?: string;
+            previousDepositPaidCents?: number;
+          };
+          if (sessionCtx.replacingAppointmentId && (sessionCtx.previousDepositPaidCents ?? 0) > 0) {
+            const replacementEval = evaluateDepositReplacement({
+              previousDepositPaidCents: sessionCtx.previousDepositPaidCents ?? 0,
+              newRequiredDepositCents: chosenSlot.depositCents,
+            });
+            if (replacementEval.requiresHumanAdjustment) {
+              return triggerHumanHandoff(
+                "Substituição de agendamento com novo sinal menor que o crédito pago anteriormente; requer ajuste humano.",
+              );
+            }
+          }
+
+          const created = await tools.createAppointment({
+            serviceId: chosenSlot.serviceId,
+            collaboratorId: chosenSlot.collaboratorId,
+            startsAt: chosenSlot.startAt,
+            localDate: chosenSlot.localDate,
+            localTime: chosenSlot.localTime,
+            clientName: resolvedName ?? undefined,
+          });
+
+          if (created.success === false) {
+            actions.push({
+              tool: "criar_agendamento",
+              input: { slotId: chosenSlot.slotId, startsAt: chosenSlot.startAt },
+              ok: false,
+              summary: created.error,
+              data: created,
+            });
+
+            if (created.code === "CLIENT_BLOCKED") {
+              return triggerHumanHandoff("Cliente bloqueado no domínio.", "BLOCKED");
+            }
+            if (created.code === "DEPOSIT_PAYMENT_FAILED") {
+              return triggerHumanHandoff(created.error, "PAYMENT_ERROR");
+            }
+
+            // Conflito de concorrência (SLOT_LOST): atualiza opções disponíveis e envia SLOT_LOST.
+            const refreshed: ProactiveSlotsResult = tools.computeProactiveSlots
+              ? await tools.computeProactiveSlots({ serviceId: chosenSlot.serviceId, now })
+              : {
+                  scenario: "TODAY_OTHER",
+                  targetDate: chosenSlot.localDate,
+                  slots: created.availableSlots.slice(0, 3).map((s, idx) => ({
+                    slotId: String(idx + 1),
+                    collaboratorId: s.collaboratorId,
+                    collaboratorName: s.collaboratorName,
+                    serviceId: chosenSlot.serviceId,
+                    serviceName: chosenSlot.serviceName,
+                    startAt: s.startsAt,
+                    endAt: s.endsAt,
+                    localDate: s.localDate ?? chosenSlot.localDate,
+                    localTime: s.localTime ?? "",
+                    priceCents: chosenSlot.priceCents,
+                    depositCents: chosenSlot.depositCents,
+                    isCoveredByClub: chosenSlot.isCoveredByClub,
+                  })),
+                };
+
+            return renderOfferSlotsReply({
+              offer: refreshed,
+              templateOverride: "SLOT_LOST",
+              includeGreeting: false,
+            });
+          }
+
+          actions.push({
+            tool: "criar_agendamento",
+            input: { slotId: chosenSlot.slotId, startsAt: chosenSlot.startAt },
+            ok: true,
+            summary: `Agendamento ${created.id} criado.`,
+            data: created,
+          });
+
+          await saveSession({
+            pendingQuestion: null,
+            offerId: null,
+            offeredSlots: null,
+            offerExpiresAt: null,
+            misunderstandingCount: 0,
+            sessionContext: null,
+          });
+
+          const whenLabel = formatLocalDateTimeLabel(
+            chosenSlot.localDate,
+            chosenSlot.localTime,
+            now,
+            company.timezone,
+          );
+
+          if (created.requiresDeposit) {
+            const pixCode = created.payment?.pixCopyPaste;
+            if (!pixCode) {
+              return triggerHumanHandoff("Gateway não retornou Pix Copia e Cola.", "PAYMENT_ERROR");
+            }
+            const limitDate = created.payment?.expiresAt
+              ? new Date(created.payment.expiresAt)
+              : new Date(now.getTime() + 15 * 60_000);
+            const limitParts = getLocalDateTimeParts(limitDate, company.timezone);
+            const horaLimite = `${String(limitParts.hour).padStart(2, "0")}:${String(limitParts.minute).padStart(2, "0")}`;
+
+            return {
+              replyText: renderCanonicalTemplate(
+                "PIX_DEPOSIT",
+                {
+                  nome: resolvedName,
+                  horaLimite,
+                  servico: chosenSlot.serviceName,
+                  valorTotal: formatCurrencyBrl(chosenSlot.priceCents),
+                  profissional: chosenSlot.collaboratorName,
+                  dataHora: whenLabel,
+                  valorSinal: formatCurrencyBrl(created.depositAmountCents ?? chosenSlot.depositCents),
+                },
+                { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+              ),
+              secondBubbleText: pixCode,
+              provider: "DETERMINISTIC",
+              actions,
+              converted: true,
+              updatedConversation: conversation,
+            };
+          }
+
+          const showClubTip = shouldShowClubTipOnConfirmed({
+            segment,
+            completedVisitsLast45Days: customerCtx?.habit?.completedVisitsLast45Days ?? 0,
+            lastClubInviteAt: customerCtx?.lastClubInviteAt
+              ? new Date(customerCtx.lastClubInviteAt)
+              : null,
+            now,
+          });
+          if (showClubTip && client.id && input.onClubInviteShown) {
+            await input.onClubInviteShown(client.id, now).catch(() => undefined);
+          }
+
+          const highlightedPlan = pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
+
+          return {
+            replyText: renderCanonicalTemplate(
+              "CONFIRMED",
+              {
+                nome: resolvedName,
+                servico: chosenSlot.serviceName,
+                profissional: chosenSlot.collaboratorName,
+                dataHora: whenLabel,
+                valor: formatCurrencyBrl(chosenSlot.priceCents),
+                showClubCoveredLine: Boolean(created.coveredByClub),
+                showVipOutOfPlanLine: !created.coveredByClub && segment === "VIP_SUBSCRIBER",
+                showRegularValueLine: segment !== "VIP_SUBSCRIBER" && !created.coveredByClub,
+                showClubTip: Boolean(showClubTip && highlightedPlan),
+                beneficiosDoPlano: highlightedPlan ? describePlanBenefits(highlightedPlan) : null,
+                publicBookingUrl: company.publicPortalUrl,
+              },
+              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+            ),
+            provider: "DETERMINISTIC",
+            actions,
+            converted: true,
+            updatedConversation: conversation,
+          };
+        }
+      }
+    }
+
+    if (conversation.pendingQuestion === "REPLACE") {
+      if (/\bmanter\b/.test(normMsg)) {
+        const current = customerCtx?.upcomingAppointments?.[0];
+        await saveSession({ pendingQuestion: null, sessionContext: null });
+        const whenStr = current
+          ? formatLocalDateTimeLabel(current.localDate, current.localTime, now, company.timezone)
+          : "o horário combinado";
+        return {
+          replyText: `Perfeito${resolvedName ? `, ${resolvedName}` : ""}! Seu horário de *${current?.serviceName ?? "atendimento"}* com *${current?.collaboratorName ?? "nossa equipe"}* para *${whenStr}* segue mantido e confirmado. Te esperamos!`,
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (/\b(substituir|remarcar|trocar)\b/.test(normMsg) && tools.computeProactiveSlots) {
+        const current = customerCtx?.upcomingAppointments?.[0];
+        const offer = await tools.computeProactiveSlots({ now });
+        return renderOfferSlotsReply({
+          offer,
+          includeGreeting: false,
+          extraSessionContext: {
+            replacingAppointmentId: current?.appointmentId ?? null,
+            previousDepositPaidCents:
+              (conversation.sessionContext?.previousDepositPaidCents as number | undefined) ?? 0,
+          },
+        });
+      }
+    }
+
+    if (conversation.pendingQuestion === "MENU" && numericChoice !== null) {
+      const isFrequentMenu =
+        conversation.sessionContext?.menuKind === "FREQUENT_MENU" || segment === "FREQUENT_CLIENT";
+
+      if (numericChoice === 1) {
+        if (isFrequentMenu && tools.computeProactiveSlots) {
+          await saveSession({ pendingQuestion: null, sessionContext: null });
+          const offer = await tools.computeProactiveSlots({ now });
+          return renderOfferSlotsReply({
+            offer,
+            includeGreeting: false,
+            isPureGreeting: true,
+          });
+        }
+        await saveSession({ pendingQuestion: null });
+        return {
+          replyText: renderCanonicalTemplate(
+            "NEW_BOOK",
+            { nome: resolvedName },
+            { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (numericChoice === 2) {
+        if (isFrequentMenu) {
+          return renderClubMethodReply();
+        }
+        const plans = company.subscriptionPlans?.plans ?? [];
+        const plan = pickHighlightedPlan(plans);
+        if (!plan) {
+          return triggerHumanHandoff("Cliente solicitou Clube VIP sem planos cadastrados.");
+        }
+        await saveSession({
+          pendingQuestion: null,
+          sessionContext: {
+            selectedPlanId: plan.id ?? null,
+            selectedPlanName: plan.name,
+            selectedPlanPriceCents: plan.priceInCents ?? 0,
+          },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "NEW_CLUB",
+            {
+              rotuloDestaque: input.hasConfirmedSubscriberBase
+                ? "Plano mais escolhido"
+                : "Nossa sugestão",
+              planoNome: plan.name,
+              planoValor: formatCurrencyBrl(plan.priceInCents ?? 0),
+              beneficiosDoPlano: describePlanBenefits(plan),
+            },
+            { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (numericChoice === 3) {
+        await saveSession({ pendingQuestion: null });
+        const listaServicos = company.services
+          .slice(0, 8)
+          .map(
+            (s) =>
+              `• *${s.name}* — *${formatCurrencyBrl(s.priceInCents)}* (${s.durationMinutes} min)`,
+          )
+          .join("\n");
+        return {
+          replyText: renderCanonicalTemplate(
+            "SERVICES",
+            {
+              listaServicos,
+              publicBookingUrl: company.publicPortalUrl,
+            },
+            { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+    }
+
+    if (conversation.pendingQuestion === "PAYMENT_METHOD") {
+      const chosenMethod =
+        numericChoice === 1 || /\bcartao\b/.test(normMsg)
+          ? ("CREDIT_CARD" as const)
+          : numericChoice === 2 || /\bpix\b/.test(normMsg)
+            ? ("PIX" as const)
+            : null;
+
+      if (chosenMethod && tools.createClubPayment) {
+        const sessionCtx = (conversation.sessionContext ?? {}) as {
+          selectedPlanId?: string;
+          selectedPlanName?: string;
+          selectedPlanPriceCents?: number;
+          clubAction?: "SUBSCRIBE" | "RENEW";
+        };
+        const plan =
+          company.subscriptionPlans?.plans.find((p) => p.id === sessionCtx.selectedPlanId) ??
+          pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
+
+        const clubAction =
+          sessionCtx.clubAction ?? (segment === "CLUB_EXPIRED" ? "RENEW" : "SUBSCRIBE");
+        const result = await tools.createClubPayment({
+          action: clubAction,
+          planId: plan?.id,
+          paymentMethod: chosenMethod,
+        });
+
+        actions.push({
+          tool: "gerar_pagamento_clube",
+          input: { action: clubAction, planId: plan?.id, paymentMethod: chosenMethod },
+          ok: result.ok,
+          summary: result.message,
+          data: result,
+        });
+
+        if (!result.ok) {
+          return triggerHumanHandoff(result.message, "PAYMENT_ERROR");
+        }
+
+        await saveSession({ pendingQuestion: null, sessionContext: null });
+
+        const planName = plan?.name ?? sessionCtx.selectedPlanName ?? "Clube VIP";
+        const planValue = formatCurrencyBrl(
+          result.payment?.amountCents ?? plan?.priceInCents ?? sessionCtx.selectedPlanPriceCents ?? 0,
+        );
+
+        if (chosenMethod === "CREDIT_CARD") {
+          const linkCartao = result.payment?.checkoutUrl;
+          if (!linkCartao) {
+            return triggerHumanHandoff("Link de cartão indisponível.", "PAYMENT_ERROR");
+          }
+          return {
+            replyText: renderCanonicalTemplate(
+              "CLUB_CARD",
+              { planoNome: planName, linkCartao },
+              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+            ),
+            provider: "DETERMINISTIC",
+            actions,
+            converted: true,
+            updatedConversation: conversation,
+          };
+        }
+
+        const pixCode = result.payment?.pixCopyPaste;
+        if (!pixCode) {
+          return triggerHumanHandoff("Código Pix indisponível.", "PAYMENT_ERROR");
+        }
+        return {
+          replyText: renderCanonicalTemplate(
+            "CLUB_PIX",
+            { planoNome: planName, planoValor: planValue },
+            { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+          ),
+          secondBubbleText: pixCode,
+          provider: "DETERMINISTIC",
+          actions,
+          converted: true,
+          updatedConversation: conversation,
+        };
+      }
+    }
+
+    const runAiAgentTurn = async (): Promise<DeterministicTurnOutput | null> => {
+      if (!input.aiAgent) return null;
+
+      const aiReply = await input.aiAgent.generateReply({
+        company,
+        client,
+        history,
+        latestClientMessage,
+        now,
+        tools,
+      });
+
+      if (aiReply.provider === "UNAVAILABLE") {
+        return null;
+      }
+
+      // Verifica se alguma ferramenta de pagamento/Pix falhou ou ficou sem código Copia e Cola.
+      const paymentAction = [...aiReply.actions].reverse().find((action) =>
+        action.tool === "criar_agendamento" || action.tool === "gerar_pagamento_clube");
+      let secondBubbleText: string | null | undefined;
+      if (paymentAction) {
+        const data = paymentAction.data as {
+          code?: string;
+          requiresDeposit?: boolean;
+          payment?: { pixCopyPaste?: string | null } | null;
+        } | undefined;
+        const requestedPix =
+          (paymentAction.tool === "criar_agendamento" && data?.requiresDeposit === true) ||
+          (paymentAction.tool === "gerar_pagamento_clube" &&
+            String(paymentAction.input?.paymentMethod ?? "").toUpperCase() === "PIX");
+
+        if (
+          !paymentAction.ok &&
+          (data?.code === "DEPOSIT_PAYMENT_FAILED" ||
+            data?.code === "CLUB_PAYMENT_FAILED" ||
+            data?.code === "PAYMENT_PROVIDER_UNAVAILABLE")
+        ) {
+          return triggerHumanHandoff(paymentAction.summary, "PAYMENT_ERROR");
+        }
+        if (paymentAction.ok && requestedPix) {
+          const pixCode = data?.payment?.pixCopyPaste?.trim();
+          if (!pixCode) {
+            return triggerHumanHandoff("Gateway não retornou Pix Copia e Cola.", "PAYMENT_ERROR");
+          }
+          secondBubbleText = pixCode;
+        }
+      }
+
+      // Garante envio imediato do link de cartão quando gerar_pagamento_clube(CREDIT_CARD) foi executado (nunca "Só um instante!").
+      let effectiveReplyText = aiReply.replyText;
+      if (paymentAction?.tool === "gerar_pagamento_clube" && paymentAction.ok) {
+        const method = String(paymentAction.input?.paymentMethod ?? "").toUpperCase();
+        const cardData = paymentAction.data as {
+          payment?: { checkoutUrl?: string | null } | null;
+        } | undefined;
+        const checkoutUrl = cardData?.payment?.checkoutUrl?.trim();
+        if (method === "CREDIT_CARD" && checkoutUrl && !effectiveReplyText.includes(checkoutUrl)) {
+          effectiveReplyText = renderCanonicalTemplate(
+            "CLUB_CARD",
+            {
+              planoNome:
+                customerCtx?.pendingPayment?.label ??
+                pickHighlightedPlan(company.subscriptionPlans?.plans ?? [])?.name ??
+                "Clube VIP",
+              linkCartao: checkoutUrl,
+            },
+            { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+          );
+        }
+      }
+
+      // Garante aviso claro de estorno/retenção do sinal quando cancelar_agendamento foi executado pela IA.
+      const cancelAction = [...aiReply.actions]
+        .reverse()
+        .find((action) => action.tool === "cancelar_agendamento" && action.ok);
+      if (cancelAction) {
+        const cancelData = cancelAction.data as {
+          depositResolution?: {
+            outcome?: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE";
+            amountCents?: number;
+            autoRefundHours?: number;
+          } | null;
+        } | undefined;
+        const depRes = cancelData?.depositResolution;
+        if (depRes?.outcome === "REFUNDED" && !/estorn|reembols/i.test(effectiveReplyText)) {
+          const amountNote = depRes.amountCents && depRes.amountCents > 0 ? ` (${formatCurrencyBrl(depRes.amountCents)})` : "";
+          effectiveReplyText = `${effectiveReplyText.trim()} O valor pago do sinal${amountNote} será estornado conforme a política da barbearia.`;
+        } else if (
+          depRes?.outcome === "RETAINED" &&
+          !/(n[aã]o\s+ser[aá]\s+(estornad|reembolsad)|retid[oa])/i.test(effectiveReplyText)
+        ) {
+          const amountNote = depRes.amountCents && depRes.amountCents > 0 ? ` (${formatCurrencyBrl(depRes.amountCents)})` : "";
+          effectiveReplyText = `${effectiveReplyText.trim()} Atenção: por estar fora do prazo da política da barbearia, o valor pago do sinal${amountNote} não será estornado.`;
+        }
+      }
+
+      const { allowedTimes, allowedAmountsBrl } = collectAllowedValuesFromAiTurn({
+        company,
+        conversation,
+        latestClientMessage,
+        actions: aiReply.actions,
+      });
+
+      const check = validateRenderedReply(effectiveReplyText, {
+        allowedTimes,
+        allowedAmountsBrl,
+        openDebtCents: customerCtx?.openDebtCents ?? customerCtx?.pendingBalanceCents ?? 0,
+      });
+
+      if (check.valid) {
+        await saveSession({
+          misunderstandingCount: 0,
+          offTopicStrikeCount: 0,
+          ...(aiReply.converted
+            ? {
+                pendingQuestion: null,
+                offerId: null,
+                offeredSlots: null,
+                offerExpiresAt: null,
+                sessionContext: null,
+              }
+            : {}),
+        });
+        return {
+          ...aiReply,
+          replyText: effectiveReplyText,
+          ...(secondBubbleText ? { secondBubbleText } : {}),
+          updatedConversation: conversation,
+        };
+      }
+
+      const nextMis = conversation.misunderstandingCount + 1;
+      if (nextMis >= 2) {
+        return triggerHumanHandoff("Falha na validação determinística da resposta.");
+      }
+      await saveSession({ misunderstandingCount: nextMis });
+      if (tools.computeProactiveSlots) {
+        const refreshed = await tools.computeProactiveSlots({ now });
+        return renderOfferSlotsReply({
+          offer: refreshed,
+          templateOverride: "OFFER_EXPIRED",
+          includeGreeting: false,
+        });
+      }
+      return null;
+    };
+
+    const isPureGreeting = isPureGreetingMessage(latestClientMessage);
+
+    // 4. Saudação pura na 1ª mensagem (ou sem pergunta pendente) -> fluxo acolhedor por segmento (nunca USUAL_TIME_TAKEN direto).
+    if (isPureGreeting && (isFirstSessionMessage || conversation.pendingQuestion === null)) {
+      if ((customerCtx?.upcomingAppointments?.length ?? 0) > 0) {
+        const current = customerCtx!.upcomingAppointments![0]!;
+        await saveSession({
+          pendingQuestion: "REPLACE",
+          sessionContext: { replacingAppointmentId: current.appointmentId },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "HAS_APPOINTMENT",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              servico: current.serviceName,
+              profissional: current.collaboratorName,
+              dataHoraAtual: formatLocalDateTimeLabel(
+                current.localDate,
+                current.localTime,
+                now,
+                company.timezone,
+              ),
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (segment === "NEW_CLIENT") {
+        await saveSession({ pendingQuestion: "MENU" });
+        return {
+          replyText: renderCanonicalTemplate(
+            "NEW_WELCOME",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              casa: company.companyName,
+              publicBookingUrl: company.publicPortalUrl,
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (segment === "FREQUENT_CLIENT" && hasActiveClubPlans) {
+        await saveSession({
+          pendingQuestion: "MENU",
+          sessionContext: { menuKind: "FREQUENT_MENU" },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "FREQUENT_WELCOME",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              casa: company.companyName,
+              publicBookingUrl: company.publicPortalUrl,
+              servico:
+                customerCtx?.habit?.preferredServiceName ??
+                customerCtx?.mostFrequentServiceName ??
+                null,
+              profissional:
+                customerCtx?.habit?.preferredCollaboratorName ??
+                customerCtx?.preferredCollaboratorName ??
+                null,
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (tools.computeProactiveSlots) {
+        const offer = await tools.computeProactiveSlots({ now });
+        return renderOfferSlotsReply({
+          offer,
+          includeGreeting: true,
+          isPureGreeting: true,
+        });
+      }
+    }
+
+    // 5. Quando o agente Gemini estiver disponível, todas as demais mensagens naturais
+    // (ex.: "hoje às 19", "pode ser às 18:30?", "?", dúvidas de preços/serviços/Clube)
+    // seguem para a IA conversacional responder com empatia e consultar as tools reais.
+    if (input.aiAgent) {
+      const aiResult = await runAiAgentTurn();
+      if (aiResult) {
+        return aiResult;
+      }
+    }
+
+    // 6. Fallback determinístico quando não há aiAgent configurado (ex.: testes unitários isolados ou provedor indisponível)
+    if (/\b(renovar|assinar(\s+o)?\s+clube|quero\s+assinar|clube\s*vip|^clube$)\b/.test(normMsg)) {
+      const plan = pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
+      if (!plan) {
+        return triggerHumanHandoff("Sem planos ativos para assinatura.");
+      }
+      await saveSession({
+        pendingQuestion: "PAYMENT_METHOD",
+        sessionContext: {
+          selectedPlanId: plan.id,
+          selectedPlanName: plan.name,
+          selectedPlanPriceCents: plan.priceInCents ?? 0,
+          clubAction: segment === "CLUB_EXPIRED" ? "RENEW" : "SUBSCRIBE",
+        },
+      });
+      return {
+        replyText: renderCanonicalTemplate(
+          "CLUB_METHOD",
+          {
+            nome: resolvedName,
+            planoNome: plan.name,
+            planoValor: formatCurrencyBrl(plan.priceInCents ?? 0),
+          },
+          { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+        ),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    }
+
+    if (/\b(cancelar|desmarcar)\b/.test(normMsg)) {
+      const upcoming = customerCtx?.upcomingAppointments ?? [];
+      if (upcoming.length === 1) {
+        const target = upcoming[0]!;
+        const cancelled = await tools.cancelAppointment({
+          appointmentId: target.appointmentId,
+          cancellationReason: "Cancelado pelo cliente via WhatsApp.",
+        });
+        actions.push({
+          tool: "cancelar_agendamento",
+          input: { appointmentId: target.appointmentId },
+          ok: true,
+          summary: `Agendamento ${cancelled.id} cancelado.`,
+          data: cancelled,
+        });
+        await saveSession({ pendingQuestion: null, sessionContext: null });
+
+        let depositOutcome: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE" =
+          cancelled.depositResolution?.outcome ?? "NONE";
+        let depositAmountCents = cancelled.depositResolution?.amountCents ?? 0;
+        let autoRefundHours =
+          cancelled.depositResolution?.autoRefundHours ??
+          company.depositPolicy?.autoRefundHours ??
+          24;
+
+        if (
+          !cancelled.depositResolution &&
+          company.depositPolicy?.enabled &&
+          !target.usesClubBenefit &&
+          (target.depositPaidCents ?? 0) > 0
+        ) {
+          const evalOutcome = evaluateDepositCancellationOutcome({
+            targetStatus: "CANCELED",
+            startsAt: new Date(target.startsAt),
+            now,
+            autoRefundHours,
+            chargeStatus: "CONFIRMED",
+          });
+          depositOutcome =
+            evalOutcome.outcome === "REFUND"
+              ? "REFUNDED"
+              : evalOutcome.outcome === "RETAIN"
+                ? "RETAINED"
+                : "NONE";
+          depositAmountCents = target.depositPaidCents ?? 0;
+        }
+
+        return {
+          replyText: renderCanonicalTemplate(
+            "CANCELLED",
+            {
+              nome: resolvedName,
+              dataHora: formatLocalDateTimeLabel(
+                target.localDate,
+                target.localTime,
+                now,
+                company.timezone,
+              ),
+              depositOutcome,
+              valorSinal: depositAmountCents > 0 ? formatCurrencyBrl(depositAmountCents) : null,
+              prazoEstornoHoras: autoRefundHours,
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+    }
+
+    const explicitIntent = extractExplicitIntent(latestClientMessage, company, now);
+    if (explicitIntent.hasDirectBookingIntent && tools.computeProactiveSlots) {
+      if ((customerCtx?.upcomingAppointments?.length ?? 0) > 0 && !conversation.sessionContext?.replacingAppointmentId) {
+        const current = customerCtx!.upcomingAppointments![0]!;
+        await saveSession({
+          pendingQuestion: "REPLACE",
+          sessionContext: { replacingAppointmentId: current.appointmentId },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "HAS_APPOINTMENT",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              servico: current.serviceName,
+              profissional: current.collaboratorName,
+              dataHoraAtual: formatLocalDateTimeLabel(
+                current.localDate,
+                current.localTime,
+                now,
+                company.timezone,
+              ),
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      const offer = await tools.computeProactiveSlots({
+        serviceId: explicitIntent.service?.id,
+        explicitDate: explicitIntent.explicitDate,
+        explicitPeriod: explicitIntent.explicitPeriod,
+        explicitTimeMinutes: explicitIntent.explicitTimeMinutes,
+        collaboratorId: explicitIntent.collaboratorId,
+        now,
+      });
+      return renderOfferSlotsReply({ offer });
+    }
+
+    if (isFirstSessionMessage || conversation.pendingQuestion === null) {
+      if ((customerCtx?.upcomingAppointments?.length ?? 0) > 0) {
+        const current = customerCtx!.upcomingAppointments![0]!;
+        await saveSession({
+          pendingQuestion: "REPLACE",
+          sessionContext: { replacingAppointmentId: current.appointmentId },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "HAS_APPOINTMENT",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              servico: current.serviceName,
+              profissional: current.collaboratorName,
+              dataHoraAtual: formatLocalDateTimeLabel(
+                current.localDate,
+                current.localTime,
+                now,
+                company.timezone,
+              ),
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (segment === "NEW_CLIENT") {
+        await saveSession({ pendingQuestion: "MENU" });
+        return {
+          replyText: renderCanonicalTemplate(
+            "NEW_WELCOME",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              casa: company.companyName,
+              publicBookingUrl: company.publicPortalUrl,
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (segment === "FREQUENT_CLIENT" && hasActiveClubPlans) {
+        await saveSession({
+          pendingQuestion: "MENU",
+          sessionContext: { menuKind: "FREQUENT_MENU" },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "FREQUENT_WELCOME",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              casa: company.companyName,
+              publicBookingUrl: company.publicPortalUrl,
+              servico:
+                customerCtx?.habit?.preferredServiceName ??
+                customerCtx?.mostFrequentServiceName ??
+                null,
+              profissional:
+                customerCtx?.habit?.preferredCollaboratorName ??
+                customerCtx?.preferredCollaboratorName ??
+                null,
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (segment === "FREQUENT_CLIENT" && hasActiveClubPlans) {
+        await saveSession({
+          pendingQuestion: "MENU",
+          sessionContext: { menuKind: "FREQUENT_MENU" },
+        });
+        return {
+          replyText: renderCanonicalTemplate(
+            "FREQUENT_WELCOME",
+            {
+              saudacao: greeting,
+              nome: resolvedName,
+              casa: company.companyName,
+              publicBookingUrl: company.publicPortalUrl,
+              servico:
+                customerCtx?.habit?.preferredServiceName ??
+                customerCtx?.mostFrequentServiceName ??
+                null,
+              profissional:
+                customerCtx?.habit?.preferredCollaboratorName ??
+                customerCtx?.preferredCollaboratorName ??
+                null,
+            },
+            { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+
+      if (tools.computeProactiveSlots) {
+        const offer = await tools.computeProactiveSlots({ now });
+        return renderOfferSlotsReply({ offer, isPureGreeting: true });
+      }
+    }
+
+    const nextMis = conversation.misunderstandingCount + 1;
+    if (nextMis >= 2) {
+      return triggerHumanHandoff("Duas falhas consecutivas de entendimento.");
+    }
+    await saveSession({ misunderstandingCount: nextMis });
+    return {
+      replyText: renderCanonicalTemplate(
+        "NEW_BOOK",
+        { nome: resolvedName },
+        { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+      ),
+      provider: "DETERMINISTIC",
+      actions,
+      converted: false,
+      updatedConversation: conversation,
+    };
+  }
+}

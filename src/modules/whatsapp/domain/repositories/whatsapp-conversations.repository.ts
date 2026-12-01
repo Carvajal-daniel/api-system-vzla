@@ -1,8 +1,10 @@
 import type {
+  PendingConversationQuestion,
   WhatsAppAssignedMode,
   WhatsAppConversation,
   WhatsAppConversationStatus,
 } from "../entities/whatsapp-conversation.entity.js";
+import type { ProactiveOfferSlot } from "../services/proactive-slots.service.js";
 
 export interface ListWhatsAppConversationsFilter {
   search?: string | undefined;
@@ -77,6 +79,8 @@ export interface WhatsAppConversationsRepository {
     conversationId: string;
     aiPausedUntil: Date | null;
     assignedMode?: WhatsAppAssignedMode | undefined;
+    status?: WhatsAppConversationStatus | undefined;
+    resetSessionFlags?: boolean | undefined;
   }): Promise<WhatsAppConversation | null>;
 
   updateHourlyRateLimit?(input: {
@@ -84,5 +88,17 @@ export interface WhatsAppConversationsRepository {
     conversationId: string;
     hourlyMessageCount: number;
     hourlyWindowStartAt: Date | null;
+  }): Promise<WhatsAppConversation | null>;
+
+  updateSessionState?(input: {
+    companyId: string;
+    conversationId: string;
+    pendingQuestion?: PendingConversationQuestion | null | undefined;
+    offerId?: string | null | undefined;
+    offeredSlots?: ProactiveOfferSlot[] | null | undefined;
+    offerExpiresAt?: Date | null | undefined;
+    offTopicStrikeCount?: number | undefined;
+    misunderstandingCount?: number | undefined;
+    sessionContext?: Record<string, unknown> | null | undefined;
   }): Promise<WhatsAppConversation | null>;
 }

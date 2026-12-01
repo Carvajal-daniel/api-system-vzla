@@ -1,6 +1,7 @@
 import type { WhatsAppConversationDTO } from "../../domain/entities/whatsapp-conversation.entity.js";
 import { WhatsAppConversationNotFoundError } from "../../domain/errors/whatsapp-errors.js";
 import type { WhatsAppConversationsRepository } from "../../domain/repositories/whatsapp-conversations.repository.js";
+import type { WhatsAppConversationEnricherPort } from "../ports/whatsapp-conversation-enricher.port.js";
 import type { WhatsAppAiTurnOrchestrator } from "../services/whatsapp-ai-turn-orchestrator.js";
 
 const DEFAULT_MANUAL_PAUSE_HOURS = 24;
@@ -11,6 +12,7 @@ export class ManageWhatsAppConversationAiPauseUseCase {
   constructor(
     private readonly conversationsRepository: WhatsAppConversationsRepository,
     private readonly turnOrchestrator?: WhatsAppAiTurnOrchestrator,
+    private readonly enricher?: WhatsAppConversationEnricherPort,
   ) {}
 
   public async pauseAi(input: {
@@ -45,19 +47,25 @@ export class ManageWhatsAppConversationAiPauseUseCase {
       throw new WhatsAppConversationNotFoundError();
     }
 
-    return updated.toDTO();
+    const enrichments = this.enricher
+      ? await this.enricher.enrichConversations(input.companyId, [updated])
+      : null;
+
+    return updated.toDTO(undefined, enrichments?.get(updated.id));
   }
 
   public async resumeAi(input: {
     companyId: string;
     conversationId: string;
   }): Promise<WhatsAppConversationDTO> {
-    const updated = this.conversationsRepository.updateAiPauseState
+    let updated = this.conversationsRepository.updateAiPauseState
       ? await this.conversationsRepository.updateAiPauseState({
           companyId: input.companyId,
           conversationId: input.conversationId,
           aiPausedUntil: null,
           assignedMode: "AI_AUTOPILOT",
+          status: "OPEN",
+          resetSessionFlags: true,
         })
       : await this.conversationsRepository.updateAssignedMode(
           input.companyId,
@@ -69,6 +77,34 @@ export class ManageWhatsAppConversationAiPauseUseCase {
       throw new WhatsAppConversationNotFoundError();
     }
 
-    return updated.toDTO();
+    // Fallback para repositórios em memória de testes que não implementam updateAiPauseState completo.
+    if (!this.conversationsRepository.updateAiPauseState) {
+      updated =
+        (await this.conversationsRepository.updateStatus(
+          input.companyId,
+          input.conversationId,
+          "OPEN",
+        )) ?? updated;
+      if (this.conversationsRepository.updateSessionState) {
+        updated =
+          (await this.conversationsRepository.updateSessionState({
+            companyId: input.companyId,
+            conversationId: input.conversationId,
+            offTopicStrikeCount: 0,
+            misunderstandingCount: 0,
+            pendingQuestion: null,
+            offerId: null,
+            offeredSlots: null,
+            offerExpiresAt: null,
+            sessionContext: null,
+          })) ?? updated;
+      }
+    }
+
+    const enrichments = this.enricher
+      ? await this.enricher.enrichConversations(input.companyId, [updated])
+      : null;
+
+    return updated.toDTO(undefined, enrichments?.get(updated.id));
   }
 }

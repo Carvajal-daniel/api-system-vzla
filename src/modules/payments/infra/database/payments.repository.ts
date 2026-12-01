@@ -21,7 +21,7 @@ import type {
   ClubSubscriptionWelcomePayload,
   ClubSubscriptionWelcomePort,
 } from "../../domain/club-subscription-welcome.port.js";
-import type { ChargeReference, GatewayPaymentEvent, PaymentGatewayPort, PaymentProvider, SubscriptionMethod, WebhookSignatureContext } from "../../domain/payment-gateway.js";
+import type { ChargeReference, GatewayPaymentEvent, PaymentEnvironment, PaymentGatewayPort, PaymentProvider, SubscriptionMethod, WebhookSignatureContext } from "../../domain/payment-gateway.js";
 import { missingPaymentResource, nextMonthlyDate, paymentConflict } from "../../domain/payment-policy.js";
 import {
   AsaasPaymentAdapter,
@@ -163,10 +163,10 @@ async function enableTenantOnlinePayment(tx: PaymentTransaction, companyId: stri
 function gateway(config: Config, transport: typeof fetch = fetch): PaymentGatewayPort {
   if (config.paymentProvider === "SANDBOX" && sandboxAllowed()) return sandbox;
   if (config.paymentProvider === "ASAAS" && config.providerApiKeyEncrypted) {
-    return new AsaasPaymentAdapter(decryptPaymentSecret(config.providerApiKeyEncrypted), transport);
+    return new AsaasPaymentAdapter(decryptPaymentSecret(config.providerApiKeyEncrypted), transport, config.environment);
   }
   if (config.paymentProvider === "MERCADO_PAGO" && config.providerApiKeyEncrypted) {
-    return new MercadoPagoPaymentAdapter(decryptPaymentSecret(config.providerApiKeyEncrypted), transport);
+    return new MercadoPagoPaymentAdapter(decryptPaymentSecret(config.providerApiKeyEncrypted), transport, config.environment);
   }
   throw paymentConflict("PAYMENT_PROVIDER_UNAVAILABLE", "Configure um provedor de pagamentos ativo.");
 }
@@ -186,6 +186,9 @@ async function configuration(tx: PaymentTransaction, companyId: string): Promise
   return config ?? {
     companyId,
     paymentProvider: "NONE",
+    environment: "SANDBOX",
+    enablePixDeposit: true,
+    enableClubCheckout: true,
     providerApiKeyEncrypted: null,
     webhookTokenEncrypted: null,
     staticPixKey: null,
@@ -257,6 +260,115 @@ export class PaymentsRepository {
     });
   }
 
+  // Cancela imediatamente cobranças Pix pendentes do Clube VIP ao trocar para Cartão ou alterar plano.
+  async cancelPendingClubPixCharges(companyId: string, clientId: string): Promise<number> {
+    const config = await db.transaction(async (tx) =>
+      ensureFreshMercadoPagoConfig(tx, await configuration(tx, companyId), this.transport),
+    );
+    const provider = config.paymentProvider !== "NONE" ? gateway(config, this.transport) : null;
+
+    const openCharges = await db
+      .select()
+      .from(PaymentChargeTable)
+      .where(
+        and(
+          eq(PaymentChargeTable.companyId, companyId),
+          eq(PaymentChargeTable.clientId, clientId),
+          eq(PaymentChargeTable.referenceType, "SUBSCRIPTION"),
+          eq(PaymentChargeTable.status, "PENDING"),
+        ),
+      );
+
+    if (openCharges.length === 0) return 0;
+
+    for (const ch of openCharges) {
+      if (ch.externalId && provider?.cancelCharge) {
+        await provider.cancelCharge(ch.externalId).catch(() => undefined);
+      }
+    }
+
+    await db
+      .update(PaymentChargeTable)
+      .set({
+        status: "CANCELED",
+        policyNote: "Cobrança Pix cancelada imediatamente após troca para Cartão.",
+      })
+      .where(
+        and(
+          eq(PaymentChargeTable.companyId, companyId),
+          inArray(
+            PaymentChargeTable.id,
+            openCharges.map((ch) => ch.id),
+          ),
+          eq(PaymentChargeTable.status, "PENDING"),
+        ),
+      );
+
+    return openCharges.length;
+  }
+
+  // Gera link de pagamento no cartão para uma assinatura existente (ex.: renovação vinda de Pix) e cancela Pix pendentes.
+  async generateCardCheckoutForSubscription(
+    companyId: string,
+    subscriptionId: string,
+    document?: string | undefined,
+  ): Promise<Subscription> {
+    const prepared = await db.transaction(async (tx) => {
+      await lockTenant(tx, companyId);
+      const config = await ensureFreshMercadoPagoConfig(tx, await configuration(tx, companyId), this.transport);
+      const provider = gateway(config, this.transport);
+      const [subscription] = await tx
+        .select()
+        .from(ClientSubscriptionTable)
+        .where(
+          and(
+            eq(ClientSubscriptionTable.companyId, companyId),
+            eq(ClientSubscriptionTable.id, subscriptionId),
+          ),
+        )
+        .for("update");
+      if (!subscription) throw missingPaymentResource("CLIENT_SUBSCRIPTION_NOT_FOUND");
+      const client = await clientFor(tx, companyId, subscription.clientId);
+      const [plan] = await tx
+        .select()
+        .from(SubscriptionPlanTable)
+        .where(
+          and(
+            eq(SubscriptionPlanTable.companyId, companyId),
+            eq(SubscriptionPlanTable.id, subscription.planId),
+          ),
+        )
+        .limit(1);
+      return { subscription, provider, client, planName: plan?.name ?? "Clube VIP" };
+    });
+
+    await this.cancelPendingClubPixCharges(companyId, prepared.client.id);
+
+    if (prepared.subscription.checkoutUrl) {
+      return prepared.subscription;
+    }
+
+    const result = await prepared.provider.createSubscriptionLink({
+      reference: prepared.subscription.id,
+      customer: { ...prepared.client, document },
+      amountCents: prepared.subscription.priceCents,
+      firstDueDate: prepared.subscription.nextBillingDate,
+      description: prepared.planName,
+    });
+
+    const [updated] = await db
+      .update(ClientSubscriptionTable)
+      .set({
+        paymentMethod: "CREDIT_CARD",
+        externalSubscriptionId: result.externalSubscriptionId,
+        checkoutUrl: result.checkoutUrl,
+      })
+      .where(eq(ClientSubscriptionTable.id, prepared.subscription.id))
+      .returning();
+
+    return updated ?? { ...prepared.subscription, checkoutUrl: result.checkoutUrl };
+  }
+
   async enroll(companyId: string, input: {
     clientId: string; planId: string; paymentMethod: SubscriptionMethod;
     document?: string | undefined; cardToken?: string | undefined; remoteIp?: string | undefined;
@@ -267,6 +379,9 @@ export class PaymentsRepository {
       const provider = gateway(config, this.transport);
       const company = await tenant(tx, companyId);
       if (company.currency !== "BRL") throw paymentConflict("PAYMENT_CURRENCY_UNSUPPORTED", "Pagamentos online usam BRL.");
+      if (!config.enableClubCheckout) {
+        throw paymentConflict("CLUB_CHECKOUT_DISABLED", "O checkout online do Clube VIP está desativado para esta empresa.");
+      }
       const client = await clientFor(tx, companyId, input.clientId);
       const [plan] = await tx.select().from(SubscriptionPlanTable).where(and(
         eq(SubscriptionPlanTable.companyId, companyId), eq(SubscriptionPlanTable.id, input.planId), eq(SubscriptionPlanTable.active, true),
@@ -274,15 +389,64 @@ export class PaymentsRepository {
       if (config.paymentProvider === "MERCADO_PAGO") mercadoPagoPayerEmail(client);
       if (!plan || plan.priceCents < 1) throw missingPaymentResource("SUBSCRIPTION_PLAN_NOT_AVAILABLE");
 
+      // Ao iniciar pagamento com Cartão, garante que qualquer Pix pendente anterior da assinatura seja cancelado na hora.
+      if (input.paymentMethod === "CREDIT_CARD") {
+        const pendingSubPix = await tx.select().from(PaymentChargeTable).where(and(
+          eq(PaymentChargeTable.companyId, companyId),
+          eq(PaymentChargeTable.clientId, client.id),
+          eq(PaymentChargeTable.referenceType, "SUBSCRIPTION"),
+          eq(PaymentChargeTable.status, "PENDING"),
+        ));
+        for (const ch of pendingSubPix) {
+          if (ch.externalId && provider.cancelCharge) {
+            await provider.cancelCharge(ch.externalId).catch(() => undefined);
+          }
+        }
+        if (pendingSubPix.length > 0) {
+          await tx.update(PaymentChargeTable).set({
+            status: "CANCELED",
+            policyNote: "Cobrança Pix cancelada imediatamente por troca para Cartão.",
+          }).where(and(
+            eq(PaymentChargeTable.companyId, companyId),
+            inArray(PaymentChargeTable.id, pendingSubPix.map((c) => c.id)),
+            eq(PaymentChargeTable.status, "PENDING"),
+          ));
+        }
+      }
+
       const [existing] = await tx.select().from(ClientSubscriptionTable).where(and(
         eq(ClientSubscriptionTable.companyId, companyId), eq(ClientSubscriptionTable.clientId, client.id),
         ne(ClientSubscriptionTable.status, "CANCELED"),
       ));
       if (existing) {
-        if (existing.planId !== plan.id || existing.paymentMethod !== input.paymentMethod || existing.paymentProvider !== config.paymentProvider) {
+        if (existing.status === "PENDING_PAYMENT" && (existing.planId !== plan.id || existing.paymentMethod !== input.paymentMethod || existing.paymentProvider !== config.paymentProvider)) {
+          // Cliente mudou de método (Cartão <-> Pix) ou plano antes de pagar: cancela cobranças anteriores abertas (Seção 5.2).
+          const openCharges = await tx.select().from(PaymentChargeTable).where(and(
+            eq(PaymentChargeTable.companyId, companyId),
+            eq(PaymentChargeTable.referenceType, "SUBSCRIPTION"),
+            eq(PaymentChargeTable.referenceId, existing.id),
+            eq(PaymentChargeTable.status, "PENDING"),
+          ));
+          for (const ch of openCharges) {
+            if (ch.externalId && provider.cancelCharge) {
+              await provider.cancelCharge(ch.externalId).catch(() => undefined);
+            }
+          }
+          await tx.update(PaymentChargeTable).set({
+            status: "CANCELED",
+            policyNote: "Cancelada por troca de método/plano antes da conclusão.",
+          }).where(and(
+            eq(PaymentChargeTable.companyId, companyId),
+            eq(PaymentChargeTable.referenceType, "SUBSCRIPTION"),
+            eq(PaymentChargeTable.referenceId, existing.id),
+            eq(PaymentChargeTable.status, "PENDING"),
+          ));
+          await tx.update(ClientSubscriptionTable).set({ status: "CANCELED" }).where(eq(ClientSubscriptionTable.id, existing.id));
+        } else if (existing.planId !== plan.id || existing.paymentMethod !== input.paymentMethod || existing.paymentProvider !== config.paymentProvider) {
           throw paymentConflict("SUBSCRIPTION_ALREADY_EXISTS", "O cliente já possui uma assinatura.");
+        } else {
+          return { subscription: existing, provider, client, plan };
         }
-        return { subscription: existing, provider, client, plan };
       }
       const [subscription] = await tx.insert(ClientSubscriptionTable).values({
         companyId, clientId: client.id, planId: plan.id, paymentMethod: input.paymentMethod,
@@ -292,18 +456,39 @@ export class PaymentsRepository {
       return { subscription: subscription!, provider, client, plan };
     });
 
-    if (reserved.subscription.externalSubscriptionId) return reserved.subscription;
+    if (
+      reserved.subscription.externalSubscriptionId &&
+      (reserved.subscription.paymentMethod !== "CREDIT_CARD" || reserved.subscription.checkoutUrl)
+    ) {
+      return reserved.subscription;
+    }
     return db.transaction(async (tx) => {
       const [subscription] = await tx.select().from(ClientSubscriptionTable)
         .where(eq(ClientSubscriptionTable.id, reserved.subscription.id)).for("update");
       if (!subscription) throw missingPaymentResource("CLIENT_SUBSCRIPTION_NOT_FOUND");
-      if (subscription.externalSubscriptionId) return subscription;
-      const result = await reserved.provider.createRecurringSubscription({
-        reference: subscription.id, customer: { ...reserved.client, document: input.document },
-        amountCents: subscription.priceCents, method: subscription.paymentMethod,
-        firstDueDate: subscription.nextBillingDate, description: reserved.plan.name,
-        cardToken: input.cardToken, remoteIp: input.remoteIp,
-      });
+      if (subscription.externalSubscriptionId && (subscription.paymentMethod !== "CREDIT_CARD" || subscription.checkoutUrl)) {
+        return subscription;
+      }
+      const result = subscription.paymentMethod === "CREDIT_CARD"
+        ? await reserved.provider.createSubscriptionLink({
+            reference: subscription.id,
+            customer: { ...reserved.client, document: input.document },
+            amountCents: subscription.priceCents,
+            firstDueDate: subscription.nextBillingDate,
+            description: reserved.plan.name,
+            cardToken: input.cardToken,
+            remoteIp: input.remoteIp,
+          })
+        : await reserved.provider.createRecurringSubscription({
+            reference: subscription.id,
+            customer: { ...reserved.client, document: input.document },
+            amountCents: subscription.priceCents,
+            method: subscription.paymentMethod,
+            firstDueDate: subscription.nextBillingDate,
+            description: reserved.plan.name,
+            cardToken: input.cardToken,
+            remoteIp: input.remoteIp,
+          });
       const [updated] = await tx.update(ClientSubscriptionTable).set(result)
         .where(eq(ClientSubscriptionTable.id, subscription.id)).returning();
       return updated!;
@@ -316,7 +501,11 @@ export class PaymentsRepository {
 
   private publicConfig(config: Config) {
     return {
-      paymentProvider: config.paymentProvider, staticPixKey: config.staticPixKey,
+      paymentProvider: config.paymentProvider,
+      environment: config.environment,
+      enablePixDeposit: config.enablePixDeposit,
+      enableClubCheckout: config.enableClubCheckout,
+      staticPixKey: config.staticPixKey,
       hasProviderApiKey: !!config.providerApiKeyEncrypted, hasWebhookToken: !!config.webhookTokenEncrypted,
       ...(config.paymentProvider === "MERCADO_PAGO"
         ? { webhookPath: "/webhooks/payments/mercado-pago?companyId=" + config.companyId }
@@ -327,6 +516,9 @@ export class PaymentsRepository {
   configure(companyId: string, input: {
     paymentProvider: Config["paymentProvider"]; providerApiKey?: string | undefined;
     webhookToken?: string | undefined; staticPixKey?: string | null | undefined;
+    environment?: PaymentEnvironment | undefined;
+    enablePixDeposit?: boolean | undefined;
+    enableClubCheckout?: boolean | undefined;
   }) {
     return db.transaction(async (tx) => {
       await lockTenant(tx, companyId);
@@ -359,6 +551,9 @@ export class PaymentsRepository {
       const config: Config = {
         companyId,
         paymentProvider: input.paymentProvider,
+        environment: input.environment ?? (input.paymentProvider === "SANDBOX" ? "SANDBOX" : previous.environment),
+        enablePixDeposit: input.enablePixDeposit ?? previous.enablePixDeposit,
+        enableClubCheckout: input.enableClubCheckout ?? previous.enableClubCheckout,
         staticPixKey: input.staticPixKey === undefined ? previous.staticPixKey : input.staticPixKey,
         providerApiKeyEncrypted: credential,
         webhookTokenEncrypted: webhook,
@@ -444,6 +639,9 @@ export class PaymentsRepository {
       const nextConfig: Config = {
         companyId: payload.companyId,
         paymentProvider: "MERCADO_PAGO",
+        environment: previous.environment,
+        enablePixDeposit: previous.enablePixDeposit,
+        enableClubCheckout: previous.enableClubCheckout,
         providerApiKeyEncrypted: encryptPaymentSecret(tokens.accessToken),
         webhookTokenEncrypted,
         staticPixKey: previous.staticPixKey,
@@ -477,6 +675,9 @@ export class PaymentsRepository {
       const nextConfig: Config = {
         companyId,
         paymentProvider: wasMercadoPago ? "NONE" : previous.paymentProvider,
+        environment: previous.environment,
+        enablePixDeposit: previous.enablePixDeposit,
+        enableClubCheckout: previous.enableClubCheckout,
         providerApiKeyEncrypted: wasMercadoPago ? null : previous.providerApiKeyEncrypted,
         webhookTokenEncrypted: wasMercadoPago ? null : previous.webhookTokenEncrypted,
         staticPixKey: previous.staticPixKey,
@@ -522,6 +723,9 @@ export class PaymentsRepository {
       const nextConfig: Config = {
         companyId,
         paymentProvider: "ASAAS",
+        environment: previous.environment,
+        enablePixDeposit: previous.enablePixDeposit,
+        enableClubCheckout: previous.enableClubCheckout,
         providerApiKeyEncrypted: encryptPaymentSecret(created.apiKey),
         webhookTokenEncrypted,
         staticPixKey: previous.staticPixKey,
@@ -567,6 +771,9 @@ export class PaymentsRepository {
       const nextConfig: Config = {
         companyId,
         paymentProvider: "ASAAS",
+        environment: previous.environment,
+        enablePixDeposit: previous.enablePixDeposit,
+        enableClubCheckout: previous.enableClubCheckout,
         providerApiKeyEncrypted: encryptPaymentSecret(trimmedApiKey),
         webhookTokenEncrypted: encryptPaymentSecret(webhookToken),
         staticPixKey: input.staticPixKey === undefined ? previous.staticPixKey : input.staticPixKey,
@@ -648,6 +855,9 @@ export class PaymentsRepository {
       const company = await tenant(tx, companyId);
       const config = await ensureFreshMercadoPagoConfig(tx, await configuration(tx, companyId), this.transport);
       if (company.currency !== "BRL") throw paymentConflict("PAYMENT_CURRENCY_UNSUPPORTED", "Pagamentos online usam BRL.");
+      if (!config.enableClubCheckout) {
+        throw paymentConflict("CLUB_CHECKOUT_DISABLED", "O checkout online do Clube VIP está desativado para esta empresa.");
+      }
       const client = await clientFor(tx, companyId, input.clientId);
       if (config.paymentProvider === "MERCADO_PAGO") {
         if (input.referenceType === "APPOINTMENT_DEPOSIT") {
@@ -771,7 +981,8 @@ export class PaymentsRepository {
       (appointmentDigits.length >= 10 &&
         clientDigits.length >= 10 &&
         appointmentDigits.slice(-10) === clientDigits.slice(-10));
-    if (appointment.status !== "PENDING" || appointment.startsAt.getTime() < now.getTime() + 900_000 ||
+    if ((appointment.status !== "PENDING" && appointment.status !== "PENDING_PAYMENT") ||
+      appointment.startsAt.getTime() < now.getTime() + 900_000 ||
       !phonesMatch || !input.amountCents || input.amountCents > appointment.servicePriceInCentsSnapshot) {
       throw paymentConflict("DEPOSIT_NOT_PAYABLE", "Informe um sinal válido para a pré-reserva deste cliente.");
     }
@@ -899,7 +1110,9 @@ export class PaymentsRepository {
       if (charge!.referenceType === "SUBSCRIPTION") {
         welcomePayload = await this.activateSubscription(tx, companyId, charge!.referenceId, event);
       }
-      if (charge!.referenceType === "APPOINTMENT_DEPOSIT") await this.confirmDeposit(tx, companyId, charge!.referenceId, event.paidAt);
+      if (charge!.referenceType === "APPOINTMENT_DEPOSIT") {
+        await this.confirmDeposit(tx, companyId, charge!.referenceId, event.paidAt, charge!.amountCents);
+      }
       return { processed: true };
     });
 
@@ -982,12 +1195,43 @@ export class PaymentsRepository {
     };
   }
 
-  private async confirmDeposit(tx: PaymentTransaction, companyId: string, id: string, paidAt: Date) {
-    const [appointment] = await tx.update(AppointmentTable).set({ status: "CONFIRMED", updatedAt: paidAt }).where(and(
-      eq(AppointmentTable.companyId, companyId), eq(AppointmentTable.id, id),
-      eq(AppointmentTable.status, "PENDING"), sql`${AppointmentTable.startsAt} > now()`,
-    )).returning({ id: AppointmentTable.id, clientPhone: AppointmentTable.clientPhone });
+  private async confirmDeposit(
+    tx: PaymentTransaction,
+    companyId: string,
+    id: string,
+    paidAt: Date,
+    depositPaidCents?: number,
+  ) {
+    const [appointment] = await tx.update(AppointmentTable).set({
+      status: "CONFIRMED",
+      holdExpiresAt: null,
+      ...(typeof depositPaidCents === "number" ? { depositPaidCents } : {}),
+      updatedAt: paidAt,
+    }).where(and(
+      eq(AppointmentTable.companyId, companyId),
+      eq(AppointmentTable.id, id),
+      inArray(AppointmentTable.status, ["PENDING", "PENDING_PAYMENT"]),
+      sql`${AppointmentTable.startsAt} > now()`,
+    )).returning({
+      id: AppointmentTable.id,
+      clientPhone: AppointmentTable.clientPhone,
+      replacesAppointmentId: AppointmentTable.replacesAppointmentId,
+    });
     if (!appointment) throw paymentConflict("DEPOSIT_APPOINTMENT_CHANGED", "A pré-reserva não está mais disponível.");
+
+    // Pela regra de agendamento único ativo, o antigo só é cancelado após confirmação do novo (Seção 3.3).
+    if (appointment.replacesAppointmentId) {
+      await tx.update(AppointmentTable).set({
+        status: "CANCELED",
+        cancellationReason: "Substituído após confirmação do sinal Pix.",
+        updatedAt: paidAt,
+      }).where(and(
+        eq(AppointmentTable.companyId, companyId),
+        eq(AppointmentTable.id, appointment.replacesAppointmentId),
+        inArray(AppointmentTable.status, ["PENDING", "PENDING_PAYMENT", "CONFIRMED"]),
+      ));
+    }
+
     const [settings] = await tx.select({ preferences: CompanySettingsTable.preferences })
       .from(CompanySettingsTable).where(eq(CompanySettingsTable.companyId, companyId)).limit(1);
     if (settings?.preferences?.pauseAiAfterBooking === false) return;

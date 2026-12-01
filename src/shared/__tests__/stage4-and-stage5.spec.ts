@@ -134,7 +134,7 @@ describe("Etapa 4 & 5 — Hooks em UpdateAppointmentStatusUseCase", () => {
       actor: { role: "OWNER", companyId, userId: companyId },
       appointmentId: aptCompleted.id,
       status: "COMPLETED",
-      now: new Date("2026-11-28T15:05:00.000Z"),
+      now: new Date("2026-11-28T15:35:00.000Z"),
     });
 
     expect(surveySpy).toHaveBeenCalledTimes(1);

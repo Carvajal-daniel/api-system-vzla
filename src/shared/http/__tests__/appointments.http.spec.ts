@@ -270,7 +270,7 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
     expect(statusCodes).toEqual([201, 409]);
 
     const createdBr = req1.statusCode === 201 ? req1.json() : req2.json();
-    expect(createdBr.status).toBe("PENDING");
+    expect(createdBr.status).toBe("CONFIRMED");
     expect(createdBr.clientPhone).toBe("+5511987654321");
     expect(createdBr.endsAt).toBe(
       localDateTimeToUtc(2030, 5, 15, 10, 0, "America/Sao_Paulo").toISOString(),
@@ -351,7 +351,7 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
     });
     expect(earlyCompletion.statusCode).toBe(400);
     expect(earlyCompletion.json().message).toBe(
-      "Cannot complete an appointment before it starts.",
+      "Cannot complete an appointment before it ends.",
     );
 
     // 5. Isolamento multi-tenant: OWNER da Venezuela não vê nem altera agendamento do Brasil

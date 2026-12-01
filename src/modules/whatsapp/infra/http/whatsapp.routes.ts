@@ -15,7 +15,9 @@ import { DrizzleTenantUsageRepository } from "../../../billing/infra/database/re
 import { PostVisitSurveyUseCase } from "../../../operations/application/post-visit-survey.use-case.js";
 import { DrizzleOperationsRepository } from "../../../operations/infra/database/repositories/drizzle-operations.repository.js";
 import { WhatsAppOperationsNotificationAdapter } from "../../../operations/infra/notifications/whatsapp-operations-notification.adapter.js";
+import { ClientTable } from "../../../clients/infra/database/schema/clients-schema.js";
 import { MessagingService } from "../../application/services/messaging.service.js";
+import { DeterministicReceptionistService } from "../../application/services/deterministic-receptionist.service.js";
 import { WhatsAppAiTurnOrchestrator } from "../../application/services/whatsapp-ai-turn-orchestrator.js";
 import { AnalyzeWhatsAppConversationUseCase } from "../../application/use-cases/analyze-whatsapp-conversation.use-case.js";
 import { AskBusinessCopilotUseCase } from "../../application/use-cases/ask-business-copilot.use-case.js";
@@ -52,6 +54,7 @@ import { DrizzleCompanyWhatsAppConnectionRepository } from "../database/reposito
 import { DrizzlePostVisitNpsRepository } from "../database/repositories/drizzle-post-visit-nps.repository.js";
 import { DrizzleProactiveInsightsWriter } from "../database/repositories/drizzle-proactive-insights.writer.js";
 import { DrizzleTenantWhatsAppChannelsRepository } from "../database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
+import { DrizzleWhatsAppConversationEnricher } from "../database/drizzle-whatsapp-conversation-enricher.js";
 import { DrizzleWhatsAppConversationsRepository } from "../database/repositories/drizzle-whatsapp-conversations.repository.js";
 import { DrizzleWhatsAppMessagesRepository } from "../database/repositories/drizzle-whatsapp-messages.repository.js";
 import { DatafyWhatsAppAdapter } from "../whatsapp/datafy-whatsapp.adapter.js";
@@ -299,6 +302,7 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     new WhatsAppOperationsNotificationAdapter(hybridGatewayRouter),
   );
 
+  const deterministicReceptionist = new DeterministicReceptionistService();
   const processInboundUseCase = new ProcessInboundWhatsAppMessageUseCase(
     clientsRepository,
     connectionRepository,
@@ -313,6 +317,13 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
       whatsappGateway: hybridGatewayRouter,
       turnOrchestrator,
       proactiveInsightsWriter,
+      deterministicReceptionist,
+      onClubInviteShown: async (clientId, now) => {
+        await db
+          .update(ClientTable)
+          .set({ lastClubInviteAt: now, updatedAt: now })
+          .where(eq(ClientTable.id, clientId));
+      },
       onHumanModeInbound: (input) => operationsRepository.createAiHandoffAlertIfAbsent(input),
       npsReplyHandler: {
         async tryHandleInboundReply(input) {
@@ -331,13 +342,16 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
       },
     },
   );
+  const conversationEnricher = new DrizzleWhatsAppConversationEnricher();
   const listConversationsUseCase = new ListWhatsAppConversationsUseCase(
     conversationsRepository,
+    conversationEnricher,
   );
   const getConversationMessagesUseCase =
     new GetWhatsAppConversationMessagesUseCase(
       conversationsRepository,
       messagesRepository,
+      conversationEnricher,
     );
   const sendOwnerMessageUseCase = new SendOwnerWhatsAppMessageUseCase(
     conversationsRepository,
@@ -351,6 +365,7 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
   const manageAiPauseUseCase = new ManageWhatsAppConversationAiPauseUseCase(
     conversationsRepository,
     turnOrchestrator,
+    conversationEnricher,
   );
 
   // =========================================================================

@@ -97,6 +97,40 @@ describe("Regras financeiras e validação de atendimentos futuros (10 cenários
     expect(legacy.generatedCommissionInCents).toBe(0);
   });
 
+  it("2b) Serviço em andamento (startsAt <= now < endsAt) também é rejeitado ao concluir antes do término", async () => {
+    // Duração padrão de 30 min: inicia às 13:45Z e termina às 14:15Z; às 14:00Z ainda está em andamento.
+    const ongoingAppointment = makeAppointment({
+      startsAt: new Date("2026-11-21T13:45:00Z"),
+    });
+    const finishedAppointment = makeAppointment({
+      startsAt: new Date("2026-11-21T13:30:00Z"),
+    });
+
+    const repoOngoing = {
+      findById: async () => ongoingAppointment,
+      save: async () => undefined,
+    } as unknown as AppointmentsRepository;
+    const repoFinished = {
+      findById: async () => finishedAppointment,
+      save: async () => undefined,
+    } as unknown as AppointmentsRepository;
+
+    await expect(new UpdateAppointmentStatusUseCase(repoOngoing).execute({
+      actor: { userId: "u1", companyId: ongoingAppointment.companyId, role: "OWNER" },
+      appointmentId: ongoingAppointment.id,
+      status: "COMPLETED",
+      now,
+    })).rejects.toBeInstanceOf(AppointmentCompletionTooEarlyError);
+
+    const completed = await new UpdateAppointmentStatusUseCase(repoFinished).execute({
+      actor: { userId: "u1", companyId: finishedAppointment.companyId, role: "OWNER" },
+      appointmentId: finishedAppointment.id,
+      status: "COMPLETED",
+      now,
+    });
+    expect(completed.status).toBe("COMPLETED");
+  });
+
   it("3) Serviço passado concluído e pago soma em realizado, cobrado e comissão pronta", () => {
     const res = classifyForSummary({
       startsAt: new Date("2026-11-20T14:00:00Z"),

@@ -57,6 +57,7 @@ const countByStatus = {
   COMPLETED: "completedCount",
   CONFIRMED: "confirmedCount",
   PENDING: "pendingCount",
+  PENDING_PAYMENT: "pendingCount",
   CANCELED: "canceledCount",
   NO_SHOW: "noShowCount",
 } as const;
@@ -173,6 +174,7 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
           clientName: AppointmentTable.clientName,
           serviceName: AppointmentTable.serviceNameSnapshot,
           serviceId: AppointmentTable.serviceId,
+          usesClubBenefit: AppointmentTable.usesClubBenefit,
           grossInCents: AppointmentTable.servicePriceInCentsSnapshot,
           commissionPercentage: AppointmentTable.commissionPercentageSnapshot,
         }).from(AppointmentTable).where(and(
@@ -227,13 +229,14 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
       const details = [];
 
       for (const appointment of appointments) {
-        const { startsAt, localDate: date, grossInCents, commissionPercentage } = appointment;
+        const { startsAt, localDate: date, commissionPercentage } = appointment;
+        const grossInCents = appointment.usesClubBenefit ? 0 : appointment.grossInCents;
         const rawStatus = appointment.status as AppointmentStatusValue;
         // Regra de negócio: atendimentos futuros nunca contam como concluídos nem geram faturamento/comissão realizados.
         const isFuture = startsAt > now;
         const status: AppointmentStatusValue = rawStatus === "COMPLETED" && isFuture ? "CONFIRMED" : rawStatus;
         const realized = status === "COMPLETED";
-        const forecast = status === "CONFIRMED" || status === "PENDING";
+        const forecast = status === "CONFIRMED" || status === "PENDING" || status === "PENDING_PAYMENT";
         const booked = realized || forecast;
         const commissionInCents = booked ? Math.round(grossInCents * commissionPercentage / 100) : 0;
         const current = date >= fromDate;
@@ -255,10 +258,10 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
         const historyDate = dayFormatter.format(appointment.completedAt ?? startsAt);
         const historical = realized && historyDate < (company?.financeOpenedOn ?? today) &&
           !capturedPayment?.movements;
-        const collectible = realized || status === "CONFIRMED";
-        const netInCents = capturedPayment?.netInCents ?? grossInCents;
+        const collectible = (realized || status === "CONFIRMED") && !appointment.usesClubBenefit;
+        const netInCents = appointment.usesClubBenefit ? 0 : (capturedPayment?.netInCents ?? grossInCents);
         const openInCents = collectible ? Math.max(0, netInCents - collectedInCents) : 0;
-        const generated = realized ? capturedPayment?.generatedCommissionInCents ?? commissionInCents : 0;
+        const generated = realized ? (appointment.usesClubBenefit ? 0 : capturedPayment?.generatedCommissionInCents ?? commissionInCents) : 0;
         const commissionStatus = getCommissionStatus(status, generated, capturedPayment?.commissionPaidAt ?? null, collectedInCents, netInCents);
         if (realized && !historical) outstandingInCents += openInCents;
         if (commissionStatus === "PAID") {

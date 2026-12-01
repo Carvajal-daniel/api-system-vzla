@@ -77,6 +77,9 @@ export class CreateAppointmentUseCase {
       payFullPrice: input.payFullPrice,
       ai: input.actorSource === "WHATSAPP_AI",
       initialStatus: input.initialStatus ?? "CONFIRMED",
+      holdExpiresAt: input.holdExpiresAt,
+      replacesAppointmentId: input.replacesAppointmentId,
+      depositPaidCents: input.depositPaidCents,
       now: input.now ?? new Date(),
     });
   }
@@ -90,6 +93,9 @@ export class CreateAppointmentUseCase {
     clientName: string;
     clientPhone: string;
     initialStatus: InitialAppointmentStatusValue;
+    holdExpiresAt?: Date | null | undefined;
+    replacesAppointmentId?: string | null | undefined;
+    depositPaidCents?: number | undefined;
     notes?: string | undefined;
     dependentName?: string | undefined;
     publicBooking?: boolean;
@@ -246,6 +252,9 @@ export class CreateAppointmentUseCase {
       clientPhone: params.clientPhone,
       startsAt: params.startsAt,
       initialStatus: params.initialStatus,
+      holdExpiresAt: params.holdExpiresAt,
+      replacesAppointmentId: params.replacesAppointmentId,
+      depositPaidCents: params.depositPaidCents,
       notes: effectiveNotes,
       serviceNameSnapshot: combinedServiceName,
       servicePriceInCentsSnapshot: totalPriceInCents,

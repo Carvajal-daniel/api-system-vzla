@@ -131,6 +131,7 @@ describe("Public Company Catalog Use Case (US5)", () => {
       id: companyA,
       companyName: "Barbearia Norte",
       timezone: "America/Sao_Paulo",
+      avatarUrl: null,
     });
     expect(catalog.services).toHaveLength(2);
 
@@ -141,18 +142,27 @@ describe("Public Company Catalog Use Case (US5)", () => {
       description: "Con tijera y máquina",
       durationMinutes: 45,
       priceInCents: 3500,
+      imageUrl: null,
       collaborators: [
         {
           id: activeCollabId,
           name: "Carlos Barbero",
           specialty: "Barba y Corte",
+          avatarUrl: null,
         },
       ],
     });
     expect(JSON.stringify(catalog)).not.toContain("commissionPercentage");
 
     const wash = catalog.services.find((item) => item.id === serviceWithoutCollaborators.id);
-    expect(wash?.collaborators).toEqual([]);
+    expect(wash?.collaborators).toEqual([
+      {
+        id: activeCollabId,
+        name: "Carlos Barbero",
+        specialty: "Barba y Corte",
+        avatarUrl: null,
+      },
+    ]);
   });
 
   it("returns company info with an empty services list when an active company has no active services", async () => {
@@ -162,6 +172,7 @@ describe("Public Company Catalog Use Case (US5)", () => {
         id: companyB,
         companyName: "Salon Sur",
         timezone: "America/Caracas",
+        avatarUrl: null,
       },
       services: [],
     });

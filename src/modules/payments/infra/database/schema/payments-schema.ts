@@ -1,15 +1,18 @@
 
 import { sql } from "drizzle-orm";
-import { check, date, foreignKey, index, integer, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, date, foreignKey, index, integer, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
 import { SubscriptionPlanTable } from "../../../../appointments/infra/database/schema/subscription-plans-schema.js";
 import { FinanceOrderTable } from "../../../../finance/infra/database/schema/orders-schema.js";
 import { ClientTable } from "../../../../clients/infra/database/schema/clients-schema.js";
-import { chargeMethods, chargeReferences, chargeStatuses, onlinePaymentProviders, paymentProviders, subscriptionMethods, subscriptionStatuses } from "../../../domain/payment-gateway.js";
+import { chargeMethods, chargeReferences, chargeStatuses, onlinePaymentProviders, paymentEnvironments, paymentProviders, subscriptionMethods, subscriptionStatuses } from "../../../domain/payment-gateway.js";
 
 export const CompanyPaymentConfigTable = pgTable("company_payment_configs", {
   companyId: uuid("company_id").primaryKey().references(() => CompanyTable.id, { onDelete: "cascade" }),
   paymentProvider: text("payment_provider", { enum: paymentProviders }).notNull().default("NONE"),
+  environment: text("environment", { enum: paymentEnvironments }).notNull().default("SANDBOX"),
+  enablePixDeposit: boolean("enable_pix_deposit").notNull().default(true),
+  enableClubCheckout: boolean("enable_club_checkout").notNull().default(true),
   providerApiKeyEncrypted: text("provider_api_key_encrypted"),
   webhookTokenEncrypted: text("webhook_token_encrypted"),
   staticPixKey: text("static_pix_key"),
@@ -20,7 +23,10 @@ export const CompanyPaymentConfigTable = pgTable("company_payment_configs", {
   providerAccountId: text("provider_account_id"),
   providerWalletId: text("provider_wallet_id"),
   providerAccountLabel: text("provider_account_label"),
-}, (t) => [check("company_payment_provider_check", sql`${t.paymentProvider} in ('NONE','ASAAS','MERCADO_PAGO','SANDBOX')`)]);
+}, (t) => [
+  check("company_payment_provider_check", sql`${t.paymentProvider} in ('NONE','ASAAS','MERCADO_PAGO','SANDBOX')`),
+  check("company_payment_environment_check", sql`${t.environment} in ('SANDBOX','PRODUCTION')`),
+]);
 
 export const ClientSubscriptionTable = pgTable("client_subscriptions", {
   id: uuid("id").defaultRandom().primaryKey(),

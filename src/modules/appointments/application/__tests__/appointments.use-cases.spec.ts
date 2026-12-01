@@ -437,11 +437,11 @@ describe("Appointments & Availability Use Cases", () => {
       actor: collabA1,
       appointmentId: created.id,
       status: "COMPLETED",
-      now: new Date(Date.parse(rescheduled.startsAt) - 1),
-    })).rejects.toThrow("Cannot complete an appointment before it starts.");
+      now: new Date(Date.parse(rescheduled.endsAt) - 1),
+    })).rejects.toThrow("Cannot complete an appointment before it ends.");
 
     const completed = await updateStatus.execute({
-      now: new Date(rescheduled.startsAt),
+      now: new Date(rescheduled.endsAt),
       actor: collabA1,
       appointmentId: created.id,
       status: "COMPLETED",
@@ -496,5 +496,51 @@ describe("Appointments & Availability Use Cases", () => {
     });
     expect(aiCanceled.status).toBe("CANCELED");
     expect(aiCanceled.cancellationReason).toBe("Cancelado pelo cliente via WhatsApp");
+  });
+
+  it("zera o valor do serviço ao aplicar cobertura do Clube VIP e retorna depositResolution no cancelamento", async () => {
+    const coveredStart = localDateTimeToUtc(2026, 11, 25, 10, 0, tzBrazil);
+    const created = await createAppointment.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt: coveredStart,
+      clientName: "Assinante VIP",
+      clientPhone: "+5511999997777",
+      now,
+    });
+
+    const entity = await appointmentsRepo.findById("company-a", created.id);
+    expect(entity).not.toBeNull();
+    entity!.applyClubBenefitCoverage();
+    expect(entity!.usesClubBenefit).toBe(true);
+    expect(entity!.servicePriceInCentsSnapshot).toBe(0);
+
+    const statusWithHook = new UpdateAppointmentStatusUseCase(
+      appointmentsRepo,
+      undefined,
+      undefined,
+      undefined,
+      {
+        resolveForAppointmentStatusChange: async () => ({
+          outcome: "REFUNDED",
+          chargeId: "chg-refund-1",
+          amountCents: 1500,
+          autoRefundHours: 24,
+          policyNote: "Reembolso automático dentro do prazo.",
+          refundedOnGateway: true,
+        }),
+      },
+    );
+    const canceledWithDeposit = await statusWithHook.execute({
+      actor: ownerA,
+      appointmentId: created.id,
+      status: "CANCELED",
+      cancellationReason: "Cancelado dentro do prazo",
+      now,
+    });
+    expect(canceledWithDeposit.depositResolution?.outcome).toBe("REFUNDED");
+    expect(canceledWithDeposit.depositResolution?.amountCents).toBe(1500);
+    expect(canceledWithDeposit.depositResolution?.refundedOnGateway).toBe(true);
   });
 });

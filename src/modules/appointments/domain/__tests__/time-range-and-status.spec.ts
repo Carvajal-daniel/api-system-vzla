@@ -176,7 +176,7 @@ describe("Appointment Entity", () => {
 
     expect(appointment.clientName).toBe("João Silva");
     expect(appointment.clientPhone).toBe("+5511999998888");
-    expect(appointment.status).toBe("PENDING");
+    expect(appointment.status).toBe("CONFIRMED");
     expect(appointment.endsAt.toISOString()).toBe("2026-11-25T15:45:00.000Z");
     expect(appointment.servicePriceInCentsSnapshot).toBe(4500);
     expect(appointment.commissionPercentageSnapshot).toBe(40);

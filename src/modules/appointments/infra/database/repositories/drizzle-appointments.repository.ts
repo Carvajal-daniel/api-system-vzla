@@ -27,6 +27,7 @@ import {
 } from "../schema/appointments-schema.js";
 
 import { AppointmentPolicyService } from "../../../domain/services/appointment-policy.service.js";
+import { getLocalDateTimeParts } from "../../../domain/services/timezone-utils.js";
 import { recordSaasTelemetry } from "../../../../billing/infra/database/repositories/drizzle-saas-telemetry.repository.js";
 import { ClientTable } from "../../../../clients/infra/database/schema/clients-schema.js";
 import { ClientSubscriptionTable, ClubBenefitUseTable } from "../../../../payments/infra/database/schema/payments-schema.js";
@@ -35,6 +36,7 @@ import { ClubSubscriptionTable, SubscriptionPlanTable } from "../schema/subscrip
 
 const ACTIVE_BOOKING_STATUSES: readonly AppointmentStatusValue[] = [
   "PENDING",
+  "PENDING_PAYMENT",
   "CONFIRMED",
 ];
 
@@ -55,6 +57,9 @@ function mapRowToEntity(
     notes: row.notes,
     isGuest: row.isGuest,
     usesClubBenefit: row.usesClubBenefit,
+    holdExpiresAt: row.holdExpiresAt ?? null,
+    replacesAppointmentId: row.replacesAppointmentId ?? null,
+    depositPaidCents: row.depositPaidCents ?? 0,
     serviceNameSnapshot: row.serviceNameSnapshot,
     servicePriceInCentsSnapshot: row.servicePriceInCentsSnapshot,
     serviceDurationMinutesSnapshot: row.serviceDurationMinutesSnapshot,
@@ -166,6 +171,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
     return db.transaction(async (tx) => {
       const isGuest = policy?.isGuest ?? false;
       let usesClubBenefit = false;
+      let effectiveReplacesAppointmentId: string | null = appointment.replacesAppointmentId;
       if (policy && !isGuest) {
         await lockClient(tx, appointment);
         const phoneDigits = appointment.clientPhone.replace(/\D/g, "");
@@ -209,9 +215,11 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
           gt(AppointmentTable.startsAt, new Date(Math.max(Date.now(), policy.now.getTime()))),
         )).orderBy(asc(AppointmentTable.startsAt)).limit(10);
 
-        // Regra de substituição automática: quando o cliente já possui agendamento futuro ativo
-        // e não se trata de dependente distinto no plano Pai & Filho, cancela automaticamente
-        // o(s) anterior(es) dentro da mesma transação antes de criar o novo.
+        // Regra de agendamento único ativo (Seção 3.3):
+        // - Se o novo agendamento ainda aguarda sinal Pix (PENDING_PAYMENT), NÃO cancela o antigo agora;
+        //   o antigo só será cancelado após o pagamento ser confirmado.
+        // - Quando o novo já nasce CONFIRMED, cancela o(s) anterior(es) dentro da mesma transação.
+        const deferReplacementUntilPaid = appointment.status === "PENDING_PAYMENT";
         const toReplaceById = new Map<string, (typeof futureActiveRows)[number]>();
         if (!isDistinctDependentBooking) {
           for (const row of futureActiveRows) toReplaceById.set(row.id, row);
@@ -219,7 +227,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         }
 
         const toReplace = Array.from(toReplaceById.values());
-        if (toReplace.length > 0) {
+        if (toReplace.length > 0 && !deferReplacementUntilPaid) {
           await tx.update(AppointmentTable).set({
             status: "CANCELED",
             cancellationReason: policy.ai
@@ -243,6 +251,9 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
           });
         }
 
+        effectiveReplacesAppointmentId =
+          appointment.replacesAppointmentId ??
+          (deferReplacementUntilPaid && toReplace[0] ? toReplace[0].id : null);
         const effectiveSameDayRows = toReplace.length > 0 ? [] : sameDayRows;
         const firstSameDay = effectiveSameDayRows[0];
         usesClubBenefit = AppointmentPolicyService.evaluate({
@@ -305,6 +316,9 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         startsAt: appointment.startsAt,
         endsAt: appointment.endsAt,
         status: appointment.status,
+        holdExpiresAt: appointment.holdExpiresAt,
+        replacesAppointmentId: effectiveReplacesAppointmentId,
+        depositPaidCents: appointment.depositPaidCents,
         cancellationReason: appointment.cancellationReason,
         notes: appointment.notes,
         serviceNameSnapshot: appointment.serviceNameSnapshot,
@@ -399,14 +413,48 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
       }
       const completedAt = appointment.status === "COMPLETED" ? appointment.updatedAt : null;
       const [company] = completedAt
-        ? await tx.select({ currency: CompanyTable.currency }).from(CompanyTable)
+        ? await tx.select({ currency: CompanyTable.currency, timezone: CompanyTable.timezone }).from(CompanyTable)
           .where(eq(CompanyTable.id, appointment.companyId)).for("update")
         : [];
+      let effectiveUsesClubBenefit = appointment.usesClubBenefit;
+      let effectivePriceInCents = effectiveUsesClubBenefit ? 0 : appointment.servicePriceInCentsSnapshot;
+      let clubFullPriceInCents: number | undefined;
+      if (completedAt && company && !appointment.isGuest && !effectiveUsesClubBenefit) {
+        const membership = await findMembership(tx, appointment, appointment.updatedAt);
+        const dayOfWeek = getLocalDateTimeParts(appointment.startsAt, company.timezone).dayOfWeek;
+        try {
+          const covered = AppointmentPolicyService.evaluate({
+            membership,
+            dayOfWeek,
+            now: appointment.updatedAt,
+            isGuest: appointment.isGuest,
+            payFullPrice: membership?.included === false,
+          });
+          if (covered) {
+            effectiveUsesClubBenefit = true;
+            clubFullPriceInCents = appointment.servicePriceInCentsSnapshot;
+            effectivePriceInCents = 0;
+            appointment.applyClubBenefitCoverage();
+          }
+        } catch {
+          // Mantém o valor original se a avaliação do plano não cobrir este atendimento.
+        }
+      } else if (completedAt && effectiveUsesClubBenefit) {
+        effectivePriceInCents = 0;
+        appointment.applyClubBenefitCoverage();
+      }
       const updated = await tx.update(AppointmentTable)
         .set({
           status: appointment.status,
           completedAt,
           cancellationReason: appointment.cancellationReason,
+          ...(completedAt && effectiveUsesClubBenefit
+            ? {
+                usesClubBenefit: true,
+                servicePriceInCentsSnapshot: 0,
+                ...(clubFullPriceInCents !== undefined ? { clubFullPriceInCents } : {}),
+              }
+            : {}),
           updatedAt: appointment.updatedAt,
         })
         .where(and(
@@ -419,8 +467,10 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
       if (!updated.length) throw new AppointmentChangedError();
 
       if (completedAt && company) {
-        const netInCents = appointment.servicePriceInCentsSnapshot;
-        const generatedCommissionInCents = Math.round(netInCents * appointment.commissionPercentageSnapshot / 100);
+        const netInCents = effectiveUsesClubBenefit ? 0 : effectivePriceInCents;
+        const generatedCommissionInCents = effectiveUsesClubBenefit
+          ? 0
+          : Math.round(netInCents * appointment.commissionPercentageSnapshot / 100);
         await tx.insert(FinancialDocumentTable).values({
           companyId: appointment.companyId,
           appointmentId: appointment.id,
@@ -429,7 +479,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
           generatedCommissionInCents,
         }).onConflictDoUpdate({
           target: [FinancialDocumentTable.companyId, FinancialDocumentTable.appointmentId],
-          set: { generatedCommissionInCents },
+          set: { netInCents, generatedCommissionInCents },
         });
       }
     });

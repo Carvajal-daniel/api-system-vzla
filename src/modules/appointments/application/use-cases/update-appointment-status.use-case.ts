@@ -6,6 +6,7 @@ import {
 import { AppointmentPolicyService } from "../../domain/services/appointment-policy.service.js";
 import type { AppointmentsRepository } from "../../domain/repositories/appointments.repository.js";
 import {
+  type AppointmentDepositResolutionDTO,
   type AppointmentOutputDTO,
   type UpdateAppointmentStatusInputDTO,
   toAppointmentOutputDTO,
@@ -84,8 +85,8 @@ export class UpdateAppointmentStatusUseCase {
     const now = input.now ?? new Date();
     const ai = actorSource === "WHATSAPP_AI";
     if (ai) AppointmentPolicyService.assertAiCanChange(startsAt, now);
-    // Regra operacional: concluir atendimento é permitido somente a partir do horário de início (now >= startsAt).
-    if (input.status === "COMPLETED" && appointment.startsAt > now) {
+    // Regra operacional: concluir atendimento é permitido somente após o término do serviço (now >= endsAt).
+    if (input.status === "COMPLETED" && appointment.endsAt > now) {
       throw new AppointmentCompletionTooEarlyError();
     }
 
@@ -122,18 +123,27 @@ export class UpdateAppointmentStatusUseCase {
     }
 
     // Política Anti-Falta e Reembolso de Sinal: reembolsa se cancelado no prazo, retém se fora do prazo ou NO_SHOW.
+    let depositResolution: AppointmentDepositResolutionDTO | null | undefined;
     if (
       (input.status === "CANCELED" || input.status === "NO_SHOW") &&
       this.depositPolicyHook
     ) {
       try {
-        await this.depositPolicyHook.resolveForAppointmentStatusChange({
+        const resolved = await this.depositPolicyHook.resolveForAppointmentStatusChange({
           companyId: actor.companyId,
           appointmentId: appointment.id,
           targetStatus: input.status,
           startsAt,
           now,
         });
+        if (
+          resolved &&
+          typeof resolved === "object" &&
+          "outcome" in resolved &&
+          typeof (resolved as AppointmentDepositResolutionDTO).outcome === "string"
+        ) {
+          depositResolution = resolved as AppointmentDepositResolutionDTO;
+        }
       } catch {
         // Isola falhas no processamento do sinal para nunca reverter a transição de status já persistida.
       }
@@ -155,6 +165,6 @@ export class UpdateAppointmentStatusUseCase {
       }
     }
 
-    return toAppointmentOutputDTO(appointment);
+    return toAppointmentOutputDTO(appointment, undefined, undefined, depositResolution);
   }
 }

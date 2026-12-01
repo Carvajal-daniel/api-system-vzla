@@ -3,6 +3,7 @@ import {
   check,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -12,6 +13,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { ClientTable } from "../../../../clients/infra/database/schema/clients-schema.js";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
+import type { ProactiveOfferSlot } from "../../../domain/services/proactive-slots.service.js";
 
 export type WhatsAppConversationStatus =
   | "OPEN"
@@ -20,6 +22,7 @@ export type WhatsAppConversationStatus =
   | "ARCHIVED";
 
 export type WhatsAppAssignedMode = "AI_AUTOPILOT" | "HUMAN";
+export type PendingConversationQuestion = "MENU" | "SLOT" | "REPLACE" | "PAYMENT_METHOD";
 
 // Armazena o estado conversacional 1-a-1 por empresa e telefone normalizado (VO Phone).
 export const WhatsAppConversationsTable = pgTable(
@@ -58,6 +61,14 @@ export const WhatsAppConversationsTable = pgTable(
     awaitingReviewExpiresAt: timestamp("awaiting_review_expires_at", {
       withTimezone: true,
     }),
+    // Estado determinístico da sessão conversacional (Seção 3.3 e 4.3).
+    pendingQuestion: varchar("pending_question", { length: 32 }).$type<PendingConversationQuestion>(),
+    offerId: uuid("offer_id"),
+    offeredSlots: jsonb("offered_slots").$type<ProactiveOfferSlot[]>(),
+    offerExpiresAt: timestamp("offer_expires_at", { withTimezone: true }),
+    offTopicStrikeCount: integer("off_topic_strike_count").default(0).notNull(),
+    misunderstandingCount: integer("misunderstanding_count").default(0).notNull(),
+    sessionContext: jsonb("session_context").$type<Record<string, unknown>>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

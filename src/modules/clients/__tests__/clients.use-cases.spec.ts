@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import Fastify from "fastify";
+import { describe, expect, it, vi } from "vitest";
+import { registerErrorHandler } from "../../../shared/http/error-handler.js";
 import { CreateClientUseCase } from "../application/use-cases/create-client.use-case.js";
 import { DeleteClientUseCase } from "../application/use-cases/delete-client.use-case.js";
 import { GetClientByIdUseCase } from "../application/use-cases/get-client-by-id.use-case.js";
@@ -6,10 +8,19 @@ import { ListClientsUseCase } from "../application/use-cases/list-clients.use-ca
 import { UpdateClientUseCase } from "../application/use-cases/update-client.use-case.js";
 import type { Client } from "../domain/entities/client.entity.js";
 import {
+  ClientDeletionConflictError,
   ClientNotFoundError,
   ClientPhoneAlreadyExistsError,
 } from "../domain/errors/client-errors.js";
 import type { ClientsRepository } from "../domain/repositories/clients.repository.js";
+import { DrizzleClientsRepository } from "../infra/database/repositories/drizzle-clients.repository.js";
+import { db } from "../../../shared/database/database.js";
+import {
+  ClientSubscriptionTable,
+  ClubBenefitUseTable,
+  PaymentChargeTable,
+} from "../../payments/infra/database/schema/payments-schema.js";
+import { WhatsAppConversationsTable } from "../../whatsapp/infra/database/schema/whatsapp-conversations-schema.js";
 
 class InMemoryClientsRepository implements ClientsRepository {
   private readonly items = new Map<string, Client>();
@@ -128,5 +139,91 @@ describe("Clients Hexagonal Use Cases (multi-tenant)", () => {
     await deleteClient.execute(companyA, createdA.id);
     expect((await listClients.execute(companyA)).length).toBe(0);
     expect((await listClients.execute(companyB)).length).toBe(1);
+  });
+
+  it("deletes client with Club VIP subscription, benefit uses, and WhatsApp conversation in transaction order and maps FK conflicts to 409 instead of 500", async () => {
+    const ops: unknown[] = [];
+    const subId = "33333333-3333-4333-8333-333333333333";
+    const convId = "44444444-4444-4444-8444-444444444444";
+    let selectCall = 0;
+
+    const fakeTx = {
+      select: () => ({
+        from: (table: unknown) => ({
+          where: () => {
+            selectCall += 1;
+            if (selectCall === 1) {
+              return {
+                limit: async () => [{ id: "cli-vip", phone: "+5511999990001" }],
+              };
+            }
+            if (table === WhatsAppConversationsTable) {
+              return Promise.resolve([{ id: convId }]);
+            }
+            if (table === ClientSubscriptionTable) {
+              return Promise.resolve([{ id: subId }]);
+            }
+            return Promise.resolve([]);
+          },
+        }),
+      }),
+      insert: (table: unknown) => ({
+        values: () => ({
+          onConflictDoNothing: async () => {
+            ops.push({ op: "insert", table });
+          },
+        }),
+      }),
+      update: (table: unknown) => ({
+        set: () => ({
+          where: async () => {
+            ops.push({ op: "update", table });
+          },
+        }),
+      }),
+      delete: (table: unknown) => ({
+        where: () => {
+          ops.push({ op: "delete", table });
+          return {
+            returning: async () => [{ id: "cli-vip" }],
+          };
+        },
+      }),
+    };
+
+    const txSpy = vi
+      .spyOn(db, "transaction")
+      .mockImplementationOnce(async (fn) => fn(fakeTx as never));
+
+    const drizzleRepo = new DrizzleClientsRepository();
+    const deleted = await drizzleRepo.delete(companyA, "cli-vip");
+    expect(deleted).toBe(true);
+
+    // Verifica que ClubBenefitUseTable foi removido ANTES de ClientSubscriptionTable e PaymentChargeTable antes de ClientTable
+    const deleteTables = ops
+      .filter((entry): entry is { op: "delete"; table: unknown } => (entry as { op: string }).op === "delete")
+      .map((entry) => entry.table);
+    expect(deleteTables.indexOf(ClubBenefitUseTable)).toBeGreaterThan(-1);
+    expect(deleteTables.indexOf(ClubBenefitUseTable)).toBeLessThan(
+      deleteTables.indexOf(ClientSubscriptionTable),
+    );
+    expect(deleteTables.indexOf(PaymentChargeTable)).toBeGreaterThan(-1);
+
+    // Se houver violação de FK 23503 residual, traduz para 409 Conflict (nunca 500 Internal Server Error)
+    txSpy.mockRejectedValueOnce({ code: "23503" });
+    await expect(drizzleRepo.delete(companyA, "cli-vip")).rejects.toBeInstanceOf(
+      ClientDeletionConflictError,
+    );
+
+    const app = Fastify();
+    registerErrorHandler(app);
+    app.delete("/clients/:id", async () => {
+      throw new ClientDeletionConflictError();
+    });
+    const response = await app.inject({ method: "DELETE", url: "/clients/cli-vip" });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code: "CLIENT_DELETION_CONFLICT" });
+    await app.close();
+    txSpy.mockRestore();
   });
 });

@@ -239,4 +239,45 @@ describe("AvailabilityCalculator", () => {
       }),
     ).toThrow(AppointmentTimeConflictError);
   });
+
+  it("returns zero slots when workSchedule is off-duty, null, or mismatched weekday", () => {
+    const tz = "America/Sao_Paulo";
+    const now = localDateTimeToUtc(2026, 11, 25, 8, 0, tz); // Wednesday (dayOfWeek = 3)
+
+    expect(
+      AvailabilityCalculator.calculateSlotsForCollaborator({
+        date: "2026-11-25",
+        timezone: tz,
+        serviceDurationMinutes: 30,
+        now,
+        collaborator: { id: "collab-1", name: "Carlos" },
+        workSchedule: { ...wednesdaySchedule, isWorkingDay: false },
+        blocks: [],
+      }),
+    ).toEqual([]);
+
+    expect(
+      AvailabilityCalculator.calculateSlotsForCollaborator({
+        date: "2026-11-25",
+        timezone: tz,
+        serviceDurationMinutes: 30,
+        now,
+        collaborator: { id: "collab-1", name: "Carlos" },
+        workSchedule: { ...wednesdaySchedule, dayOfWeek: 4 }, // Thursday schedule on Wednesday date
+        blocks: [],
+      }),
+    ).toEqual([]);
+
+    expect(
+      AvailabilityCalculator.calculateSlotsForCollaborator({
+        date: "2026-11-25",
+        timezone: tz,
+        serviceDurationMinutes: 30,
+        now,
+        collaborator: { id: "collab-1", name: "Carlos" },
+        workSchedule: null,
+        blocks: [],
+      }),
+    ).toEqual([]);
+  });
 });

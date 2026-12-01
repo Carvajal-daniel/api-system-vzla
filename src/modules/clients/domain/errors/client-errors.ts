@@ -17,3 +17,11 @@ export class InvalidClientDataError extends DomainError {
     super(message, "VALIDATION", "INVALID_CLIENT_DATA");
   }
 }
+
+export class ClientDeletionConflictError extends DomainError {
+  constructor(
+    message = "Não foi possível excluir este cliente porque existem vínculos financeiros ou operacionais protegidos no momento.",
+  ) {
+    super(message, "CONFLICT", "CLIENT_DELETION_CONFLICT");
+  }
+}

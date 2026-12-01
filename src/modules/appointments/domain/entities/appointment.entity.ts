@@ -26,6 +26,9 @@ export interface AppointmentProps {
   notes?: string | null;
   isGuest?: boolean;
   usesClubBenefit?: boolean;
+  holdExpiresAt?: Date | null;
+  replacesAppointmentId?: string | null;
+  depositPaidCents?: number;
   serviceNameSnapshot: string;
   servicePriceInCentsSnapshot: number;
   serviceDurationMinutesSnapshot: number;
@@ -43,6 +46,9 @@ export interface CreateAppointmentInput {
   startsAt: Date;
   initialStatus?: InitialAppointmentStatusValue;
   notes?: string | undefined;
+  holdExpiresAt?: Date | null | undefined;
+  replacesAppointmentId?: string | null | undefined;
+  depositPaidCents?: number | undefined;
   serviceNameSnapshot: string;
   servicePriceInCentsSnapshot: number;
   serviceDurationMinutesSnapshot: number;
@@ -93,6 +99,9 @@ export class Appointment {
       status: initialStatus.value,
       cancellationReason: null,
       notes: input.notes?.trim() || null,
+      holdExpiresAt: input.holdExpiresAt ?? null,
+      replacesAppointmentId: input.replacesAppointmentId ?? null,
+      depositPaidCents: Math.max(0, Math.round(input.depositPaidCents ?? 0)),
       serviceNameSnapshot: normalizedServiceName,
       servicePriceInCentsSnapshot: input.servicePriceInCentsSnapshot,
       serviceDurationMinutesSnapshot: input.serviceDurationMinutesSnapshot,
@@ -132,6 +141,18 @@ export class Appointment {
       ...this.props,
       status: transitioned.value,
       cancellationReason: normalizedReason,
+      updatedAt: new Date(),
+    };
+  }
+
+  /**
+   * Aplica a cobertura do Clube VIP no atendimento, zerando o valor cobrado do serviço (R$ 0,00).
+   */
+  applyClubBenefitCoverage(): void {
+    this.props = {
+      ...this.props,
+      usesClubBenefit: true,
+      servicePriceInCentsSnapshot: 0,
       updatedAt: new Date(),
     };
   }
@@ -221,6 +242,18 @@ export class Appointment {
 
   get notes(): string | null {
     return this.props.notes ?? null;
+  }
+
+  get holdExpiresAt(): Date | null {
+    return this.props.holdExpiresAt ?? null;
+  }
+
+  get replacesAppointmentId(): string | null {
+    return this.props.replacesAppointmentId ?? null;
+  }
+
+  get depositPaidCents(): number {
+    return this.props.depositPaidCents ?? 0;
   }
 
   get startsAt(): Date {

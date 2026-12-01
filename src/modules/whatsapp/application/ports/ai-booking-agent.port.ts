@@ -1,4 +1,7 @@
 import type { AppointmentPolicyConflict } from "../../../appointments/domain/services/appointment-policy.service.js";
+import type { ClientSegment } from "../../domain/services/client-segmentation.service.js";
+import type { ClientHabitProfile } from "../../domain/services/habit-engine.service.js";
+import type { ProactiveSlotsResult } from "../../domain/services/proactive-slots.service.js";
 
 export interface AiBookingServiceSummary {
   id: string;
@@ -71,12 +74,29 @@ export interface AiBookingCustomerSubscription {
   allowMultipleBookingsPerDay?: boolean;
 }
 
+export interface AiBookingPendingPaymentContext {
+  chargeId: string;
+  kind: "DEPOSIT" | "CLUB";
+  amountCents: number;
+  status: "PENDING" | "PENDING_PAYMENT";
+  expiresAt: string | null;
+  pixCopyPaste: string | null;
+  checkoutUrl: string | null;
+  environment: "SANDBOX" | "PRODUCTION";
+  referenceId?: string | null;
+  planId?: string | null;
+  label?: string | null;
+}
+
 export interface AiBookingCustomerContext {
-  clientSegment?: "HAS_ACTIVE_APPOINTMENT" | "CLUB_SUBSCRIBER" | "FREQUENT_FIXED_DAY" | "FREQUENT_FLEXIBLE" | "NEW_CLIENT";
+  clientSegment?: ClientSegment | "HAS_ACTIVE_APPOINTMENT" | "CLUB_SUBSCRIBER" | "FREQUENT_FIXED_DAY" | "FREQUENT_FLEXIBLE" | "NEW_CLIENT";
+  clientSegmentStrict?: ClientSegment;
   isNewCustomer?: boolean;
   isBlocked?: boolean;
+  openDebtCents?: number;
   pendingBalanceCents?: number;
   openChargesCount?: number;
+  pendingPayment?: AiBookingPendingPaymentContext | null;
   loyaltyPoints?: number;
   loyaltyAvailableRewards?: Array<{
     id: string;
@@ -92,6 +112,16 @@ export interface AiBookingCustomerContext {
   registeredName: string | null;
   isSubscriber?: boolean;
   subscription?: AiBookingCustomerSubscription | null;
+  expiredSubscription?: {
+    subscriptionId: string;
+    planId: string;
+    planName: string;
+    status: string;
+    expiredAt: string | null;
+  } | null;
+  habit?: ClientHabitProfile | null;
+  lastClubInviteAt?: string | null;
+  proactiveOffer?: ProactiveSlotsResult | null;
   mostFrequentServiceName?: string | null;
   lastCompletedVisit?: {
     localDate: string;
@@ -109,14 +139,18 @@ export interface AiBookingCompanyContext {
   companyId: string;
   companyName: string;
   timezone: string;
+  leadTimeMinutes?: number;
   publicPortalUrl?: string | null;
   aiSystemPrompt: string | null;
   services: AiBookingServiceSummary[];
   collaborators: AiBookingCollaboratorSummary[];
+  subscriptionPlans?: AiBookingSubscriptionPlansResult;
   operationalRules?: AiBookingOperationalRules;
   depositPolicy?: {
     enabled: boolean;
     depositPercentage: number;
+    fixedAmountCents?: number | null;
+    autoRefundHours?: number;
     hasActivePaymentProvider: boolean;
   };
   customerContext?: AiBookingCustomerContext;
@@ -155,6 +189,9 @@ export interface AiBookingCustomerAppointment {
   localTime: string;
   startsAt: string;
   status: string;
+  depositPaidCents?: number;
+  usesClubBenefit?: boolean;
+  depositRefundEligible?: boolean | null;
 }
 
 export interface AiBookingAvailabilitySlot {
@@ -226,6 +263,15 @@ export interface AiBookingToolExecutor {
 
   listSubscriptionPlans?(): Promise<AiBookingSubscriptionPlansResult>;
 
+  computeProactiveSlots?(input: {
+    serviceId?: string | undefined;
+    explicitDate?: string | undefined;
+    explicitPeriod?: "MORNING" | "AFTERNOON" | "NIGHT" | undefined;
+    explicitTimeMinutes?: number | undefined;
+    collaboratorId?: string | undefined;
+    now?: Date | undefined;
+  }): Promise<ProactiveSlotsResult>;
+
   checkAvailability(input: {
     serviceId: string;
     date: string; // YYYY-MM-DD
@@ -246,6 +292,10 @@ export interface AiBookingToolExecutor {
       startsAt: string;
       endsAt: string;
     } | undefined;
+    nextAvailableDates?: Array<{
+      date: string;
+      slots: AiBookingAvailabilitySlot[];
+    }> | undefined;
   }>;
 
   listCustomerUpcomingAppointments(): Promise<{
@@ -274,6 +324,7 @@ export interface AiBookingToolExecutor {
   }): Promise<{
     ok: boolean;
     subscriptionId?: string | undefined;
+    canceledPreviousPix?: boolean | undefined;
     payment?: AiBookingPaymentLinkInfo | null | undefined;
     message: string;
     code?: string | undefined;
@@ -309,6 +360,14 @@ export interface AiBookingToolExecutor {
   }): Promise<{
     id: string;
     status: string;
+    depositResolution?: {
+      outcome: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE";
+      chargeId: string | null;
+      amountCents: number;
+      autoRefundHours: number;
+      policyNote: string | null;
+      refundedOnGateway?: boolean;
+    } | null;
   }>;
 
   requestHumanHandoff?(input: {

@@ -224,6 +224,133 @@ export async function findActiveClubSubscriptionByPhone(
   };
 }
 
+export interface LatestClubSubscriptionLookupResult {
+  active: ClubSubscriberSnapshot | null;
+  expired: {
+    subscriptionId: string;
+    planId: string;
+    planName: string;
+    status: string;
+    expiredAt: Date | null;
+  } | null;
+}
+
+// Localiza tanto assinatura ativa quanto eventual assinatura anterior vencida/cancelada
+// para suportar a precedência estrita de segmentação (VIP_SUBSCRIBER > CLUB_EXPIRED).
+export async function findLatestClubSubscriptionByPhone(
+  companyId: string,
+  rawPhone: string,
+  now: Date = new Date(),
+): Promise<LatestClubSubscriptionLookupResult> {
+  const activeCandidate = await findActiveClubSubscriptionByPhone(companyId, rawPhone, now);
+  if (activeCandidate && isActiveClubSubscriber(activeCandidate, now)) {
+    return { active: activeCandidate, expired: null };
+  }
+
+  if (activeCandidate) {
+    return {
+      active: null,
+      expired: {
+        subscriptionId: activeCandidate.subscriptionId,
+        planId: activeCandidate.planId,
+        planName: activeCandidate.planName,
+        status: activeCandidate.status,
+        expiredAt: activeCandidate.currentPeriodEnd,
+      },
+    };
+  }
+
+  const digits = rawPhone.replace(/\D/g, "");
+  if (digits.length < 10) {
+    return { active: null, expired: null };
+  }
+
+  const [canceledOrOld] = await db
+    .select({
+      subscription: ClientSubscriptionTable,
+      plan: SubscriptionPlanTable,
+    })
+    .from(ClientSubscriptionTable)
+    .innerJoin(
+      ClientTable,
+      and(
+        eq(ClientTable.companyId, companyId),
+        eq(ClientTable.id, ClientSubscriptionTable.clientId),
+      ),
+    )
+    .innerJoin(
+      SubscriptionPlanTable,
+      and(
+        eq(SubscriptionPlanTable.companyId, companyId),
+        eq(SubscriptionPlanTable.id, ClientSubscriptionTable.planId),
+      ),
+    )
+    .where(
+      and(
+        eq(ClientSubscriptionTable.companyId, companyId),
+        buildFlexiblePhoneMatch(ClientTable.phone, rawPhone),
+        ne(ClientSubscriptionTable.status, "PENDING_PAYMENT"),
+      ),
+    )
+    .orderBy(
+      buildPhoneMatchPriority(ClientTable.phone, rawPhone),
+      desc(ClientSubscriptionTable.currentPeriodEnd),
+    )
+    .limit(1);
+
+  if (canceledOrOld) {
+    return {
+      active: null,
+      expired: {
+        subscriptionId: canceledOrOld.subscription.id,
+        planId: canceledOrOld.plan.id,
+        planName: canceledOrOld.plan.name,
+        status: canceledOrOld.subscription.status,
+        expiredAt: canceledOrOld.subscription.currentPeriodEnd ?? null,
+      },
+    };
+  }
+
+  const [legacyCanceled] = await db
+    .select({
+      status: ClubSubscriptionTable.status,
+      dueAt: ClubSubscriptionTable.dueAt,
+      planId: SubscriptionPlanTable.id,
+      planName: SubscriptionPlanTable.name,
+    })
+    .from(ClubSubscriptionTable)
+    .innerJoin(
+      SubscriptionPlanTable,
+      and(
+        eq(SubscriptionPlanTable.companyId, ClubSubscriptionTable.companyId),
+        eq(SubscriptionPlanTable.id, ClubSubscriptionTable.planId),
+      ),
+    )
+    .where(
+      and(
+        eq(ClubSubscriptionTable.companyId, companyId),
+        buildFlexiblePhoneMatch(ClubSubscriptionTable.clientPhone, rawPhone),
+      ),
+    )
+    .orderBy(buildPhoneMatchPriority(ClubSubscriptionTable.clientPhone, rawPhone))
+    .limit(1);
+
+  if (!legacyCanceled) {
+    return { active: null, expired: null };
+  }
+
+  return {
+    active: null,
+    expired: {
+      subscriptionId: `legacy:${companyId}:${digits}`,
+      planId: legacyCanceled.planId,
+      planName: legacyCanceled.planName,
+      status: legacyCanceled.status,
+      expiredAt: legacyCanceled.dueAt ?? null,
+    },
+  };
+}
+
 // Helper unificado para avaliar se um agendamento exige sinal anti-no-show considerando
 // a configuração da barbearia e a isenção total para assinantes ativos do Clube VIP.
 export async function evaluateTenantDepositForClient(input: {

@@ -257,7 +257,10 @@ describe("Work Schedules Use Cases (US3)", () => {
     expect(workSchedulesRepo.items).toHaveLength(0);
   });
 
-  it("enforces companyId isolation and rejects COLLABORATOR mutations", async () => {
+  it("enforces companyId isolation and rejects COLLABORATOR mutations for other collaborators", async () => {
+    const otherCollabAId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    collaboratorLookupRepo.items.push({ id: otherCollabAId, companyId: companyA });
+
     await expect(
       upsertUseCase.execute(ownerA, {
         collaboratorId: collabBId,
@@ -269,14 +272,36 @@ describe("Work Schedules Use Cases (US3)", () => {
       WorkScheduleCollaboratorNotFoundError,
     );
 
+    const ownUpsert = await upsertUseCase.execute(collaboratorActorA, {
+      collaboratorId: collabAId,
+      schedules: [{ dayOfWeek: 1, isWorkingDay: false }],
+    });
+    expect(ownUpsert).toHaveLength(1);
+    expect(ownUpsert[0]?.collaboratorId).toBe(collabAId);
+
+    const ownList = await listUseCase.execute(collaboratorActorA, collabAId);
+    expect(ownList).toHaveLength(1);
+    expect(ownList[0]?.collaboratorId).toBe(collabAId);
+
     await expect(
       upsertUseCase.execute(collaboratorActorA, {
-        collaboratorId: collabAId,
+        collaboratorId: otherCollabAId,
         schedules: [{ dayOfWeek: 1, isWorkingDay: false }],
       }),
     ).rejects.toBeInstanceOf(UnauthorizedWorkScheduleActionError);
 
-    await expect(listUseCase.execute(collaboratorActorA, collabAId)).rejects.toBeInstanceOf(
+    await expect(listUseCase.execute(collaboratorActorA, otherCollabAId)).rejects.toBeInstanceOf(
+      UnauthorizedWorkScheduleActionError,
+    );
+
+    await expect(
+      upsertUseCase.execute(collaboratorActorA, {
+        collaboratorId: collabBId,
+        schedules: [{ dayOfWeek: 1, isWorkingDay: false }],
+      }),
+    ).rejects.toBeInstanceOf(UnauthorizedWorkScheduleActionError);
+
+    await expect(listUseCase.execute(collaboratorActorA, collabBId)).rejects.toBeInstanceOf(
       UnauthorizedWorkScheduleActionError,
     );
   });

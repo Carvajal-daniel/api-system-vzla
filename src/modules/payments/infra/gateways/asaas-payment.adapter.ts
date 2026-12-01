@@ -1,7 +1,20 @@
 
 import { z } from "zod";
 import { PaymentError } from "../../domain/payment-policy.js";
-import type { GatewayCustomer, PaymentGatewayPort } from "../../domain/payment-gateway.js";
+import type {
+  CancelChargeResult,
+  CreatePixChargeInput,
+  CreatePixChargeResult,
+  CreateSubscriptionLinkInput,
+  CreateSubscriptionLinkResult,
+  GatewayChargeStatus,
+  GatewayChargeStatusResult,
+  GatewayCustomer,
+  PaymentEnvironment,
+  PaymentGatewayPort,
+  RefundChargeResult,
+  ValidateWebhookSignatureInput,
+} from "../../domain/payment-gateway.js";
 import { matchWebhookToken } from "./sandbox-payment.adapter.js";
 
 const entity = z.object({ id: z.string() });
@@ -220,13 +233,33 @@ export async function createAsaasSubaccount(
 }
 
 export class AsaasPaymentAdapter implements PaymentGatewayPort {
-  constructor(private readonly key: string, private readonly transport = fetch) {}
+  constructor(
+    private readonly key: string,
+    private readonly transport = fetch,
+    private readonly environment?: PaymentEnvironment,
+  ) {}
 
-  private async request(path: string, body?: object, timeout = 15_000) {
-    const base = asaasBaseUrl(this.key);
+  private effectiveBaseUrl(): string {
+    if (this.environment === "PRODUCTION") return "https://api.asaas.com/v3";
+    if (this.environment === "SANDBOX") {
+      return this.key.trim().startsWith("$aact_prod_")
+        ? "https://api.asaas.com/v3"
+        : "https://api-sandbox.asaas.com/v3";
+    }
+    return asaasBaseUrl(this.key);
+  }
+
+  private async request(
+    path: string,
+    body?: object,
+    timeout = 15_000,
+    methodOverride?: "GET" | "POST" | "DELETE",
+  ) {
+    const base = this.effectiveBaseUrl();
+    const method = methodOverride ?? (body ? "POST" : "GET");
     try {
       const response = await this.transport(base + path, {
-        method: body ? "POST" : "GET",
+        method,
         headers: { access_token: this.key, "Content-Type": "application/json", "User-Agent": "Atelier-Agenda/1.0" },
         ...(body ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(timeout),
@@ -316,5 +349,177 @@ export class AsaasPaymentAdapter implements PaymentGatewayPort {
 
   verifyWebhookSignature(received: string | undefined, expected: string) {
     return matchWebhookToken(received, expected);
+  }
+
+  validateWebhookSignature(input: ValidateWebhookSignatureInput): boolean {
+    return matchWebhookToken(input.receivedSignature, input.expectedSecret);
+  }
+
+  async createPixCharge(input: CreatePixChargeInput): Promise<CreatePixChargeResult> {
+    const payment =
+      (await this.existing("/payments", input.txid)) ??
+      entity.parse(
+        await this.request("/payments", {
+          customer: await this.customer(input.customer),
+          billingType: "PIX",
+          value: input.amountCents / 100,
+          dueDate: input.dueDate,
+          externalReference: input.txid,
+          description: input.description,
+        }),
+      );
+    const code = z
+      .object({
+        encodedImage: z.string(),
+        payload: z.string(),
+        expirationDate: z.string(),
+      })
+      .parse(await this.request(`/payments/${encodeURIComponent(payment.id)}/pixQrCode`));
+    const expiration = code.expirationDate.replace(" ", "T");
+    const parsedExp = new Date(expiration.length === 19 ? `${expiration}-03:00` : expiration);
+    return {
+      txid: input.txid,
+      externalId: payment.id,
+      method: "PIX_DYNAMIC",
+      pixQrCodeBase64: code.encodedImage,
+      pixCopyPaste: code.payload,
+      expiresAt: Number.isFinite(parsedExp.getTime()) ? parsedExp : input.expiresAt,
+    };
+  }
+
+  async createSubscriptionLink(
+    input: CreateSubscriptionLinkInput,
+  ): Promise<CreateSubscriptionLinkResult> {
+    const subSchema = z.object({
+      id: z.string(),
+      invoiceUrl: z.string().url().nullish(),
+    });
+    const existingSub = await this.existing("/subscriptions", input.reference);
+    const createdSub = existingSub
+      ? subSchema.parse(existingSub)
+      : subSchema.parse(
+          await this.request(
+            "/subscriptions",
+            {
+              customer: await this.customer(input.customer),
+              billingType: "CREDIT_CARD",
+              value: input.amountCents / 100,
+              cycle: "MONTHLY",
+              nextDueDate: input.firstDueDate,
+              externalReference: input.reference,
+              description: input.description,
+            },
+            65_000,
+          ),
+        );
+
+    if (createdSub.invoiceUrl) {
+      return {
+        externalSubscriptionId: createdSub.id,
+        checkoutUrl: createdSub.invoiceUrl,
+      };
+    }
+
+    const payments = z
+      .object({
+        data: z.array(
+          z.object({
+            id: z.string(),
+            invoiceUrl: z.string().url().nullish(),
+          }),
+        ),
+      })
+      .parse(
+        await this.request(`/subscriptions/${encodeURIComponent(createdSub.id)}/payments`),
+      );
+    const firstInvoiceUrl = payments.data.find((p) => p.invoiceUrl)?.invoiceUrl;
+    if (!firstInvoiceUrl) {
+      throw new PaymentError(
+        "O Asaas não retornou a URL de pagamento da assinatura.",
+        "BAD_GATEWAY",
+        "ASAAS_CHECKOUT_URL_UNAVAILABLE",
+      );
+    }
+    return {
+      externalSubscriptionId: createdSub.id,
+      checkoutUrl: firstInvoiceUrl,
+    };
+  }
+
+  async getChargeStatus(externalId: string): Promise<GatewayChargeStatusResult> {
+    const raw = z
+      .object({
+        id: z.string(),
+        status: z.string(),
+        value: z.number().nonnegative(),
+        billingType: z.string().nullish(),
+        subscription: z.string().nullish(),
+        externalReference: z.string().nullish(),
+        confirmedDate: z.string().nullish(),
+        paymentDate: z.string().nullish(),
+      })
+      .parse(await this.request(`/payments/${encodeURIComponent(externalId)}`));
+
+    const upper = raw.status.toUpperCase();
+    let status: GatewayChargeStatus = "PENDING";
+    if (["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(upper)) {
+      status = "PAID";
+    } else if (["REFUNDED", "REFUND_REQUESTED", "CHARGEBACK_REQUESTED"].includes(upper)) {
+      status = "REFUNDED";
+    } else if (["OVERDUE", "EXPIRED"].includes(upper)) {
+      status = "EXPIRED";
+    } else if (["DELETED", "CANCELED"].includes(upper)) {
+      status = "CANCELED";
+    }
+
+    const dateStr = raw.confirmedDate ?? raw.paymentDate;
+    let paidAt: Date | null = null;
+    if (dateStr) {
+      const normalized = dateStr.length === 10 ? `${dateStr}T12:00:00Z` : dateStr.replace(" ", "T");
+      const parsed = new Date(normalized);
+      if (Number.isFinite(parsed.getTime())) paidAt = parsed;
+    }
+
+    return {
+      externalId: raw.id,
+      status,
+      amountCents: Math.round(raw.value * 100),
+      paidAt,
+      method: raw.billingType === "CREDIT_CARD" ? "CREDIT_CARD" : "PIX",
+      externalSubscriptionId: raw.subscription ?? undefined,
+      reference: raw.externalReference ?? undefined,
+    };
+  }
+
+  async cancelCharge(externalId: string): Promise<CancelChargeResult> {
+    const res = z
+      .object({ id: z.string().optional(), deleted: z.boolean().optional() })
+      .parse(
+        await this.request(`/payments/${encodeURIComponent(externalId)}`, undefined, 15_000, "DELETE"),
+      );
+    return {
+      externalId: res.id ?? externalId,
+      canceled: res.deleted !== false,
+    };
+  }
+
+  async refundCharge(
+    externalId: string,
+    amountCents?: number,
+  ): Promise<RefundChargeResult> {
+    const body =
+      typeof amountCents === "number" && amountCents > 0
+        ? { value: amountCents / 100, description: "Estorno automático de sinal após expiração." }
+        : { description: "Estorno automático de sinal após expiração." };
+    const res = z
+      .object({ id: z.string().optional(), status: z.string().optional() })
+      .parse(
+        await this.request(`/payments/${encodeURIComponent(externalId)}/refund`, body, 15_000, "POST"),
+      );
+    return {
+      externalId,
+      refunded: true,
+      refundId: res.id,
+    };
   }
 }

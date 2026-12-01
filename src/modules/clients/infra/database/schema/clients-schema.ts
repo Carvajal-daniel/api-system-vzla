@@ -28,6 +28,7 @@ export const ClientTable = pgTable(
     tags: jsonb("tags").$type<string[]>().default([]).notNull(),
     notes: text("notes"),
     lastVisitAt: timestamp("last_visit_at", { withTimezone: true }),
+    lastClubInviteAt: timestamp("last_club_invite_at", { withTimezone: true }),
     totalSpentCents: bigint("total_spent_cents", { mode: "number" })
       .default(0)
       .notNull(),

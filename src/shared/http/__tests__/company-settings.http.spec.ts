@@ -82,6 +82,7 @@ describe("company regional settings", () => {
     const documents = { countryCode: "VE", personalDoc: "V-12.345.678", businessDoc: "J-12345678-9" };
     query.mockImplementation(async ({ text }: { text: string }) => {
       if (text.startsWith('select "id"')) return { rows: [[companyId]] };
+      if (text.startsWith('select "slug"')) return { rows: [["barberia-altamira", null, true]] };
       if (text.startsWith('select "preferences"')) return { rows: [[{ address, description, documents, countryCode: "VE" }]] };
       if (text.startsWith('select count(')) return { rows: [["0", null]] };
       throw new Error("Unexpected company settings query");

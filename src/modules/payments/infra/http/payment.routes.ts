@@ -2,13 +2,19 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { authenticate, authorizeRoles } from "../../../../shared/http/auth/authenticate.js";
-import { chargeReferences, paymentProviders, subscriptionMethods, subscriptionStatuses } from "../../domain/payment-gateway.js";
+import { chargeReferences, paymentEnvironments, paymentProviders, subscriptionMethods, subscriptionStatuses } from "../../domain/payment-gateway.js";
 import { PaymentError } from "../../domain/payment-policy.js";
+import {
+  ProcessPaymentWebhookUseCase,
+  type PaymentWebhookSettlementRepositoryPort,
+} from "../../application/use-cases/process-payment-webhook.use-case.js";
+import { SimulatePaymentApprovalUseCase } from "../../application/use-cases/simulate-payment-approval.use-case.js";
 import { EvolutionWhatsAppAdapter } from "../../../whatsapp/infra/adapters/whatsapp/evolution-whatsapp.adapter.js";
 import { DrizzleTenantWhatsAppChannelsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
 import { DrizzleWhatsAppConversationsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
 import { DrizzleWhatsAppMessagesRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
 import { WhatsAppClubWelcomeAdapter } from "../../../whatsapp/infra/notifications/whatsapp-club-welcome.adapter.js";
+import { DrizzlePaymentWebhookRepository } from "../database/drizzle-payment-webhook.repository.js";
 import { PaymentsRepository } from "../database/payments.repository.js";
 
 const cents = z.number().int().positive().max(2147483647);
@@ -89,7 +95,13 @@ function frontendSettingsPaymentRedirect(params: Record<string, string>) {
   return `${base}/owner/settings?${query.toString()}`;
 }
 
-export async function paymentRoutes(app: FastifyInstance, options?: { repository?: PaymentsRepository }) {
+export async function paymentRoutes(
+  app: FastifyInstance,
+  options?: {
+    repository?: PaymentsRepository;
+    webhookRepository?: PaymentWebhookSettlementRepositoryPort;
+  },
+) {
   const clubWelcomeAdapter = options?.repository
     ? undefined
     : new WhatsAppClubWelcomeAdapter(
@@ -98,6 +110,19 @@ export async function paymentRoutes(app: FastifyInstance, options?: { repository
         new DrizzleWhatsAppMessagesRepository(),
       );
   const repository = options?.repository ?? new PaymentsRepository(fetch, clubWelcomeAdapter);
+  const drizzleWebhookRepo = options?.webhookRepository ? null : new DrizzlePaymentWebhookRepository();
+  const webhookRepo: PaymentWebhookSettlementRepositoryPort =
+    options?.webhookRepository ?? drizzleWebhookRepo!;
+  const processPaymentWebhookUseCase = new ProcessPaymentWebhookUseCase(webhookRepo);
+  const simulateApprovalUseCase = new SimulatePaymentApprovalUseCase(
+    webhookRepo,
+    processPaymentWebhookUseCase,
+    drizzleWebhookRepo
+      ? (_companyId, externalId, amountCents) => {
+          drizzleWebhookRepo.getSandboxAdapter().markPaidForSimulation(externalId, amountCents);
+        }
+      : undefined,
+  );
   const owner = { preHandler: [authenticate, authorizeRoles("OWNER")] };
   const auth = { preHandler: [authenticate] };
 
@@ -125,6 +150,9 @@ export async function paymentRoutes(app: FastifyInstance, options?: { repository
   app.get("/payments/config", owner, async (request) => repository.getConfig(request.actor!.companyId));
   app.put("/payments/config", owner, async (request) => repository.configure(request.actor!.companyId, z.object({
     paymentProvider: z.enum(paymentProviders),
+    environment: z.enum(paymentEnvironments).optional(),
+    enablePixDeposit: z.boolean().optional(),
+    enableClubCheckout: z.boolean().optional(),
     providerApiKey: z.string().trim().min(12).max(1000).optional(),
     webhookToken: z.string().trim().min(32).max(256).optional(),
     staticPixKey: z.string().trim().regex(/^[!-~]{1,77}$/).nullable().optional(),
@@ -342,6 +370,44 @@ export async function paymentRoutes(app: FastifyInstance, options?: { repository
       repository.simulate(request.actor!.companyId, id.parse(request.params).id));
   }
 
+  // Simulador Sandbox unificado (Seção 6): restrito à empresa dona e bloqueado com 403 em PRODUCTION.
+  app.post(
+    "/payments/:chargeId/simulate-approval",
+    {
+      ...owner,
+      schema: {
+        tags: ["Payments"],
+        summary: "Simulate payment approval for a charge (SANDBOX environment only)",
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: "object",
+          required: ["chargeId"],
+          properties: { chargeId: { type: "string", format: "uuid" } },
+        },
+        response: {
+          200: {
+            type: "object",
+            properties: {
+              processed: { type: "boolean" },
+              idempotent: { type: "boolean" },
+              outcome: { type: "string" },
+              chargeId: { type: ["string", "null"] },
+            },
+          },
+          403: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } },
+          404: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } },
+        },
+      },
+    },
+    async (request) => {
+      const { chargeId } = z.object({ chargeId: z.uuid() }).parse(request.params);
+      return simulateApprovalUseCase.execute({
+        companyId: request.actor!.companyId,
+        chargeId,
+      });
+    },
+  );
+
   const handleAsaasWebhook = async (request: { body: unknown; headers: Record<string, unknown> }) => {
     const envelope = webhookEnvelope.parse(request.body);
     if (envelope.event !== "PAYMENT_RECEIVED" && envelope.event !== "PAYMENT_CONFIRMED") return { processed: false };
@@ -350,6 +416,17 @@ export async function paymentRoutes(app: FastifyInstance, options?: { repository
     const payment = asaasPayment.safeParse(envelope.payment);
     if (!payment.success) return { processed: false };
     const data = payment.data;
+
+    if (options?.webhookRepository) {
+      return processPaymentWebhookUseCase.execute({
+        provider: "ASAAS",
+        eventId: envelope.id,
+        externalId: data.id,
+        reference: data.externalReference ?? undefined,
+        receivedSignature: token,
+      });
+    }
+
     return repository.settleAsaas({
       eventId: envelope.id, externalId: data.id, externalSubscriptionId: data.subscription ?? undefined,
       staticQrCodeId: data.pixQrCodeId ?? undefined, reference: data.externalReference ?? undefined,
@@ -363,7 +440,26 @@ export async function paymentRoutes(app: FastifyInstance, options?: { repository
 
   app.post("/webhooks/payments/:provider", async (request) => {
     const { provider } = z.object({ provider: z.string().toUpperCase() }).parse(request.params);
-    if (provider === "MERCADO-PAGO") {
+    if (provider === "SANDBOX") {
+      const body = z
+        .object({
+          eventId: z.string().min(1).max(160),
+          externalId: z.string().min(1).max(160),
+          companyId: z.uuid().optional(),
+          reference: z.string().optional(),
+        })
+        .parse(request.body);
+      const token = request.headers["x-webhook-token"];
+      return processPaymentWebhookUseCase.execute({
+        provider: "SANDBOX",
+        eventId: body.eventId,
+        externalId: body.externalId,
+        companyId: body.companyId,
+        reference: body.reference,
+        receivedSignature: typeof token === "string" ? token : undefined,
+      });
+    }
+    if (provider === "MERCADO-PAGO" || provider === "MERCADO_PAGO") {
       const { type, data } = mercadoPagoNotification.parse(request.body);
       if (type !== "payment" && type !== "subscription_authorized_payment") return { processed: false };
       const { "data.id": resourceId, companyId } = mercadoPagoQuery.parse(request.query);
@@ -372,6 +468,16 @@ export async function paymentRoutes(app: FastifyInstance, options?: { repository
       if (typeof requestId !== "string" || !requestId || typeof signature !== "string" ||
         (data && data.id.toLowerCase() !== resourceId.toLowerCase())) {
         throw new PaymentError("Assinatura de webhook inválida.", "FORBIDDEN", "PAYMENT_WEBHOOK_INVALID_SIGNATURE");
+      }
+      if (options?.webhookRepository) {
+        return processPaymentWebhookUseCase.execute({
+          provider: "MERCADO_PAGO",
+          eventId: `mercado-pago:${resourceId}`,
+          externalId: resourceId,
+          companyId,
+          receivedSignature: signature,
+          requestId,
+        });
       }
       return repository.settleMercadoPago(type, { resourceId, requestId, signature }, companyId);
     }

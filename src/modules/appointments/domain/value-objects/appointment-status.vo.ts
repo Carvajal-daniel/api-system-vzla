@@ -5,6 +5,7 @@ import {
 
 export const APPOINTMENT_STATUSES = [
   "PENDING",
+  "PENDING_PAYMENT",
   "CONFIRMED",
   "COMPLETED",
   "CANCELED",
@@ -13,7 +14,7 @@ export const APPOINTMENT_STATUSES = [
 
 export type AppointmentStatusValue = (typeof APPOINTMENT_STATUSES)[number];
 
-export type InitialAppointmentStatusValue = "PENDING" | "CONFIRMED";
+export type InitialAppointmentStatusValue = "PENDING" | "PENDING_PAYMENT" | "CONFIRMED";
 
 // Matriz explícita de transições permitidas no ciclo de vida do agendamento.
 const ALLOWED_TRANSITIONS: Record<
@@ -21,6 +22,7 @@ const ALLOWED_TRANSITIONS: Record<
   readonly AppointmentStatusValue[]
 > = {
   PENDING: ["CONFIRMED", "CANCELED"],
+  PENDING_PAYMENT: ["CONFIRMED", "CANCELED"],
   CONFIRMED: ["COMPLETED", "CANCELED", "NO_SHOW"],
   COMPLETED: [],
   CANCELED: [],
@@ -50,13 +52,21 @@ export class AppointmentStatus {
     return new AppointmentStatus(target);
   }
 
-  // Apenas agendamentos PENDING e CONFIRMED ocupam a agenda; CANCELED e NO_SHOW liberam o horário.
+  // Agendamentos PENDING, PENDING_PAYMENT e CONFIRMED ocupam a agenda; CANCELED e NO_SHOW liberam o horário.
   blocksAvailability(): boolean {
-    return this.value === "PENDING" || this.value === "CONFIRMED";
+    return (
+      this.value === "PENDING" ||
+      this.value === "PENDING_PAYMENT" ||
+      this.value === "CONFIRMED"
+    );
   }
 
   isReschedulable(): boolean {
-    return this.value === "PENDING" || this.value === "CONFIRMED";
+    return (
+      this.value === "PENDING" ||
+      this.value === "PENDING_PAYMENT" ||
+      this.value === "CONFIRMED"
+    );
   }
 
   isTerminal(): boolean {

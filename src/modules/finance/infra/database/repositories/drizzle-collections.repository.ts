@@ -27,6 +27,7 @@ const appointmentProjection = {
   collaboratorId: AppointmentTable.collaboratorId,
   clientName: AppointmentTable.clientName,
   serviceName: AppointmentTable.serviceNameSnapshot,
+  usesClubBenefit: AppointmentTable.usesClubBenefit,
   price: AppointmentTable.servicePriceInCentsSnapshot,
   rate: AppointmentTable.commissionPercentageSnapshot,
   historyDate: sql<string>`to_char(coalesce(${AppointmentTable.completedAt}, ${AppointmentTable.startsAt}) at time zone ${CompanyTable.timezone}, 'YYYY-MM-DD')`,
@@ -48,16 +49,18 @@ function getAppointments(query: Query, companyId: string, appointmentIds: string
 
 function toReceivable(row: Awaited<ReturnType<typeof getAppointments>>[number]): Receivable {
   const historical = row.status === "COMPLETED" && row.historyDate < row.openedOn;
+  const effectivePrice = row.usesClubBenefit ? 0 : row.price;
   return {
     appointmentId: row.id,
     status: row.status as AppointmentStatusValue,
     clientName: row.clientName,
     serviceName: row.serviceName,
     currency: row.document?.currency ?? row.currency,
-    netInCents: row.document?.netInCents ?? row.price,
+    netInCents: row.usesClubBenefit ? 0 : (row.document?.netInCents ?? effectivePrice),
     historical,
     generatedCommissionInCents: row.status === "COMPLETED"
-      ? row.document?.generatedCommissionInCents ?? Math.round(row.price * row.rate / 100) : null,
+      ? (row.usesClubBenefit ? 0 : row.document?.generatedCommissionInCents ?? Math.round(effectivePrice * row.rate / 100))
+      : null,
     commissionPaidAt: row.document?.commissionPaidAt ?? null,
   };
 }

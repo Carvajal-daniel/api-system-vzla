@@ -102,6 +102,11 @@ export class AvailabilityCalculator {
   static calculateSlotsForCollaborator(input: CalculateCollaboratorSlotsInput): CalculatedAvailabilitySlot[] {
     const timezone = assertValidIanaTimeZone(input.timezone);
     const { year, month, day } = parseLocalDateString(input.date);
+    const targetDayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    // Garante estritamente que o profissional possui expediente ativo para aquele dia da semana.
+    if (!input.workSchedule || input.workSchedule.dayOfWeek !== targetDayOfWeek || !input.workSchedule.isWorkingDay) {
+      return [];
+    }
     const bounds = workingBounds(input.workSchedule, input.companyOperatingHours);
     if (!bounds.length) return [];
 

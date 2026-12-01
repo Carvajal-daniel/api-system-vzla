@@ -102,9 +102,13 @@ export class GetAvailabilityUseCase {
       const blockRanges = blocks.map((block) => block.toTimeRange());
       const appointmentRanges = appointments.filter((row) => row.id !== existing?.id).map((row) => row.toTimeRange());
       for (const day of open) {
+        const daySchedule = scheduleByDay.get(day.dayOfWeek) ?? null;
+        if (!daySchedule || !daySchedule.isWorkingDay || daySchedule.dayOfWeek !== day.dayOfWeek) {
+          continue;
+        }
         const slots = AvailabilityCalculator.calculateSlotsForCollaborator({
           date: day.date, timezone, serviceDurationMinutes: duration, now, step,
-          collaborator: { id, name: person.collaboratorName }, workSchedule: scheduleByDay.get(day.dayOfWeek) ?? null,
+          collaborator: { id, name: person.collaboratorName }, workSchedule: daySchedule,
           companyOperatingHours: day.hours || null, blocks: blockRanges, activeAppointments: appointmentRanges,
         });
         byDate.get(day.date)!.slots.push(...slots.map((slot) => ({

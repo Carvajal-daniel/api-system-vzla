@@ -18,6 +18,15 @@ export type SchedulingActorSource =
   | "PUBLIC"
   | "WHATSAPP_AI";
 
+export interface AppointmentDepositResolutionDTO {
+  outcome: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE";
+  chargeId: string | null;
+  amountCents: number;
+  autoRefundHours: number;
+  policyNote: string | null;
+  refundedOnGateway?: boolean;
+}
+
 export interface AppointmentOutputDTO {
   id: string;
   companyId: string;
@@ -41,6 +50,7 @@ export interface AppointmentOutputDTO {
   replacedAppointment?: ReplacedAppointmentSummary | null;
   coverageStatus?: ClubCoverageStatus | undefined;
   coverageNotice?: string | null | undefined;
+  depositResolution?: AppointmentDepositResolutionDTO | null | undefined;
 }
 
 export interface CreatePublicAppointmentInputDTO {
@@ -71,6 +81,9 @@ export interface CreateInternalAppointmentInputDTO {
   isGuest?: boolean | undefined;
   payFullPrice?: boolean | undefined;
   initialStatus?: InitialAppointmentStatusValue | undefined;
+  holdExpiresAt?: Date | null | undefined;
+  replacesAppointmentId?: string | null | undefined;
+  depositPaidCents?: number | undefined;
   now?: Date | undefined;
   actorSource?: SchedulingActorSource | undefined;
 }
@@ -144,6 +157,7 @@ export function toAppointmentOutputDTO(
   appointment: Appointment,
   replacedAppointment?: ReplacedAppointmentSummary | null,
   coverage?: ClubCoverageEvaluation | null,
+  depositResolution?: AppointmentDepositResolutionDTO | null,
 ): AppointmentOutputDTO {
   return {
     id: appointment.id,
@@ -167,5 +181,6 @@ export function toAppointmentOutputDTO(
     updatedAt: appointment.updatedAt.toISOString(),
     ...(replacedAppointment !== undefined ? { replacedAppointment } : {}),
     ...(coverage ? { coverageStatus: coverage.status, coverageNotice: coverage.notice } : {}),
+    ...(depositResolution !== undefined ? { depositResolution } : {}),
   };
 }
