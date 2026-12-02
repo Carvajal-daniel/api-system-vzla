@@ -67,6 +67,8 @@ export interface CanonicalTemplateVars {
   dataVigencia?: string | null | undefined;
   horaLimite?: string | null | undefined;
   linkCartao?: string | null | undefined;
+  vipServicesMenu?: string | null | undefined;
+  vagasResumo?: string | null | undefined;
   // Flags condicionais para blocos [...]
   showDepositNotice?: boolean | undefined;
   showHabitualPeriodLine?: boolean | undefined;
@@ -103,7 +105,11 @@ export function resolveContextualGreeting(
   return "Boa noite";
 }
 
-const NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣"] as const;
+const NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣"] as const;
+
+export function formatNumericIcon(index: number): string {
+  return NUMBER_EMOJIS[index] ?? `${index + 1}️⃣`;
+}
 
 function addDaysLocal(dateStr: string, offset: number): string {
   const [y, m, d] = dateStr.split("-").map(Number);
@@ -153,7 +159,7 @@ export function formatSlotOptions(
           ? ` (${formatLocalDayLabel(slot.localDate, now, timezone)})`
           : "";
       const proSuffix = distinctPros.size > 1 ? ` (com ${slot.collaboratorName})` : "";
-      return `${index + 1} - ${slot.localTime}${daySuffix}${proSuffix}`;
+      return `${formatNumericIcon(index)} *${slot.localTime}*${daySuffix}${proSuffix}`;
     })
     .join("\n");
 }
@@ -306,20 +312,40 @@ export function renderCanonicalTemplate(
     case "VIP_SLOTS": {
       const habitPrefix =
         vars.showHabitualPeriodLine && vars.periodoHabitual
-          ? `Como você costuma agendar no período da *${vars.periodoHabitual}*, separei estas opções. `
+          ? `Como você costuma agendar no período da *${vars.periodoHabitual}*, já deixei tudo pronto para você. `
           : "";
       const outOfPlanLine =
         vars.showOutOfPlanNotice && vars.valor
           ? `Este serviço ou dia está fora da cobertura do plano: valor avulso de *${vars.valor}*, sem sinal.`
           : null;
+      const planLabel = vars.planoNome?.trim() || "Clube VIP";
+      if (vars.vipServicesMenu) {
+        const todayTimesLine = vars.vagasResumo
+          ? `Horários livres *${(vars.dia ?? "hoje").toLowerCase()}* para *${vars.servico ?? "seu atendimento"}* com *${vars.profissional ?? "nossa equipe"}*: ${vars.vagasResumo}.`
+          : null;
+        raw = [
+          `${header} Que alegria te receber na *${casa}*! Seu *${planLabel}* está ativo 👑`,
+          "",
+          `${habitPrefix}Seu plano cobre estes serviços e combos sem custo adicional e sem sinal — qual você gostaria de fazer hoje?`,
+          vars.vipServicesMenu,
+          ...(todayTimesLine ? ["", todayTimesLine] : []),
+          ...(outOfPlanLine ? [outOfPlanLine] : []),
+          "",
+          "É só responder com o *número do serviço* que eu já separo os horários, ou mandar direto o *horário* desejado!",
+          portal ? `Agenda online: ${portal}` : "",
+        ]
+          .filter((line, idx, arr) => !(line === "" && idx === arr.length - 1))
+          .join("\n");
+        break;
+      }
       raw = [
-        `${header} Seu *Clube VIP* está ativo 👑`,
+        `${header} Que alegria te receber na *${casa}*! Seu *${planLabel}* está ativo 👑`,
         "",
-        `${habitPrefix}*${vars.servico ?? "Atendimento"}* com *${vars.profissional ?? "nossa equipe"}*, hoje:`,
+        `${habitPrefix}Separei estas opções de *${vars.servico ?? "Atendimento"}* com *${vars.profissional ?? "nossa equipe"}* para *${(vars.dia ?? "hoje").toLowerCase()}*:`,
         vars.vagas ?? "",
         ...(outOfPlanLine ? [outOfPlanLine] : []),
         "",
-        "Basta responder com o *número da opção* para confirmar hoje, ou me dizer se *prefere amanhã*.",
+        "Responda com o *número da opção* (ou o horário direto) para confirmar agora, ou me avise se *prefere outro dia ou serviço do seu plano*.",
         portal ? `Agenda online: ${portal}` : "",
       ]
         .filter((line, idx, arr) => !(line === "" && idx === arr.length - 1))
@@ -337,9 +363,9 @@ export function renderCanonicalTemplate(
         ...(habitualLine ? ["", habitualLine] : []),
         "",
         "Como você prefere continuar hoje? _(responda com o *número* da opção)_:",
-        "1 - Agendar horário hoje",
-        "2 - Assinar o Clube VIP (economize e não pague sinal)",
-        "3 - Ver outros serviços/horários",
+        "1️⃣ *Agendar horário hoje*",
+        "2️⃣ *Assinar o Clube VIP* (economize e não pague sinal)",
+        "3️⃣ *Ver outros serviços/horários*",
         "",
         '💬 Dica: você também pode responder *"quero assinar o clube"* ou me dizer direto o dia e horário.',
         portal ? `Agenda online: ${portal}` : "",

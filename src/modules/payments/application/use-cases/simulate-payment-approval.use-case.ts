@@ -14,6 +14,7 @@ export class SimulatePaymentApprovalUseCase {
     private readonly settlementRepository: PaymentWebhookSettlementRepositoryPort,
     private readonly processWebhookUseCase: ProcessPaymentWebhookUseCase,
     private readonly onBeforeSimulate?: (companyId: string, externalId: string, amountCents: number) => void,
+    private readonly onAfterSimulated?: () => Promise<unknown>,
   ) {}
 
   async execute(input: {
@@ -44,7 +45,7 @@ export class SimulatePaymentApprovalUseCase {
       target.expectedAmountCents,
     );
 
-    return this.processWebhookUseCase.execute({
+    const result = await this.processWebhookUseCase.execute({
       provider: target.provider,
       eventId: `sandbox-sim:${target.chargeId ?? target.externalId}`,
       externalId: target.externalId,
@@ -52,5 +53,11 @@ export class SimulatePaymentApprovalUseCase {
       trustedSimulation: true,
       now: input.now,
     });
+
+    if (result.processed && this.onAfterSimulated) {
+      await this.onAfterSimulated().catch(() => undefined);
+    }
+
+    return result;
   }
 }

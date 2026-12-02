@@ -84,6 +84,7 @@ export class SendOwnerWhatsAppMessageUseCase {
         conversationId: conversation.id,
         sentAt,
         assignedMode: "HUMAN",
+        humanIntervened: true,
         status: "WAITING_CLIENT",
       })) ?? conversation;
 

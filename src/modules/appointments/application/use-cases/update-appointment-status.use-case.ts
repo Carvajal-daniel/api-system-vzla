@@ -36,6 +36,8 @@ export interface OnAppointmentCompletedSurveyHook {
     clientName: string;
     serviceName: string;
     completedAt?: Date | undefined;
+    appointmentEndsAt?: Date | undefined;
+    appointmentStatus?: string | undefined;
   }): Promise<unknown>;
 }
 
@@ -159,6 +161,8 @@ export class UpdateAppointmentStatusUseCase {
           clientName: appointment.clientName,
           serviceName: appointment.serviceNameSnapshot,
           completedAt: now,
+          appointmentEndsAt: appointment.endsAt,
+          appointmentStatus: appointment.status,
         });
       } catch {
         // Isola falhas no enfileiramento da pesquisa para não reverter a conclusão.

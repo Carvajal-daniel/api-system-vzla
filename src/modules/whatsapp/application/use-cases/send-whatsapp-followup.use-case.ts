@@ -80,6 +80,7 @@ export class SendWhatsAppFollowupUseCase {
         conversationId: conversation.id,
         sentAt,
         assignedMode: "HUMAN",
+        humanIntervened: true,
         status:
           conversation.status === "CONVERTED" ? "CONVERTED" : "WAITING_CLIENT",
       })) ?? conversation;

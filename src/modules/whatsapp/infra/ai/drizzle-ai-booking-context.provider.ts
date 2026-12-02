@@ -31,6 +31,9 @@ import {
   PaymentChargeTable,
 } from "../../../payments/infra/database/schema/payments-schema.js";
 import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
+import { ProcessPaymentWebhookUseCase } from "../../../payments/application/use-cases/process-payment-webhook.use-case.js";
+import { DrizzlePaymentWebhookRepository } from "../../../payments/infra/database/drizzle-payment-webhook.repository.js";
+import { flushWhatsAppOutboxNow } from "../scheduler/whatsapp-outbox-scheduler.js";
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
@@ -487,6 +490,7 @@ export class DrizzleAiBookingContextProvider
     timezone: string;
     now: Date;
     servicesById: ReadonlyMap<string, string>;
+    catalogServices?: readonly AiBookingServiceSummary[];
     activeCollaboratorIds: ReadonlySet<string>;
     activeServiceIds: ReadonlySet<string>;
   }): Promise<AiBookingCustomerContext> {
@@ -891,6 +895,9 @@ export class DrizzleAiBookingContextProvider
               includedServiceNames: clubSubscription.includedServiceIds
                 .map((id) => params.servicesById.get(id))
                 .filter((name): name is string => Boolean(name)),
+              clubPlanServices: (params.catalogServices ?? []).filter((service) =>
+                clubSubscription.includedServiceIds.includes(service.id),
+              ),
               allowedDaysOfWeek: clubSubscription.allowedDaysOfWeek,
               maxMonthlyUses: clubSubscription.maxMonthlyUses,
               remainingUses,
@@ -1112,6 +1119,7 @@ export class DrizzleAiBookingContextProvider
       timezone: companyRow.timezone,
       now,
       servicesById,
+      catalogServices: catalog.services,
       activeCollaboratorIds,
       activeServiceIds,
     });
@@ -1234,11 +1242,30 @@ export class DrizzleAiBookingContextProvider
         now: overrideNow,
       }) => {
         const refNow = overrideNow ?? new Date();
+        const vipCoveredServices =
+          customerContext.isSubscriber && customerContext.subscription
+            ? (customerContext.subscription.clubPlanServices?.length
+                ? customerContext.subscription.clubPlanServices
+                : catalog.services.filter((s) =>
+                    customerContext.subscription!.includedServiceIds.includes(s.id),
+                  ))
+            : [];
+        const preferredHabitService = customerContext.habit?.preferredServiceId
+          ? catalog.services.find((s) => s.id === customerContext.habit?.preferredServiceId)
+          : undefined;
+        const vipPreferredService =
+          vipCoveredServices.length > 0
+            ? (preferredHabitService &&
+              vipCoveredServices.some((s) => s.id === preferredHabitService.id)
+                ? preferredHabitService
+                : vipCoveredServices.find(
+                    (s) => s.category === "Combos" || s.name.includes("+") || /\bcombo\b/i.test(s.name),
+                  ) ?? vipCoveredServices[0])
+            : undefined;
         const chosenService =
           (serviceId ? catalog.services.find((s) => s.id === serviceId) : undefined) ??
-          (customerContext.habit?.preferredServiceId
-            ? catalog.services.find((s) => s.id === customerContext.habit?.preferredServiceId)
-            : undefined) ??
+          vipPreferredService ??
+          preferredHabitService ??
           catalog.services.find((s) => !isSubscriptionPlanService(s)) ??
           catalog.services[0];
 
@@ -2076,6 +2103,42 @@ export class DrizzleAiBookingContextProvider
 
       checkPaymentStatus: async ({ paymentId }) => {
         const result = await this.paymentsRepository.status(companyId, paymentId);
+        if (result.status === "PENDING") {
+          try {
+            const webhookRepo = new DrizzlePaymentWebhookRepository();
+            const target = await webhookRepo.resolveTargetByChargeId({
+              companyId,
+              chargeId: paymentId,
+            });
+            if (target && !target.alreadyConfirmed) {
+              const gateway = await webhookRepo.resolveGateway(target.companyId, target.provider);
+              if (gateway) {
+                const liveStatus = await gateway.getChargeStatus(target.externalId);
+                if (liveStatus.status === "PAID") {
+                  const settleUseCase = new ProcessPaymentWebhookUseCase(
+                    webhookRepo,
+                    () => flushWhatsAppOutboxNow(20),
+                  );
+                  await settleUseCase.execute({
+                    provider: target.provider,
+                    eventId: `active-check:${paymentId}`,
+                    externalId: target.externalId,
+                    companyId: target.companyId,
+                    trustedSimulation: true,
+                  });
+                  return {
+                    paymentId: result.id,
+                    status: "CONFIRMED",
+                    paidAt: (liveStatus.paidAt ?? new Date()).toISOString(),
+                    expiresAt: result.expiresAt ? result.expiresAt.toISOString() : null,
+                  };
+                }
+              }
+            }
+          } catch {
+            // Falha temporária ao consultar gateway mantém o retorno seguro do status local.
+          }
+        }
         return {
           paymentId: result.id,
           status: result.status,

@@ -685,11 +685,11 @@ describe("Stage 2 — Block 1: Enriched Context, 10-message Sliding Window & Gem
       "Vi no seu histórico que você costuma fazer *Corte + Barba* com o *Nicolas* (geralmente às terças-feiras).",
     );
     expect(recurringPrompt).toContain("PRIORIDADE DO BARBEIRO HABITUAL (*Nicolas*, id: c1)");
-    expect(recurringPrompt).toContain("1 - Agendar horário hoje");
+    expect(recurringPrompt).toContain("1️⃣ *Agendar horário hoje*");
     expect(recurringPrompt).toContain(
-      "2 - Assinar o Clube VIP (economize e não pague sinal)",
+      "2️⃣ *Assinar o Clube VIP* (economize e não pague sinal)",
     );
-    expect(recurringPrompt).toContain("3 - Ver outros serviços/horários");
+    expect(recurringPrompt).toContain("3️⃣ *Ver outros serviços/horários*");
 
     // Rede de segurança do formatador remove emojis de calendário e converte **Markdown**.
     expect(

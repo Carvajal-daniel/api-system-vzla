@@ -634,9 +634,9 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
     });
     expect(returningOut.replyText).toContain("Bom dia, Carvajal! Tudo bem?");
     expect(returningOut.replyText).not.toContain("já está preenchido");
-    expect(returningOut.replyText).toContain("1 - Agendar horário hoje");
-    expect(returningOut.replyText).toContain("2 - Assinar o Clube VIP (economize e não pague sinal)");
-    expect(returningOut.replyText).toContain("3 - Ver outros serviços/horários");
+    expect(returningOut.replyText).toContain("1️⃣ *Agendar horário hoje*");
+    expect(returningOut.replyText).toContain("2️⃣ *Assinar o Clube VIP* (economize e não pague sinal)");
+    expect(returningOut.replyText).toContain("3️⃣ *Ver outros serviços/horários*");
     expect(returningOut.updatedConversation.pendingQuestion).toBe("MENU");
 
     const returningStep2 = await service.handleTurn({
@@ -1060,10 +1060,10 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
     expect(persistedAfterResume?.misunderstandingCount).toBe(0);
   });
 
-  it("formats slot options as '1 - HH:MM' and closes booking on direct time reply ('18:30')", async () => {
+  it("formats slot options with numeric icons ('1️⃣ *HH:MM*') and closes booking on direct time reply ('18:30')", async () => {
     const slots = [makeSlot(1, "18:30"), makeSlot(2, "19:00"), makeSlot(3, "20:00")];
     const formatted = formatSlotOptions(slots, "America/Sao_Paulo", now);
-    expect(formatted).toBe("1 - 18:30\n2 - 19:00\n3 - 20:00");
+    expect(formatted).toBe("1️⃣ *18:30*\n2️⃣ *19:00*\n3️⃣ *20:00*");
 
     const conv = WhatsAppConversation.restore({
       ...WhatsAppConversation.create({ companyId: TENANT_ID, phone: "+5511999990001" }).toPersistence(),
@@ -1331,8 +1331,8 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
       tools,
       conversationsRepository: repo,
     });
-    expect(step1.replyText).toContain("1 - Agendar horário hoje");
-    expect(step1.replyText).toContain("2 - Assinar o Clube VIP (economize e não pague sinal)");
+    expect(step1.replyText).toContain("1️⃣ *Agendar horário hoje*");
+    expect(step1.replyText).toContain("2️⃣ *Assinar o Clube VIP* (economize e não pague sinal)");
     expect(step1.updatedConversation.pendingQuestion).toBe("MENU");
 
     // 2) Responder "2" vai imediatamente para apresentação do plano + escolha Cartão/Pix

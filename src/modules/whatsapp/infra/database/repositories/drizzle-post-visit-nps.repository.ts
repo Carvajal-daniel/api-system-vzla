@@ -37,6 +37,8 @@ export class DrizzlePostVisitNpsRepository implements PostVisitNpsRepository {
 
     const conditions = [
       eq(AppointmentTable.status, "COMPLETED"),
+      // Garante em UTC (timestamptz) que o horário de término do atendimento já passou antes de disparar NPS.
+      lte(AppointmentTable.endsAt, params.now),
       isNotNull(AppointmentTable.completedAt),
       gte(AppointmentTable.completedAt, oldestCompletedAt),
       lte(AppointmentTable.completedAt, newestCompletedAt),
@@ -60,6 +62,8 @@ export class DrizzlePostVisitNpsRepository implements PostVisitNpsRepository {
         clientName: AppointmentTable.clientName,
         clientPhone: AppointmentTable.clientPhone,
         completedAt: AppointmentTable.completedAt,
+        endsAt: AppointmentTable.endsAt,
+        status: AppointmentTable.status,
       })
       .from(AppointmentTable)
       .innerJoin(CompanyTable, eq(AppointmentTable.companyId, CompanyTable.id))
@@ -87,6 +91,8 @@ export class DrizzlePostVisitNpsRepository implements PostVisitNpsRepository {
       clientName: row.clientName,
       clientPhone: row.clientPhone,
       completedAt: row.completedAt!,
+      endsAt: row.endsAt,
+      status: row.status,
     }));
   }
 
@@ -105,6 +111,8 @@ export class DrizzlePostVisitNpsRepository implements PostVisitNpsRepository {
         and(
           eq(AppointmentTable.companyId, params.companyId),
           eq(AppointmentTable.id, params.appointmentId),
+          eq(AppointmentTable.status, "COMPLETED"),
+          lte(AppointmentTable.endsAt, params.sentAt),
           isNull(AppointmentTable.npsSentAt),
         ),
       )

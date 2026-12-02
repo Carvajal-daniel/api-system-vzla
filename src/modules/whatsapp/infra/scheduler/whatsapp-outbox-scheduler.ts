@@ -8,6 +8,50 @@ import { DrizzleWhatsAppOutboxRepository } from "../database/repositories/drizzl
 
 const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 10_000;
 
+let sharedOutboxUseCase: ProcessWhatsAppOutboxUseCase | null = null;
+let inFlightFlush: Promise<{ claimed: number; sent: number; failed: number }> | null = null;
+let pendingFollowUpFlush = false;
+
+function getSharedOutboxUseCase(): ProcessWhatsAppOutboxUseCase {
+  if (!sharedOutboxUseCase) {
+    const channelsRepo = new DrizzleTenantWhatsAppChannelsRepository();
+    const gateway = new HybridWhatsAppGatewayRouter(channelsRepo);
+    sharedOutboxUseCase = new ProcessWhatsAppOutboxUseCase(
+      new DrizzleWhatsAppOutboxRepository(),
+      gateway,
+      new DrizzleWhatsAppConversationsRepository(),
+      new DrizzleWhatsAppMessagesRepository(),
+    );
+  }
+  return sharedOutboxUseCase;
+}
+
+// Dispara o processamento imediato da fila whatsapp_outbox logo após uma transação de pagamento
+// (webhook ou simulação Sandbox), evitando aguardar o próximo ciclo do cron.
+export async function flushWhatsAppOutboxNow(
+  limit = 20,
+  now: Date = new Date(),
+): Promise<{ claimed: number; sent: number; failed: number }> {
+  if (inFlightFlush) {
+    pendingFollowUpFlush = true;
+    await inFlightFlush.catch(() => undefined);
+    if (!pendingFollowUpFlush) {
+      return { claimed: 0, sent: 0, failed: 0 };
+    }
+    pendingFollowUpFlush = false;
+  }
+
+  const run = getSharedOutboxUseCase().runBatch(limit, now);
+  inFlightFlush = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightFlush === run) {
+      inFlightFlush = null;
+    }
+  }
+}
+
 export function registerWhatsAppOutboxScheduler(app: FastifyInstance): void {
   if (process.env.NODE_ENV === "test") {
     return;
@@ -18,30 +62,14 @@ export function registerWhatsAppOutboxScheduler(app: FastifyInstance): void {
     Number(process.env.WHATSAPP_OUTBOX_POLL_INTERVAL_MS || DEFAULT_OUTBOX_POLL_INTERVAL_MS),
   );
 
-  const channelsRepo = new DrizzleTenantWhatsAppChannelsRepository();
-  const gateway = new HybridWhatsAppGatewayRouter(channelsRepo);
-  const outboxUseCase = new ProcessWhatsAppOutboxUseCase(
-    new DrizzleWhatsAppOutboxRepository(),
-    gateway,
-    new DrizzleWhatsAppConversationsRepository(),
-    new DrizzleWhatsAppMessagesRepository(),
-  );
-
-  let running = false;
   let interval: NodeJS.Timeout | null = null;
 
   app.addHook("onReady", async () => {
     interval = setInterval(() => {
-      if (running) return;
-      running = true;
-      void outboxUseCase
-        .runBatch(20, new Date())
-        .catch((error) => {
-          app.log.error(error, "[WhatsAppOutboxScheduler] Erro ao processar fila outbox.");
-        })
-        .finally(() => {
-          running = false;
-        });
+      if (inFlightFlush) return;
+      void flushWhatsAppOutboxNow(20, new Date()).catch((error) => {
+        app.log.error(error, "[WhatsAppOutboxScheduler] Erro ao processar fila outbox.");
+      });
     }, pollIntervalMs);
     interval.unref();
     app.log.info(

@@ -19,6 +19,8 @@ export interface DuePostVisitSurveyRecord {
   serviceName: string;
   collaboratorName: string;
   scheduledFor: Date;
+  appointmentStatus?: string | undefined;
+  appointmentEndsAt?: Date | undefined;
 }
 
 export interface ActiveSentSurveyRecord {
@@ -43,6 +45,7 @@ export interface PostVisitSurveyRepositoryPort {
     clientPhone?: string | null | undefined;
     clientName?: string | null | undefined;
     scheduledFor: Date;
+    now?: Date | undefined;
   }): Promise<{ scheduled: boolean; surveyId?: string }>;
   findDuePendingSurveys(now: Date): Promise<DuePostVisitSurveyRecord[]>;
   markSurveySent(params: {
@@ -111,6 +114,7 @@ export class PostVisitSurveyUseCase {
       clientPhone: input.clientPhone,
       clientName: input.clientName,
       scheduledFor,
+      now: closedAt,
     });
   }
 
@@ -123,6 +127,16 @@ export class PostVisitSurveyUseCase {
     let failedCount = 0;
 
     for (const survey of due) {
+      // Defesa em profundidade (UTC): impede envio de avaliação antes de endsAt ou para agendamento fora de COMPLETED.
+      if (
+        (survey.appointmentStatus !== undefined &&
+          survey.appointmentStatus !== "COMPLETED") ||
+        (survey.appointmentEndsAt !== undefined &&
+          survey.appointmentEndsAt.getTime() > now.getTime())
+      ) {
+        continue;
+      }
+
       const claimed = await this.repository.markSurveySent({
         companyId: survey.companyId,
         surveyId: survey.id,

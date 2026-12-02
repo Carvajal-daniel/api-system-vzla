@@ -11,6 +11,7 @@ import {
   formatCurrencyBrl,
   formatLocalDateTimeLabel,
   formatLocalDayLabel,
+  formatNumericIcon,
   formatSlotOptions,
   renderCanonicalTemplate,
   resolveContextualGreeting,
@@ -71,11 +72,57 @@ export interface DeterministicTurnOutput extends Omit<AiBookingAgentOutput, "pro
 
 function parseNumericChoice(text: string): number | null {
   const cleaned = text.trim().replace(/\uFE0F?\u20E3/g, "");
-  if (/^[123]$/.test(cleaned)) {
+  if (/^[1-9]$/.test(cleaned)) {
     return Number(cleaned);
   }
-  const match = /^(?:op[cç][aã]o\s*)?([123])$/i.exec(cleaned);
+  const match = /^(?:op[cç][aã]o\s*)?([1-9])$/i.exec(cleaned);
   return match ? Number(match[1]) : null;
+}
+
+function isPaymentConfirmationOrCheckMessage(message: string): boolean {
+  if (isShortDoubtOrPixCheckMessage(message)) return true;
+  const norm = normalizeSearch(message).trim();
+  if (!norm) return false;
+  return /\b(ja\s+paguei|paguei|pago|fiz\s+o\s+pix|mandei\s+o\s+pix|transferi|comprovante|confere|conferir|confirmou|caiu|compensou|verific\w*\s+(o\s+)?(pix|pagamento)|status\s+do\s+pagamento)\b/.test(
+    norm,
+  );
+}
+
+// Ordena todos os serviços e combos cobertos pelo plano VIP ativo, priorizando o combo/serviço habitual como 1️⃣.
+function resolveOrderedVipPlanServices(
+  company: AiBookingCompanyContext,
+): AiBookingServiceSummary[] {
+  const sub = company.customerContext?.subscription;
+  if (!sub) return [];
+
+  const covered: AiBookingServiceSummary[] =
+    sub.clubPlanServices && sub.clubPlanServices.length > 0
+      ? [...sub.clubPlanServices]
+      : company.services.filter((s) => sub.includedServiceIds.includes(s.id));
+
+  if (covered.length <= 1) return covered;
+
+  const habitServiceId = company.customerContext?.habit?.preferredServiceId ?? null;
+  const habitServiceName = company.customerContext?.mostFrequentServiceName
+    ? normalizeSearch(company.customerContext.mostFrequentServiceName)
+    : null;
+
+  const scoreService = (svc: AiBookingServiceSummary): number => {
+    if (habitServiceId && svc.id === habitServiceId) return 0;
+    if (habitServiceName && normalizeSearch(svc.name) === habitServiceName) return 1;
+    const isCombo =
+      svc.category === "Combos" ||
+      svc.name.includes("+") ||
+      /\bcombo\b/i.test(svc.name);
+    if (isCombo) return 2;
+    return 3;
+  };
+
+  return covered.sort((a, b) => {
+    const diff = scoreService(a) - scoreService(b);
+    if (diff !== 0) return diff;
+    return a.name.localeCompare(b.name, "pt-BR");
+  });
 }
 
 function matchOfferedSlotNumberByDirectTime(
@@ -473,59 +520,157 @@ export class DeterministicReceptionistService {
       });
     }
 
-    // 2.1 Se houver cobrança Pix ativa (PENDING_PAYMENT) e o cliente enviar dúvida curta ("?", "cadê o pix?", "não chegou"),
-    // reenvia imediatamente os 2 balões (resumo + código Pix Copia e Cola puro) sem entrar em OFF_TOPIC nem loop.
+    // 2.1 Verificação sob demanda de cobrança Pix pendente (Sandbox e Produção):
+    // Quando há cobrança ativa na sessão e o cliente envia qualquer mensagem (exceto troca para cartão do Clube),
+    // consulta ativamente o status no banco/gateway antes de responder.
     const activePendingPayment = customerCtx?.pendingPayment;
+    const normMsgEarly = normalizeSearch(latestClientMessage);
+    const wantsSwitchClubToCard = Boolean(
+      activePendingPayment &&
+        activePendingPayment.kind === "CLUB" &&
+        /\b(cart[aã]o|credito|link\s+d[eo]\s+cart[aã]o)\b/.test(normMsgEarly) &&
+        !/\bpix\b/.test(normMsgEarly),
+    );
     if (
       activePendingPayment &&
       (activePendingPayment.status === "PENDING" || activePendingPayment.status === "PENDING_PAYMENT") &&
-      activePendingPayment.pixCopyPaste &&
-      isShortDoubtOrPixCheckMessage(latestClientMessage)
+      !wantsSwitchClubToCard
     ) {
-      const limitDate = activePendingPayment.expiresAt
-        ? new Date(activePendingPayment.expiresAt)
-        : new Date(now.getTime() + 15 * 60_000);
-      const limitParts = getLocalDateTimeParts(limitDate, company.timezone);
-      const horaLimite = `${String(limitParts.hour).padStart(2, "0")}:${String(limitParts.minute).padStart(2, "0")}`;
-      const amountFormatted = formatCurrencyBrl(activePendingPayment.amountCents);
-      const upcoming = customerCtx?.upcomingAppointments?.[0];
+      let livePaymentStatus: string = activePendingPayment.status;
+      if (activePendingPayment.chargeId && tools.checkPaymentStatus) {
+        try {
+          const checked = await tools.checkPaymentStatus({
+            paymentId: activePendingPayment.chargeId,
+          });
+          livePaymentStatus = checked.status;
+          actions.push({
+            tool: "verificar_status_pagamento",
+            input: { paymentId: activePendingPayment.chargeId },
+            ok: true,
+            summary: `Status da cobrança ${activePendingPayment.chargeId}: ${checked.status}`,
+            data: checked,
+          });
+        } catch {
+          // Mantém o fluxo seguro caso o gateway esteja momentaneamente indisponível.
+        }
+      }
 
-      await saveSession({ offTopicStrikeCount: 0, misunderstandingCount: 0 });
+      const normalizedLiveStatus = livePaymentStatus.toUpperCase();
+      if (normalizedLiveStatus === "CONFIRMED" || normalizedLiveStatus === "PAID") {
+        await saveSession({
+          pendingQuestion: null,
+          offerId: null,
+          offeredSlots: null,
+          offerExpiresAt: null,
+          offTopicStrikeCount: 0,
+          misunderstandingCount: 0,
+          sessionContext: null,
+        });
+        const amountFormatted = formatCurrencyBrl(activePendingPayment.amountCents);
+        const upcoming = customerCtx?.upcomingAppointments?.[0];
+        const replyText =
+          activePendingPayment.kind === "DEPOSIT"
+            ? renderCanonicalTemplate(
+                "PIX_PAID",
+                {
+                  nome: resolvedName,
+                  valorSinal: amountFormatted,
+                  servico: upcoming?.serviceName ?? activePendingPayment.label ?? "Atendimento",
+                  profissional: upcoming?.collaboratorName ?? "nossa equipe",
+                  dataHora: upcoming
+                    ? formatLocalDateTimeLabel(
+                        upcoming.localDate,
+                        upcoming.localTime,
+                        now,
+                        company.timezone,
+                      )
+                    : "horário agendado",
+                  publicBookingUrl: company.publicPortalUrl,
+                },
+                { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+              )
+            : renderCanonicalTemplate(
+                "CLUB_WELCOME",
+                {
+                  nome: resolvedName,
+                  dataVigencia: formatIsoDateBr(
+                    new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+                  ),
+                  showClubWelcomeSlots: false,
+                },
+                { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+              );
 
-      const replyText =
-        activePendingPayment.kind === "DEPOSIT"
-          ? renderCanonicalTemplate(
-              "PIX_DEPOSIT",
-              {
-                nome: resolvedName,
-                horaLimite,
-                servico: upcoming?.serviceName ?? activePendingPayment.label ?? "Atendimento",
-                valorTotal: amountFormatted,
-                profissional: upcoming?.collaboratorName ?? "nossa equipe",
-                dataHora: upcoming
-                  ? formatLocalDateTimeLabel(upcoming.localDate, upcoming.localTime, now, company.timezone)
-                  : "horário pré-reservado",
-                valorSinal: amountFormatted,
-              },
-              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
-            )
-          : renderCanonicalTemplate(
-              "CLUB_PIX",
-              {
-                planoNome: activePendingPayment.label ?? "Clube VIP",
-                planoValor: amountFormatted,
-              },
-              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
-            );
+        return {
+          replyText,
+          provider: "DETERMINISTIC",
+          actions,
+          converted: true,
+          updatedConversation: conversation,
+        };
+      }
 
-      return {
-        replyText,
-        secondBubbleText: activePendingPayment.pixCopyPaste,
-        provider: "DETERMINISTIC",
-        actions,
-        converted: false,
-        updatedConversation: conversation,
-      };
+      if (
+        activePendingPayment.pixCopyPaste &&
+        isPaymentConfirmationOrCheckMessage(latestClientMessage)
+      ) {
+        const limitDate = activePendingPayment.expiresAt
+          ? new Date(activePendingPayment.expiresAt)
+          : new Date(now.getTime() + 15 * 60_000);
+        const limitParts = getLocalDateTimeParts(limitDate, company.timezone);
+        const horaLimite = `${String(limitParts.hour).padStart(2, "0")}:${String(limitParts.minute).padStart(2, "0")}`;
+        const amountFormatted = formatCurrencyBrl(activePendingPayment.amountCents);
+        const upcoming = customerCtx?.upcomingAppointments?.[0];
+
+        await saveSession({ offTopicStrikeCount: 0, misunderstandingCount: 0 });
+
+        const askedIfPaid = /\b(ja\s+paguei|paguei|pago|fiz\s+o\s+pix|transferi|confere|confirmou|caiu|compensou)\b/.test(
+          normMsgEarly,
+        );
+        const processingNotice = askedIfPaid
+          ? `Acabei de conferir aqui${resolvedName ? `, ${resolvedName}` : ""}: o pagamento de *${amountFormatted}* ainda está em processamento pelo banco. Assim que compensar, confirmo na hora por aqui! Se precisar, segue novamente o *Pix Copia e Cola* abaixo:`
+          : null;
+
+        const baseReply =
+          activePendingPayment.kind === "DEPOSIT"
+            ? renderCanonicalTemplate(
+                "PIX_DEPOSIT",
+                {
+                  nome: resolvedName,
+                  horaLimite,
+                  servico: upcoming?.serviceName ?? activePendingPayment.label ?? "Atendimento",
+                  valorTotal: amountFormatted,
+                  profissional: upcoming?.collaboratorName ?? "nossa equipe",
+                  dataHora: upcoming
+                    ? formatLocalDateTimeLabel(
+                        upcoming.localDate,
+                        upcoming.localTime,
+                        now,
+                        company.timezone,
+                      )
+                    : "horário pré-reservado",
+                  valorSinal: amountFormatted,
+                },
+                { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+              )
+            : renderCanonicalTemplate(
+                "CLUB_PIX",
+                {
+                  planoNome: activePendingPayment.label ?? "Clube VIP",
+                  planoValor: amountFormatted,
+                },
+                { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+              );
+
+        return {
+          replyText: processingNotice ?? baseReply,
+          secondBubbleText: activePendingPayment.pixCopyPaste,
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
     }
 
     const hasActiveClubPlans = Boolean(
@@ -633,6 +778,7 @@ export class DeterministicReceptionistService {
           saudacao: greeting,
           nome: resolvedName,
           casa: company.companyName,
+          planoNome: customerCtx?.subscription?.planName ?? null,
           publicBookingUrl: company.publicPortalUrl,
           servico: firstSlot.serviceName,
           valor,
@@ -1010,8 +1156,28 @@ export class DeterministicReceptionistService {
     }
 
     if (conversation.pendingQuestion === "MENU" && numericChoice !== null) {
+      const menuKind = conversation.sessionContext?.menuKind;
+      if (menuKind === "VIP_SERVICE_MENU" && tools.computeProactiveSlots) {
+        const vipServices = Array.isArray(conversation.sessionContext?.vipServices)
+          ? (conversation.sessionContext?.vipServices as Array<{ id: string; name: string }>)
+          : resolveOrderedVipPlanServices(company).map((s) => ({ id: s.id, name: s.name }));
+        const chosenVipService = vipServices[numericChoice - 1];
+        if (chosenVipService) {
+          await saveSession({ pendingQuestion: null, sessionContext: null });
+          const offer = await tools.computeProactiveSlots({
+            serviceId: chosenVipService.id,
+            now,
+          });
+          return renderOfferSlotsReply({
+            offer,
+            includeGreeting: false,
+            isPureGreeting: true,
+          });
+        }
+      }
+
       const isFrequentMenu =
-        conversation.sessionContext?.menuKind === "FREQUENT_MENU" || segment === "FREQUENT_CLIENT";
+        menuKind === "FREQUENT_MENU" || segment === "FREQUENT_CLIENT";
 
       if (numericChoice === 1) {
         if (isFrequentMenu && tools.computeProactiveSlots) {
@@ -1413,6 +1579,74 @@ export class DeterministicReceptionistService {
           converted: false,
           updatedConversation: conversation,
         };
+      }
+
+      if (segment === "VIP_SUBSCRIBER" && tools.computeProactiveSlots) {
+        const orderedVipServices = resolveOrderedVipPlanServices(company);
+        if (orderedVipServices.length > 1) {
+          const primaryService = orderedVipServices[0]!;
+          const offer = await tools.computeProactiveSlots({
+            serviceId: primaryService.id,
+            now,
+          });
+          const vipServicesMenu = orderedVipServices
+            .slice(0, 6)
+            .map(
+              (svc, idx) =>
+                `${formatNumericIcon(idx)} *${svc.name}* _(incluso no plano)_`,
+            )
+            .join("\n");
+          const vagasResumo =
+            offer.slots.length > 0
+              ? offer.slots
+                  .slice(0, 3)
+                  .map((s) => `*${s.localTime}*`)
+                  .join(", ")
+              : null;
+          const firstSlot = offer.slots[0];
+          const targetDayLabel = offer.targetDate
+            ? formatLocalDayLabel(offer.targetDate, now, company.timezone)
+            : "hoje";
+
+          await saveSession({
+            pendingQuestion: "MENU",
+            offerId: offer.slots.length > 0 ? randomUUID() : null,
+            offeredSlots: offer.slots.length > 0 ? offer.slots : null,
+            offerExpiresAt: offer.slots.length > 0 ? new Date(now.getTime() + OFFER_TTL_MS) : null,
+            sessionContext: {
+              menuKind: "VIP_SERVICE_MENU",
+              vipServices: orderedVipServices.slice(0, 6).map((s) => ({ id: s.id, name: s.name })),
+            },
+          });
+
+          return {
+            replyText: renderCanonicalTemplate(
+              "VIP_SLOTS",
+              {
+                saudacao: greeting,
+                nome: resolvedName,
+                casa: company.companyName,
+                planoNome: customerCtx?.subscription?.planName ?? "Clube VIP",
+                publicBookingUrl: company.publicPortalUrl,
+                servico: primaryService.name,
+                profissional:
+                  firstSlot?.collaboratorName ??
+                  customerCtx?.habit?.preferredCollaboratorName ??
+                  "nossa equipe",
+                periodoHabitual: customerCtx?.habit?.preferredPeriodLabel ?? null,
+                showHabitualPeriodLine: Boolean(customerCtx?.habit?.preferredPeriodLabel),
+                dia: targetDayLabel,
+                vipServicesMenu,
+                vagasResumo,
+              },
+              { isFirstSessionMessage, recentOutboundMessages: outboundMessages },
+            ),
+            provider: "DETERMINISTIC",
+            actions,
+            converted: false,
+            updatedConversation: conversation,
+          };
+        }
       }
 
       if (tools.computeProactiveSlots) {

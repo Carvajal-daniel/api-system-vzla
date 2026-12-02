@@ -64,6 +64,7 @@ export interface AiBookingCustomerSubscription {
   status: "ACTIVE" | "PAST_DUE" | "SUSPENDED" | "CANCELED";
   includedServiceIds: string[];
   includedServiceNames: string[];
+  clubPlanServices?: AiBookingServiceSummary[];
   allowedDaysOfWeek: number[] | null;
   maxMonthlyUses: number | null;
   remainingUses: number | null;

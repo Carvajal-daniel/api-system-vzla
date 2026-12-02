@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import { WhatsAppMessage } from "../../../domain/entities/whatsapp-message.entity.js";
 import type { WhatsAppMessagesRepository } from "../../../domain/repositories/whatsapp-messages.repository.js";
@@ -98,7 +98,12 @@ export class DrizzleWhatsAppMessagesRepository
           eq(WhatsAppMessagesTable.conversationId, conversationId),
         ),
       )
-      .orderBy(asc(WhatsAppMessagesTable.sentAt))
+      .orderBy(
+        asc(WhatsAppMessagesTable.sentAt),
+        // Em timestamps iguais, mensagens INBOUND do cliente precedem sempre a resposta OUTBOUND da IA.
+        sql`CASE WHEN ${WhatsAppMessagesTable.direction} = 'INBOUND' THEN 0 ELSE 1 END ASC`,
+        asc(WhatsAppMessagesTable.id),
+      )
       .limit(Math.min(Math.max(limit, 1), 500));
 
     return rows.map(mapRow);
@@ -118,7 +123,11 @@ export class DrizzleWhatsAppMessagesRepository
           eq(WhatsAppMessagesTable.conversationId, conversationId),
         ),
       )
-      .orderBy(desc(WhatsAppMessagesTable.sentAt))
+      .orderBy(
+        desc(WhatsAppMessagesTable.sentAt),
+        sql`CASE WHEN ${WhatsAppMessagesTable.direction} = 'INBOUND' THEN 0 ELSE 1 END DESC`,
+        desc(WhatsAppMessagesTable.id),
+      )
       .limit(Math.min(Math.max(limit, 1), 50));
 
     return rows.reverse().map(mapRow);

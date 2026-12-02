@@ -47,7 +47,7 @@ const COMPLAINT_PATTERNS: readonly RegExp[] = [
 const GREETING_OR_ACK_PATTERNS: readonly RegExp[] = [
   /^(oi+|ol(a|á)|bom\s+dia|boa\s+tarde|boa\s+noite|e\s+a(i|í)|fala|opa|tudo\s+bem\??|td\s+bem\??|blz|beleza|ok|okay|certo|combinado|valeu|obrigado|obrigada|brigado|show|top|perfeito|sim|n(a|ã)o|claro|pode\s+ser)[!.\s?]*$/i,
   /^(oi+|ol(a|á))[\s,!-]+(bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem|td\s+bem)[!.\s?]*$/i,
-  /^[1234](?:\uFE0F?\u20E3)?[!.\s]*$/,
+  /^[1-9](?:\uFE0F?\u20E3)?[!.\s]*$/,
 ];
 
 const SHORT_DOUBT_OR_CONTINUITY_PATTERNS: readonly RegExp[] = [

@@ -9,6 +9,8 @@ export interface EligibleNpsAppointment {
   clientName: string;
   clientPhone: string;
   completedAt: Date;
+  endsAt?: Date | undefined;
+  status?: string | undefined;
 }
 
 export interface PendingNpsAppointment {

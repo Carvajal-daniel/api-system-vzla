@@ -6,6 +6,7 @@ import type {
   WhatsAppAssignedMode,
   WhatsAppConversationStatus,
 } from "../../domain/entities/whatsapp-conversation.entity.js";
+import type { WhatsAppMessageDirection } from "../../domain/entities/whatsapp-message.entity.js";
 import type { AiConversationInsightsRepository } from "../../domain/repositories/ai-conversation-insights.repository.js";
 import type { WhatsAppConversationsRepository } from "../../domain/repositories/whatsapp-conversations.repository.js";
 
@@ -22,9 +23,11 @@ export interface IntelligenceConversationItem {
   phone: string;
   status: WhatsAppConversationStatus;
   assignedMode: WhatsAppAssignedMode;
+  humanIntervened: boolean;
   unreadCount: number;
   lastMessageAt: string;
   lastMessagePreview: string | null;
+  lastMessageDirection: WhatsAppMessageDirection | null;
   isStalled: boolean;
   hoursSinceLastMessage: number;
   hasInsight: boolean;
@@ -41,6 +44,8 @@ export interface WhatsAppIntelligenceSummaryOutput {
   periodDays: number;
   kpis: {
     totalConversations: number;
+    resolvedWithoutHumanCount: number;
+    transferredToHumanCount: number;
     opportunities: number;
     convertedAppointments: number;
     conversionRate: number;
@@ -98,9 +103,13 @@ export class GetWhatsAppIntelligenceSummaryUseCase {
     );
 
     const filteredConversations = conversationItems.filter(
-      (item) => item.conversation.lastMessageAt >= periodStart,
+      (item) =>
+        item.conversation.deletedAt === null &&
+        item.conversation.lastMessageAt >= periodStart,
     );
 
+    let resolvedWithoutHumanCount = 0;
+    let transferredToHumanCount = 0;
     let convertedAppointments = 0;
     let opportunities = 0;
     let stalledConversationsCount = 0;
@@ -113,10 +122,29 @@ export class GetWhatsAppIntelligenceSummaryUseCase {
     );
 
     const enriched: IntelligenceConversationItem[] = filteredConversations.map(
-      ({ conversation, lastMessagePreview }) => {
+      ({
+        conversation,
+        lastMessagePreview,
+        lastMessageDirection = null,
+        hasOutboundReply,
+      }) => {
         const insight = insightByConversationId.get(conversation.id);
         const isConverted = conversation.status === "CONVERTED";
         const isArchived = conversation.status === "ARCHIVED";
+
+        // Contadores reais de atendimento: intervenção humana real vs. resolvidas 100% pela IA.
+        if (conversation.humanIntervened) {
+          transferredToHumanCount += 1;
+        } else {
+          const receivedAiOutbound =
+            hasOutboundReply ??
+            (lastMessageDirection === "OUTBOUND" || isConverted);
+          const notPendingReply =
+            lastMessageDirection === "OUTBOUND" || isConverted;
+          if (receivedAiOutbound && notPendingReply) {
+            resolvedWithoutHumanCount += 1;
+          }
+        }
 
         if (isConverted) {
           convertedAppointments += 1;
@@ -181,9 +209,11 @@ export class GetWhatsAppIntelligenceSummaryUseCase {
           phone: conversation.phone,
           status: conversation.status,
           assignedMode: conversation.assignedMode,
+          humanIntervened: conversation.humanIntervened,
           unreadCount: conversation.unreadCount,
           lastMessageAt: conversation.lastMessageAt.toISOString(),
           lastMessagePreview,
+          lastMessageDirection,
           isStalled,
           hoursSinceLastMessage,
           hasInsight: Boolean(insight),
@@ -244,6 +274,8 @@ export class GetWhatsAppIntelligenceSummaryUseCase {
       periodDays,
       kpis: {
         totalConversations,
+        resolvedWithoutHumanCount,
+        transferredToHumanCount,
         opportunities,
         convertedAppointments,
         conversionRate,

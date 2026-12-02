@@ -784,6 +784,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
           conversationId: currentConversation.id,
           aiPausedUntil: pauseUntil,
           assignedMode: "HUMAN",
+          humanIntervened: true,
         })) ?? currentConversation;
       if (this.conversationsRepository.updateSessionState) {
         currentConversation =
@@ -846,6 +847,7 @@ export class ProcessInboundWhatsAppMessageUseCase {
             conversationId: currentConversation.id,
             aiPausedUntil: new Date(params.now.getTime() + AI_AUTO_PAUSE_MS),
             assignedMode: "HUMAN",
+            humanIntervened: true,
           })) ?? currentConversation;
       }
     } else {
@@ -942,14 +944,19 @@ export class ProcessInboundWhatsAppMessageUseCase {
       await this.messagesRepository.createIdempotent(pixMessage);
     }
 
+    const humanHandoffTriggered = Boolean(
+      aiOutput.handoffRequested || handoffForcedOnPaymentFailure,
+    );
     const updatedConversation =
       (await this.conversationsRepository.touchAfterOutbound({
         companyId: params.companyId,
         conversationId: currentConversation.id,
         sentAt,
-        ...(aiOutput.handoffRequested || handoffForcedOnPaymentFailure || confirmedAppointment
+        ...(humanHandoffTriggered || confirmedAppointment
           ? { assignedMode: "HUMAN" as const }
           : {}),
+        // Marca intervenção humana somente em transbordo real; confirmação de agendamento pela IA mantém false.
+        ...(humanHandoffTriggered ? { humanIntervened: true } : {}),
         status: aiOutput.converted && !handoffForcedOnPaymentFailure ? "CONVERTED" : "WAITING_CLIENT",
       })) ?? currentConversation;
 

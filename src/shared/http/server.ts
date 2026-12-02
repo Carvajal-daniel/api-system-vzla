@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { and, eq } from "drizzle-orm";
 import { db } from "../database/database.js";
+import { AppointmentTable } from "../../modules/appointments/infra/database/schema/appointments-schema.js";
 import { registerForgottenAppointmentsScheduler } from "../../modules/appointments/infra/scheduler/forgotten-appointments-scheduler.js";
 import { registerIntelligenceScheduler } from "../../modules/intelligence/infra/scheduler/intelligence-scheduler.js";
 import { registerScheduledJobsWorker } from "../../modules/operations/infra/scheduler/scheduled-jobs-worker.js";
@@ -66,6 +67,29 @@ export async function start() {
       const collaboratorName = String(p["collaboratorName"] ?? "nossa equipe");
       const appointmentId = String(p["appointmentId"] ?? "");
       if (!phone || !appointmentId) return;
+
+      // Revalida em UTC que o agendamento permanece COMPLETED e com endsAt <= now antes de disparar no WhatsApp.
+      const [appointment] = await db
+        .select({
+          status: AppointmentTable.status,
+          endsAt: AppointmentTable.endsAt,
+        })
+        .from(AppointmentTable)
+        .where(
+          and(
+            eq(AppointmentTable.companyId, job.companyId),
+            eq(AppointmentTable.id, appointmentId),
+          ),
+        )
+        .limit(1);
+
+      if (
+        !appointment ||
+        appointment.status !== "COMPLETED" ||
+        appointment.endsAt.getTime() > Date.now()
+      ) {
+        return;
+      }
 
       const dispatched = await messagingService.dispatch({
         companyId: job.companyId,

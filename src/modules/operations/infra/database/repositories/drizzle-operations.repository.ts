@@ -647,6 +647,7 @@ export class DrizzleOperationsRepository
     clientPhone?: string | null | undefined;
     clientName?: string | null | undefined;
     scheduledFor: Date;
+    now?: Date | undefined;
   }): Promise<{ scheduled: boolean; surveyId?: string }> {
     const [company] = await db
       .select({
@@ -663,6 +664,8 @@ export class DrizzleOperationsRepository
     const [appointment] = await db
       .select({
         id: AppointmentTable.id,
+        status: AppointmentTable.status,
+        endsAt: AppointmentTable.endsAt,
         clientName: AppointmentTable.clientName,
         clientPhone: AppointmentTable.clientPhone,
       })
@@ -675,7 +678,13 @@ export class DrizzleOperationsRepository
       )
       .limit(1);
 
-    if (!appointment) {
+    // Regra de elegibilidade: nunca enfileira avaliação se o agendamento não estiver COMPLETED ou ainda não terminou (endsAt > now).
+    const referenceNow = params.now ?? new Date();
+    if (
+      !appointment ||
+      appointment.status !== "COMPLETED" ||
+      appointment.endsAt.getTime() > referenceNow.getTime()
+    ) {
       return { scheduled: false };
     }
 
@@ -769,6 +778,8 @@ export class DrizzleOperationsRepository
         serviceName: AppointmentTable.serviceNameSnapshot,
         collaboratorName: CollaboratorTable.name,
         scheduledFor: PostVisitSurveyTable.scheduledFor,
+        appointmentStatus: AppointmentTable.status,
+        appointmentEndsAt: AppointmentTable.endsAt,
       })
       .from(PostVisitSurveyTable)
       .innerJoin(CompanyTable, eq(PostVisitSurveyTable.companyId, CompanyTable.id))
@@ -785,6 +796,9 @@ export class DrizzleOperationsRepository
         and(
           eq(PostVisitSurveyTable.status, "PENDING_SEND"),
           lte(PostVisitSurveyTable.scheduledFor, now),
+          // Exige estritamente agendamento COMPLETED e horário de término já passado em UTC (timestamptz).
+          eq(AppointmentTable.status, "COMPLETED"),
+          lte(AppointmentTable.endsAt, now),
           eq(CompanyTable.isActive, true),
           eq(CompanyTable.enablePostVisitSurvey, true),
         ),

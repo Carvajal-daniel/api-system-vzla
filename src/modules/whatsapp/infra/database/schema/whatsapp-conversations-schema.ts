@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   check,
   index,
   integer,
@@ -45,6 +46,8 @@ export const WhatsAppConversationsTable = pgTable(
       .$type<WhatsAppAssignedMode>()
       .default("AI_AUTOPILOT")
       .notNull(),
+    // Marca persistente de intervenção humana real (handoff ou resposta manual de operador).
+    humanIntervened: boolean("human_intervened").default(false).notNull(),
     unreadCount: integer("unread_count").default(0).notNull(),
     lastMessageAt: timestamp("last_message_at", { withTimezone: true })
       .defaultNow()
@@ -69,6 +72,8 @@ export const WhatsAppConversationsTable = pgTable(
     offTopicStrikeCount: integer("off_topic_strike_count").default(0).notNull(),
     misunderstandingCount: integer("misunderstanding_count").default(0).notNull(),
     sessionContext: jsonb("session_context").$type<Record<string, unknown>>(),
+    // Exclusão lógica para arquivar conversas da caixa de entrada preservando histórico e auditoria.
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

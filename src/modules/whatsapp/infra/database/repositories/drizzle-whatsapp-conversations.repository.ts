@@ -1,4 +1,4 @@
-import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import {
   WhatsAppConversation,
@@ -6,6 +6,7 @@ import {
   type WhatsAppAssignedMode,
   type WhatsAppConversationStatus,
 } from "../../../domain/entities/whatsapp-conversation.entity.js";
+import type { WhatsAppMessageDirection } from "../../../domain/entities/whatsapp-message.entity.js";
 import type { ProactiveOfferSlot } from "../../../domain/services/proactive-slots.service.js";
 import type {
   ListWhatsAppConversationsFilter,
@@ -26,6 +27,7 @@ function mapRow(
     contactName: row.contactName,
     status: row.status,
     assignedMode: row.assignedMode,
+    humanIntervened: row.humanIntervened,
     unreadCount: row.unreadCount,
     lastMessageAt: row.lastMessageAt,
     aiPausedUntil: row.aiPausedUntil,
@@ -39,6 +41,7 @@ function mapRow(
     offTopicStrikeCount: row.offTopicStrikeCount ?? 0,
     misunderstandingCount: row.misunderstandingCount ?? 0,
     sessionContext: row.sessionContext ?? null,
+    deletedAt: row.deletedAt ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   });
@@ -58,6 +61,7 @@ export class DrizzleWhatsAppConversationsRepository
         and(
           eq(WhatsAppConversationsTable.companyId, companyId),
           eq(WhatsAppConversationsTable.id, conversationId),
+          isNull(WhatsAppConversationsTable.deletedAt),
         ),
       )
       .limit(1);
@@ -116,10 +120,21 @@ export class DrizzleWhatsAppConversationsRepository
           contactName: input.contactName
             ? input.contactName
             : WhatsAppConversationsTable.contactName,
-          status: sql`CASE WHEN ${WhatsAppConversationsTable.status} = 'ARCHIVED' THEN 'OPEN' ELSE ${WhatsAppConversationsTable.status} END`,
+          // Se a conversa estava arquivada ou excluída logicamente, reabre limpa automaticamente.
+          status: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL OR ${WhatsAppConversationsTable.status} = 'ARCHIVED' THEN 'OPEN' ELSE ${WhatsAppConversationsTable.status} END`,
+          assignedMode: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN 'AI_AUTOPILOT' ELSE ${WhatsAppConversationsTable.assignedMode} END`,
+          humanIntervened: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN false ELSE ${WhatsAppConversationsTable.humanIntervened} END`,
           unreadCount: input.incrementUnread
-            ? sql`${WhatsAppConversationsTable.unreadCount} + 1`
-            : WhatsAppConversationsTable.unreadCount,
+            ? sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN 1 ELSE ${WhatsAppConversationsTable.unreadCount} + 1 END`
+            : sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN 0 ELSE ${WhatsAppConversationsTable.unreadCount} END`,
+          pendingQuestion: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN NULL ELSE ${WhatsAppConversationsTable.pendingQuestion} END`,
+          offerId: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN NULL ELSE ${WhatsAppConversationsTable.offerId} END`,
+          offeredSlots: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN NULL ELSE ${WhatsAppConversationsTable.offeredSlots} END`,
+          offerExpiresAt: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN NULL ELSE ${WhatsAppConversationsTable.offerExpiresAt} END`,
+          offTopicStrikeCount: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN 0 ELSE ${WhatsAppConversationsTable.offTopicStrikeCount} END`,
+          misunderstandingCount: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN 0 ELSE ${WhatsAppConversationsTable.misunderstandingCount} END`,
+          sessionContext: sql`CASE WHEN ${WhatsAppConversationsTable.deletedAt} IS NOT NULL THEN NULL ELSE ${WhatsAppConversationsTable.sessionContext} END`,
+          deletedAt: null,
           lastMessageAt: input.sentAt,
           updatedAt: now,
         },
@@ -137,6 +152,7 @@ export class DrizzleWhatsAppConversationsRepository
     sentAt: Date;
     assignedMode?: WhatsAppAssignedMode | undefined;
     status?: WhatsAppConversationStatus | undefined;
+    humanIntervened?: boolean | undefined;
   }): Promise<WhatsAppConversation> {
     const now = new Date();
     const [row] = await db
@@ -148,6 +164,7 @@ export class DrizzleWhatsAppConversationsRepository
         contactName: input.contactName,
         status: input.status ?? "WAITING_CLIENT",
         assignedMode: input.assignedMode ?? "AI_AUTOPILOT",
+        humanIntervened: input.humanIntervened ?? false,
         unreadCount: 0,
         lastMessageAt: input.sentAt,
         createdAt: now,
@@ -165,6 +182,8 @@ export class DrizzleWhatsAppConversationsRepository
             : WhatsAppConversationsTable.contactName,
           ...(input.assignedMode ? { assignedMode: input.assignedMode } : {}),
           ...(input.status ? { status: input.status } : {}),
+          // Mantém a marcação persistente caso já tenha havido intervenção humana anterior.
+          ...(input.humanIntervened === true ? { humanIntervened: true } : {}),
           lastMessageAt: input.sentAt,
           updatedAt: now,
         },
@@ -178,7 +197,10 @@ export class DrizzleWhatsAppConversationsRepository
     companyId: string,
     filter?: ListWhatsAppConversationsFilter,
   ): Promise<WhatsAppConversationListItem[]> {
-    const conditions = [eq(WhatsAppConversationsTable.companyId, companyId)];
+    const conditions = [
+      eq(WhatsAppConversationsTable.companyId, companyId),
+      isNull(WhatsAppConversationsTable.deletedAt),
+    ];
 
     if (filter?.assignedMode) {
       conditions.push(
@@ -213,6 +235,7 @@ export class DrizzleWhatsAppConversationsRepository
       .select({
         conversationId: WhatsAppMessagesTable.conversationId,
         content: WhatsAppMessagesTable.content,
+        direction: WhatsAppMessagesTable.direction,
         sentAt: WhatsAppMessagesTable.sentAt,
       })
       .from(WhatsAppMessagesTable)
@@ -222,18 +245,31 @@ export class DrizzleWhatsAppConversationsRepository
           inArray(WhatsAppMessagesTable.conversationId, conversationIds),
         ),
       )
-      .orderBy(desc(WhatsAppMessagesTable.sentAt));
+      .orderBy(
+        desc(WhatsAppMessagesTable.sentAt),
+        // Em timestamps iguais, a resposta OUTBOUND da IA/atendente representa a última mensagem da conversa.
+        sql`CASE WHEN ${WhatsAppMessagesTable.direction} = 'INBOUND' THEN 0 ELSE 1 END DESC`,
+        desc(WhatsAppMessagesTable.id),
+      );
 
     const previewByConversation = new Map<string, string>();
+    const lastDirectionByConversation = new Map<string, WhatsAppMessageDirection>();
+    const hasOutboundByConversation = new Set<string>();
     for (const msg of recentMessages) {
       if (!previewByConversation.has(msg.conversationId)) {
         previewByConversation.set(msg.conversationId, msg.content);
+        lastDirectionByConversation.set(msg.conversationId, msg.direction);
+      }
+      if (msg.direction === "OUTBOUND") {
+        hasOutboundByConversation.add(msg.conversationId);
       }
     }
 
     return rows.map((row) => ({
       conversation: mapRow(row),
       lastMessagePreview: previewByConversation.get(row.id) ?? null,
+      lastMessageDirection: lastDirectionByConversation.get(row.id) ?? null,
+      hasOutboundReply: hasOutboundByConversation.has(row.id),
     }));
   }
 
@@ -296,6 +332,7 @@ export class DrizzleWhatsAppConversationsRepository
     sentAt: Date;
     assignedMode?: WhatsAppAssignedMode | undefined;
     status?: WhatsAppConversationStatus | undefined;
+    humanIntervened?: boolean | undefined;
   }): Promise<WhatsAppConversation | null> {
     const [row] = await db
       .update(WhatsAppConversationsTable)
@@ -304,6 +341,7 @@ export class DrizzleWhatsAppConversationsRepository
         updatedAt: new Date(),
         ...(input.assignedMode ? { assignedMode: input.assignedMode } : {}),
         ...(input.status ? { status: input.status } : {}),
+        ...(input.humanIntervened === true ? { humanIntervened: true } : {}),
       })
       .where(
         and(
@@ -322,6 +360,7 @@ export class DrizzleWhatsAppConversationsRepository
     aiPausedUntil: Date | null;
     assignedMode?: WhatsAppAssignedMode | undefined;
     status?: WhatsAppConversationStatus | undefined;
+    humanIntervened?: boolean | undefined;
     resetSessionFlags?: boolean | undefined;
   }): Promise<WhatsAppConversation | null> {
     const [row] = await db
@@ -330,6 +369,7 @@ export class DrizzleWhatsAppConversationsRepository
         aiPausedUntil: input.aiPausedUntil,
         ...(input.assignedMode ? { assignedMode: input.assignedMode } : {}),
         ...(input.status ? { status: input.status } : {}),
+        ...(input.humanIntervened === true ? { humanIntervened: true } : {}),
         ...(input.resetSessionFlags
           ? {
               offTopicStrikeCount: 0,
@@ -409,6 +449,36 @@ export class DrizzleWhatsAppConversationsRepository
         and(
           eq(WhatsAppConversationsTable.companyId, input.companyId),
           eq(WhatsAppConversationsTable.id, input.conversationId),
+        ),
+      )
+      .returning();
+
+    return row ? mapRow(row) : null;
+  }
+
+  async softDelete(
+    companyId: string,
+    conversationId: string,
+    deletedAt: Date = new Date(),
+  ): Promise<WhatsAppConversation | null> {
+    const [row] = await db
+      .update(WhatsAppConversationsTable)
+      .set({
+        deletedAt,
+        status: "ARCHIVED",
+        unreadCount: 0,
+        pendingQuestion: null,
+        offerId: null,
+        offeredSlots: null,
+        offerExpiresAt: null,
+        sessionContext: null,
+        updatedAt: deletedAt,
+      })
+      .where(
+        and(
+          eq(WhatsAppConversationsTable.companyId, companyId),
+          eq(WhatsAppConversationsTable.id, conversationId),
+          isNull(WhatsAppConversationsTable.deletedAt),
         ),
       )
       .returning();

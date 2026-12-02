@@ -291,6 +291,7 @@ export class MessagingService {
       contactName: input.contactName ?? existingConversation?.contactName ?? null,
       sentAt: now,
       assignedMode: senderType === "OWNER" ? "HUMAN" : "AI_AUTOPILOT",
+      ...(senderType === "OWNER" ? { humanIntervened: true } : {}),
       status: "WAITING_CLIENT",
     });
 

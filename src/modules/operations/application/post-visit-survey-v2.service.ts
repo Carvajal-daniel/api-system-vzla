@@ -1,6 +1,7 @@
 import { and, eq, gte, sql } from "drizzle-orm";
 import { db } from "../../../shared/database/database.js";
 import { normalizePhoneE164 } from "../../../shared/utils/phone-e164.js";
+import { AppointmentTable } from "../../appointments/infra/database/schema/appointments-schema.js";
 import { AiProactiveInsightsTable } from "../../billing/infra/database/schema/ai-proactive-insights-schema.js";
 import { CompanyTable } from "../../Company/infra/database/schema/companies-schema.js";
 import { WhatsAppConversationsTable } from "../../whatsapp/infra/database/schema/whatsapp-conversations-schema.js";
@@ -143,10 +144,47 @@ export class PostVisitSurveyV2Service {
     serviceName: string;
     collaboratorName?: string | null | undefined;
     completedAt?: Date | undefined;
+    appointmentEndsAt?: Date | undefined;
+    appointmentStatus?: string | undefined;
   }): Promise<{ scheduled: boolean; reason?: string; scheduledFor?: Date }> {
+    const completedAt = input.completedAt ?? new Date();
+
+    // Defesa imediata: nunca enfileira pesquisa se status != COMPLETED ou se o horário do corte (endsAt) ainda não passou.
+    if (
+      (input.appointmentStatus !== undefined &&
+        input.appointmentStatus !== "COMPLETED") ||
+      (input.appointmentEndsAt !== undefined &&
+        input.appointmentEndsAt.getTime() > completedAt.getTime())
+    ) {
+      return { scheduled: false, reason: "APPOINTMENT_NOT_ELIGIBLE" };
+    }
+
     const normalizedPhone = normalizePhoneE164(input.clientPhone);
     if (!normalizedPhone) {
       return { scheduled: false, reason: "INVALID_PHONE" };
+    }
+
+    // Revalida no banco (timestamptz/UTC) o status real e o horário de término do agendamento antes de enfileirar.
+    const [appointment] = await db
+      .select({
+        status: AppointmentTable.status,
+        endsAt: AppointmentTable.endsAt,
+      })
+      .from(AppointmentTable)
+      .where(
+        and(
+          eq(AppointmentTable.companyId, input.companyId),
+          eq(AppointmentTable.id, input.appointmentId),
+        ),
+      )
+      .limit(1);
+
+    if (
+      !appointment ||
+      appointment.status !== "COMPLETED" ||
+      appointment.endsAt.getTime() > completedAt.getTime()
+    ) {
+      return { scheduled: false, reason: "APPOINTMENT_NOT_ELIGIBLE" };
     }
 
     const [company] = await db
@@ -166,8 +204,7 @@ export class PostVisitSurveyV2Service {
 
     // Regra de frequência: máximo de 1 pesquisa a cada 15 dias por cliente.
     const cooldownSince = new Date(
-      (input.completedAt ?? new Date()).getTime() -
-        SURVEY_COOLDOWN_DAYS * 24 * 60 * 60 * 1000,
+      completedAt.getTime() - SURVEY_COOLDOWN_DAYS * 24 * 60 * 60 * 1000,
     );
 
     const [recentJob] = await db
@@ -187,7 +224,6 @@ export class PostVisitSurveyV2Service {
       return { scheduled: false, reason: "COOLDOWN_15_DAYS" };
     }
 
-    const completedAt = input.completedAt ?? new Date();
     const scheduledFor = computeSurveyScheduledFor(completedAt, company.timezone);
 
     await this.scheduledJobsRepository.enqueue({

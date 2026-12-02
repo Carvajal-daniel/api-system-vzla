@@ -14,6 +14,7 @@ import { DrizzleTenantWhatsAppChannelsRepository } from "../../../whatsapp/infra
 import { DrizzleWhatsAppConversationsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
 import { DrizzleWhatsAppMessagesRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
 import { WhatsAppClubWelcomeAdapter } from "../../../whatsapp/infra/notifications/whatsapp-club-welcome.adapter.js";
+import { flushWhatsAppOutboxNow } from "../../../whatsapp/infra/scheduler/whatsapp-outbox-scheduler.js";
 import { DrizzlePaymentWebhookRepository } from "../database/drizzle-payment-webhook.repository.js";
 import { PaymentsRepository } from "../database/payments.repository.js";
 
@@ -113,7 +114,10 @@ export async function paymentRoutes(
   const drizzleWebhookRepo = options?.webhookRepository ? null : new DrizzlePaymentWebhookRepository();
   const webhookRepo: PaymentWebhookSettlementRepositoryPort =
     options?.webhookRepository ?? drizzleWebhookRepo!;
-  const processPaymentWebhookUseCase = new ProcessPaymentWebhookUseCase(webhookRepo);
+  const processPaymentWebhookUseCase = new ProcessPaymentWebhookUseCase(
+    webhookRepo,
+    options?.webhookRepository ? undefined : () => flushWhatsAppOutboxNow(20),
+  );
   const simulateApprovalUseCase = new SimulatePaymentApprovalUseCase(
     webhookRepo,
     processPaymentWebhookUseCase,

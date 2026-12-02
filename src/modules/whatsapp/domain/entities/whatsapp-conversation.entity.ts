@@ -20,6 +20,7 @@ export interface WhatsAppConversationProps {
   contactName: string | null;
   status: WhatsAppConversationStatus;
   assignedMode: WhatsAppAssignedMode;
+  humanIntervened: boolean;
   unreadCount: number;
   lastMessageAt: Date;
   aiPausedUntil: Date | null;
@@ -33,6 +34,7 @@ export interface WhatsAppConversationProps {
   offTopicStrikeCount: number;
   misunderstandingCount: number;
   sessionContext: Record<string, unknown> | null;
+  deletedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -58,6 +60,7 @@ export interface WhatsAppConversationDTO {
   contactName: string | null;
   status: WhatsAppConversationStatus;
   assignedMode: WhatsAppAssignedMode;
+  humanIntervened: boolean;
   isAiPaused: boolean;
   humanHandoff: boolean;
   handoffReason?: string | null;
@@ -88,6 +91,7 @@ export class WhatsAppConversation {
     clientId?: string | null;
     contactName?: string | null;
     assignedMode?: WhatsAppAssignedMode;
+    humanIntervened?: boolean;
     status?: WhatsAppConversationStatus;
     unreadCount?: number;
     now?: Date;
@@ -102,6 +106,7 @@ export class WhatsAppConversation {
       contactName: input.contactName?.trim() || null,
       status: input.status ?? "OPEN",
       assignedMode: input.assignedMode ?? "AI_AUTOPILOT",
+      humanIntervened: input.humanIntervened ?? false,
       unreadCount: Math.max(0, input.unreadCount ?? 0),
       lastMessageAt: now,
       aiPausedUntil: null,
@@ -115,6 +120,7 @@ export class WhatsAppConversation {
       offTopicStrikeCount: 0,
       misunderstandingCount: 0,
       sessionContext: null,
+      deletedAt: null,
       createdAt: now,
       updatedAt: now,
     });
@@ -123,6 +129,7 @@ export class WhatsAppConversation {
   public static restore(
     props: Omit<
       WhatsAppConversationProps,
+      | "humanIntervened"
       | "aiPausedUntil"
       | "lastAiSessionAt"
       | "hourlyMessageCount"
@@ -134,10 +141,12 @@ export class WhatsAppConversation {
       | "offTopicStrikeCount"
       | "misunderstandingCount"
       | "sessionContext"
+      | "deletedAt"
     > &
       Partial<
         Pick<
           WhatsAppConversationProps,
+          | "humanIntervened"
           | "aiPausedUntil"
           | "lastAiSessionAt"
           | "hourlyMessageCount"
@@ -149,11 +158,13 @@ export class WhatsAppConversation {
           | "offTopicStrikeCount"
           | "misunderstandingCount"
           | "sessionContext"
+          | "deletedAt"
         >
       >,
   ): WhatsAppConversation {
     return new WhatsAppConversation({
       ...props,
+      humanIntervened: props.humanIntervened ?? false,
       aiPausedUntil: props.aiPausedUntil ?? null,
       lastAiSessionAt: props.lastAiSessionAt ?? null,
       hourlyMessageCount: props.hourlyMessageCount ?? 0,
@@ -165,6 +176,7 @@ export class WhatsAppConversation {
       offTopicStrikeCount: props.offTopicStrikeCount ?? 0,
       misunderstandingCount: props.misunderstandingCount ?? 0,
       sessionContext: props.sessionContext ?? null,
+      deletedAt: props.deletedAt ?? null,
     });
   }
 
@@ -194,6 +206,10 @@ export class WhatsAppConversation {
 
   public get assignedMode(): WhatsAppAssignedMode {
     return this.props.assignedMode;
+  }
+
+  public get humanIntervened(): boolean {
+    return this.props.humanIntervened;
   }
 
   public get unreadCount(): number {
@@ -248,6 +264,10 @@ export class WhatsAppConversation {
     return this.props.sessionContext;
   }
 
+  public get deletedAt(): Date | null {
+    return this.props.deletedAt;
+  }
+
   public get createdAt(): Date {
     return this.props.createdAt;
   }
@@ -284,6 +304,7 @@ export class WhatsAppConversation {
       contactName: this.props.contactName,
       status: this.props.status,
       assignedMode: this.props.assignedMode,
+      humanIntervened: this.props.humanIntervened,
       isAiPaused,
       humanHandoff,
       handoffReason,

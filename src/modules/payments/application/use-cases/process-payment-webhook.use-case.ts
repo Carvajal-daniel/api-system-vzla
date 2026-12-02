@@ -131,7 +131,10 @@ export interface ProcessPaymentWebhookResult {
 // 3. Garante idempotência pelo eventId e executa atualização + caixa (finance) + whatsapp_outbox
 //    na mesma transação, incluindo tratamento de pagamento tardio (reativação vs estorno automático).
 export class ProcessPaymentWebhookUseCase {
-  constructor(private readonly repository: PaymentWebhookSettlementRepositoryPort) {}
+  constructor(
+    private readonly repository: PaymentWebhookSettlementRepositoryPort,
+    private readonly onAfterConfirmed?: () => Promise<unknown>,
+  ) {}
 
   async execute(input: ProcessPaymentWebhookInput): Promise<ProcessPaymentWebhookResult> {
     const now = input.now ?? new Date();
@@ -291,6 +294,12 @@ export class ProcessPaymentWebhookUseCase {
         };
       },
     });
+
+    // Aciona o disparo imediato da fila whatsapp_outbox após o commit da transação,
+    // sem falhar o webhook caso haja oscilação temporária de rede (o scheduler reprocessa).
+    if (txResult.processed && this.onAfterConfirmed) {
+      await this.onAfterConfirmed().catch(() => undefined);
+    }
 
     return {
       processed: txResult.processed,

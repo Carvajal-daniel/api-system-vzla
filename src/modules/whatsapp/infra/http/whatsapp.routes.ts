@@ -23,6 +23,7 @@ import { AnalyzeWhatsAppConversationUseCase } from "../../application/use-cases/
 import { AskBusinessCopilotUseCase } from "../../application/use-cases/ask-business-copilot.use-case.js";
 import { ConfigureDatafyWhatsAppUseCase } from "../../application/use-cases/configure-datafy-whatsapp.use-case.js";
 import { ConnectEvolutionWhatsAppUseCase } from "../../application/use-cases/connect-evolution-whatsapp.use-case.js";
+import { DeleteWhatsAppConversationUseCase } from "../../application/use-cases/delete-whatsapp-conversation.use-case.js";
 import { DisconnectEvolutionWhatsAppUseCase } from "../../application/use-cases/disconnect-evolution-whatsapp.use-case.js";
 import { GetWhatsAppConnectionUseCase } from "../../application/use-cases/get-whatsapp-connection.use-case.js";
 import { GetWhatsAppConversationMessagesUseCase } from "../../application/use-cases/get-whatsapp-conversation-messages.use-case.js";
@@ -366,6 +367,10 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     conversationsRepository,
     turnOrchestrator,
     conversationEnricher,
+  );
+  const deleteConversationUseCase = new DeleteWhatsAppConversationUseCase(
+    conversationsRepository,
+    turnOrchestrator,
   );
 
   // =========================================================================
@@ -723,6 +728,48 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const { id } = conversationIdParamSchema.parse(request.params);
       return manageAiPauseUseCase.resumeAi({
+        companyId: request.actor!.companyId,
+        conversationId: id,
+      });
+    },
+  );
+
+  app.delete(
+    "/v1/whatsapp/conversations/:id",
+    {
+      preHandler: ownerGuard,
+      schema: {
+        tags: ["WhatsApp (Owner)"],
+        summary:
+          "Soft-delete a WhatsApp conversation from the inbox while preserving audit history",
+        security: [{ bearerAuth: [] }],
+        params: {
+          type: "object",
+          required: ["id"],
+          properties: {
+            id: { type: "string", format: "uuid" },
+          },
+        },
+        response: {
+          200: {
+            type: "object",
+            required: ["deleted", "conversationId", "deletedAt"],
+            properties: {
+              deleted: { type: "boolean" },
+              conversationId: { type: "string", format: "uuid" },
+              deletedAt: { type: "string", format: "date-time" },
+            },
+          },
+          404: {
+            type: "object",
+            properties: { message: { type: "string" } },
+          },
+        },
+      },
+    },
+    async (request) => {
+      const { id } = conversationIdParamSchema.parse(request.params);
+      return deleteConversationUseCase.execute({
         companyId: request.actor!.companyId,
         conversationId: id,
       });

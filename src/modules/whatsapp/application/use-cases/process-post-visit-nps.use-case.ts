@@ -70,6 +70,14 @@ export class ProcessPostVisitNpsUseCase implements InboundNpsReplyHandlerPort {
     let failedCount = 0;
 
     for (const appt of eligible) {
+      // Defesa em profundidade (UTC): nunca dispara NPS para agendamento não concluído ou cujo término ainda não ocorreu.
+      if (
+        (appt.status !== undefined && appt.status !== "COMPLETED") ||
+        (appt.endsAt !== undefined && appt.endsAt.getTime() > now.getTime())
+      ) {
+        continue;
+      }
+
       const quota = await this.planQuotaGuard.checkCanSendOutbound(
         appt.companyId,
         now,

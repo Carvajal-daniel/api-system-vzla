@@ -4,6 +4,7 @@ import type {
   WhatsAppConversation,
   WhatsAppConversationStatus,
 } from "../entities/whatsapp-conversation.entity.js";
+import type { WhatsAppMessageDirection } from "../entities/whatsapp-message.entity.js";
 import type { ProactiveOfferSlot } from "../services/proactive-slots.service.js";
 
 export interface ListWhatsAppConversationsFilter {
@@ -15,6 +16,8 @@ export interface ListWhatsAppConversationsFilter {
 export interface WhatsAppConversationListItem {
   conversation: WhatsAppConversation;
   lastMessagePreview: string | null;
+  lastMessageDirection?: WhatsAppMessageDirection | null;
+  hasOutboundReply?: boolean;
 }
 
 export interface WhatsAppConversationsRepository {
@@ -45,6 +48,7 @@ export interface WhatsAppConversationsRepository {
     sentAt: Date;
     assignedMode?: WhatsAppAssignedMode | undefined;
     status?: WhatsAppConversationStatus | undefined;
+    humanIntervened?: boolean | undefined;
   }): Promise<WhatsAppConversation>;
 
   listByCompany(
@@ -72,6 +76,7 @@ export interface WhatsAppConversationsRepository {
     sentAt: Date;
     assignedMode?: WhatsAppAssignedMode | undefined;
     status?: WhatsAppConversationStatus | undefined;
+    humanIntervened?: boolean | undefined;
   }): Promise<WhatsAppConversation | null>;
 
   updateAiPauseState?(input: {
@@ -80,6 +85,7 @@ export interface WhatsAppConversationsRepository {
     aiPausedUntil: Date | null;
     assignedMode?: WhatsAppAssignedMode | undefined;
     status?: WhatsAppConversationStatus | undefined;
+    humanIntervened?: boolean | undefined;
     resetSessionFlags?: boolean | undefined;
   }): Promise<WhatsAppConversation | null>;
 
@@ -101,4 +107,10 @@ export interface WhatsAppConversationsRepository {
     misunderstandingCount?: number | undefined;
     sessionContext?: Record<string, unknown> | null | undefined;
   }): Promise<WhatsAppConversation | null>;
+
+  softDelete?(
+    companyId: string,
+    conversationId: string,
+    deletedAt?: Date,
+  ): Promise<WhatsAppConversation | null>;
 }
