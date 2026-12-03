@@ -37,7 +37,13 @@ const OFFENSE_PATTERNS: readonly RegExp[] = [
 
 const HUMAN_REQUEST_PATTERNS: readonly RegExp[] = [
   /^(atendente|humano|gerente|recep(c|ç)(a|ã)o|pessoa\s+real)$/i,
-  /\b(falar\s+com\s+(um\s+|uma\s+)?(atendente|humano|pessoa|gerente|barbeiro|recep(c|ç)(a|ã)o)|quero\s+atendimento\s+humano|chama\s+o\s+gerente|passa\s+para\s+algu(e|é)m)\b/i,
+  /\b(falar\s+com\s+(o\s+|a\s+|um\s+|uma\s+)?(atendente|humano|pessoa|gerente|barbeiro|recep(c|ç)(a|ã)o)|quero\s+atendimento\s+humano|chama\s+o\s+gerente|passa\s+para\s+algu(e|é)m)\b/i,
+];
+
+// Variações explícitas de pedido de atendimento humano (dono, equipe, responsável, atendente).
+const EXTENDED_HUMAN_REQUEST_PATTERNS: readonly RegExp[] = [
+  /\b(falar|conversar)\s+com\s+(o\s+|a\s+|um\s+|uma\s+|algu[eé]m\s+da\s+)?(dono|dona|propriet[aá]rio|equipe|respons[aá]vel|atendente|humano|pessoa)\b/i,
+  /\b(quero|preciso)\s+(de\s+)?(um\s+|uma\s+)?(atendente|humano|atendimento\s+humano|pessoa\s+real)\b/i,
 ];
 
 const COMPLAINT_PATTERNS: readonly RegExp[] = [
@@ -88,6 +94,14 @@ export function isPureGreetingMessage(message: string): boolean {
   return matchesAny(trimmed, PURE_GREETING_PATTERNS);
 }
 
+// Guarda contra transbordo alucinado pelo LLM: o modo HUMAN só é aceito quando o cliente pediu
+// explicitamente para falar com atendente/humano/equipe/dono ou fez uma reclamação crítica.
+// Saudações, dúvidas comuns, escolhas inválidas e conversa casual nunca justificam transbordo.
+export function isLegitimateHumanHandoff(message: string): boolean {
+  const kind = classifyMessageScope(message);
+  return kind === "HUMAN_REQUEST" || kind === "COMPLAINT";
+}
+
 export function isShortDoubtOrPixCheckMessage(message: string): boolean {
   const trimmed = message.trim();
   if (!trimmed) return false;
@@ -110,7 +124,7 @@ export function classifyMessageScope(message: string): MessageScopeKind {
   if (matchesAny(trimmed, OFFENSE_PATTERNS)) {
     return "OFFENSE";
   }
-  if (matchesAny(trimmed, HUMAN_REQUEST_PATTERNS)) {
+  if (matchesAny(trimmed, HUMAN_REQUEST_PATTERNS) || matchesAny(trimmed, EXTENDED_HUMAN_REQUEST_PATTERNS)) {
     return "HUMAN_REQUEST";
   }
   if (matchesAny(trimmed, COMPLAINT_PATTERNS)) {
@@ -187,16 +201,7 @@ export function evaluateScopeTransition(input: {
   }
 
   // GREETING_OR_ACK não conta como desvio nem altera offTopicStrikeCount.
-  if (input.currentMisunderstandings >= 2 && !input.hasPendingQuestion) {
-    return {
-      kind,
-      action: "HANDOFF_HUMAN",
-      nextStrikes: input.currentStrikes,
-      nextMisunderstandings: input.currentMisunderstandings,
-      handoffReason: "Duas falhas consecutivas de entendimento.",
-    };
-  }
-
+  // Falhas de entendimento nunca disparam transbordo humano automático: a IA reapresenta as opções.
   return {
     kind,
     action: "CONTINUE",

@@ -646,6 +646,48 @@ export function renderCanonicalTemplate(
   return normalizeCanonicalWhatsAppText(raw);
 }
 
+export type GreetingResumeKind =
+  | "PENDING_OPTIONS"
+  | "PENDING_REPLACE"
+  | "UPCOMING_APPOINTMENT"
+  | "CONTINUE";
+
+// Resposta para saudação repetida ("oi" de novo) no mesmo dia: nunca reinicia a abertura genérica
+// e nunca exibe valores, retomando apenas a pendência ativa (opções, substituição ou horário já marcado).
+export function renderGreetingResumeReply(vars: {
+  kind: GreetingResumeKind;
+  nome?: string | null | undefined;
+  servico?: string | null | undefined;
+  profissional?: string | null | undefined;
+  dataHora?: string | null | undefined;
+}): string {
+  const nome = firstNameOnly(vars.nome);
+  const oi = nome ? `Oi, ${nome}! 😊` : "Oi! 😊";
+  let raw: string;
+  switch (vars.kind) {
+    case "PENDING_OPTIONS":
+      raw = `${oi} Ainda estou por aqui aguardando você escolher uma das opções acima (ou me dizer o horário que prefere), ou se precisar de ajuda com algo mais é só falar!`;
+      break;
+    case "PENDING_REPLACE":
+      raw = `${oi} Ainda estou por aqui aguardando você me dizer se prefere *manter* ou *substituir* o seu horário atual. Se precisar de ajuda com algo mais, é só falar!`;
+      break;
+    case "UPCOMING_APPOINTMENT":
+      raw = `${oi} Seu horário de *${vars.servico ?? "atendimento"}* com *${vars.profissional ?? "nossa equipe"}* segue confirmado para *${vars.dataHora ?? "o horário combinado"}*. Posso te ajudar com mais alguma coisa?`;
+      break;
+    default:
+      raw = `${oi} Continuo por aqui! Quer que eu veja horários disponíveis pra você ou posso te ajudar com outra coisa?`;
+  }
+  return normalizeCanonicalWhatsAppText(raw);
+}
+
+// Resposta neutra quando não há vagas nos próximos 14 dias: mantém a IA ativa (sem transbordo humano).
+export function renderNoSlotsReply(nomeRaw?: string | null): string {
+  const nome = firstNameOnly(nomeRaw);
+  return normalizeCanonicalWhatsAppText(
+    `Poxa${nome ? `, ${nome}` : ""}, no momento não encontrei horários livres nos próximos dias. 😕 Se quiser, me diga um dia ou período de sua preferência que eu verifico de novo pra você!`,
+  );
+}
+
 export interface ReplyValidationContext {
   allowedTimes: string[];
   allowedAmountsBrl: string[];

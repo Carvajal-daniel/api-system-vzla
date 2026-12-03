@@ -14,8 +14,11 @@ import {
   formatNumericIcon,
   formatSlotOptions,
   renderCanonicalTemplate,
+  renderGreetingResumeReply,
+  renderNoSlotsReply,
   resolveContextualGreeting,
   validateRenderedReply,
+  type GreetingResumeKind,
   type CanonicalTemplateKey,
 } from "../../domain/services/canonical-templates.service.js";
 import {
@@ -29,6 +32,7 @@ import type {
 } from "../../domain/services/proactive-slots.service.js";
 import {
   evaluateScopeTransition,
+  isLegitimateHumanHandoff,
   isPureGreetingMessage,
   isShortDoubtOrPixCheckMessage,
 } from "../../domain/services/scope-shield.service.js";
@@ -677,10 +681,22 @@ export class DeterministicReceptionistService {
       company.subscriptionPlans?.enabled && (company.subscriptionPlans?.plans?.length ?? 0) > 0,
     );
 
+    // Sem planos do Clube cadastrados: responde normalmente e mantém a IA ativa (não é caso de transbordo).
+    const renderNoClubPlansReply = async (): Promise<DeterministicTurnOutput> => {
+      await saveSession({ pendingQuestion: null, sessionContext: null });
+      return {
+        replyText: `${resolvedName ? `${resolvedName}, n` : "N"}o momento não temos planos do Clube disponíveis para assinatura por aqui. Posso te ajudar a agendar um horário ou tirar alguma dúvida sobre nossos serviços?`,
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    };
+
     const renderClubMethodReply = async (): Promise<DeterministicTurnOutput> => {
       const plan = pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
       if (!plan) {
-        return triggerHumanHandoff("Sem planos ativos para assinatura.");
+        return renderNoClubPlansReply();
       }
       await saveSession({
         pendingQuestion: "PAYMENT_METHOD",
@@ -722,7 +738,20 @@ export class DeterministicReceptionistService {
       extraSessionContext?: Record<string, unknown>;
     }): Promise<DeterministicTurnOutput> => {
       if (params.offer.scenario === "NO_SLOTS_14_DAYS" || params.offer.slots.length === 0) {
-        return triggerHumanHandoff("Sem vagas disponíveis nos próximos 14 dias.");
+        // Sem vagas: responde normalmente e mantém a IA ativa (nunca transborda para humano por agenda cheia).
+        await saveSession({
+          pendingQuestion: null,
+          offerId: null,
+          offeredSlots: null,
+          offerExpiresAt: null,
+        });
+        return {
+          replyText: renderNoSlotsReply(resolvedName),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
       }
 
       const firstSlot = params.offer.slots[0]!;
@@ -810,6 +839,47 @@ export class DeterministicReceptionistService {
 
       return {
         replyText,
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    };
+
+    // Fallback determinístico seguro (nunca transborda para humano): reapresenta a oferta ativa pelo
+    // template canônico (VIP sempre "incluso no plano", sem valores inventados) ou busca vagas novas.
+    const renderSafeFallbackReply = async (): Promise<DeterministicTurnOutput> => {
+      const activeSlots = conversation.offeredSlots ?? [];
+      const offerStillValid =
+        conversation.pendingQuestion === "SLOT" &&
+        activeSlots.length > 0 &&
+        (conversation.offerExpiresAt === null ||
+          conversation.offerExpiresAt.getTime() >= now.getTime());
+      if (offerStillValid) {
+        return renderOfferSlotsReply({
+          offer: {
+            scenario: "TODAY_OTHER",
+            targetDate: activeSlots[0]!.localDate,
+            slots: activeSlots,
+          },
+          includeGreeting: false,
+          isPureGreeting: true,
+        });
+      }
+      if (tools.computeProactiveSlots) {
+        const refreshed = await tools.computeProactiveSlots({ now });
+        return renderOfferSlotsReply({
+          offer: refreshed,
+          includeGreeting: false,
+          isPureGreeting: true,
+        });
+      }
+      return {
+        replyText: renderCanonicalTemplate(
+          "NEW_BOOK",
+          { nome: resolvedName },
+          { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+        ),
         provider: "DETERMINISTIC",
         actions,
         converted: false,
@@ -939,11 +1009,8 @@ export class DeterministicReceptionistService {
 
         const chosenSlot = conversation.offeredSlots?.[slotChoice - 1];
         if (!chosenSlot) {
-          const nextMis = conversation.misunderstandingCount + 1;
-          if (nextMis >= 2) {
-            return triggerHumanHandoff("Cliente escolheu opção inválida repetidamente.");
-          }
-          await saveSession({ misunderstandingCount: nextMis });
+          // Escolha inválida nunca transborda para humano: apenas reapresenta as opções válidas.
+          await saveSession({ misunderstandingCount: conversation.misunderstandingCount + 1 });
           const refreshed = tools.computeProactiveSlots
             ? await tools.computeProactiveSlots({ now })
             : null;
@@ -1210,7 +1277,7 @@ export class DeterministicReceptionistService {
         const plans = company.subscriptionPlans?.plans ?? [];
         const plan = pickHighlightedPlan(plans);
         if (!plan) {
-          return triggerHumanHandoff("Cliente solicitou Clube VIP sem planos cadastrados.");
+          return renderNoClubPlansReply();
         }
         await saveSession({
           pendingQuestion: null,
@@ -1365,6 +1432,14 @@ export class DeterministicReceptionistService {
         return null;
       }
 
+      // Bloqueio de transbordo alucinado: o LLM só pode acionar HUMAN quando o cliente pediu
+      // explicitamente (atendente/humano/equipe/dono) ou fez reclamação crítica. Caso contrário,
+      // descarta a resposta (que provavelmente promete transferência) e usa o fallback seguro.
+      if (aiReply.handoffRequested && !isLegitimateHumanHandoff(latestClientMessage)) {
+        await saveSession({ misunderstandingCount: 0 });
+        return renderSafeFallbackReply();
+      }
+
       // Verifica se alguma ferramenta de pagamento/Pix falhou ou ficou sem código Copia e Cola.
       const paymentAction = [...aiReply.actions].reverse().find((action) =>
         action.tool === "criar_agendamento" || action.tool === "gerar_pagamento_clube");
@@ -1480,23 +1555,43 @@ export class DeterministicReceptionistService {
         };
       }
 
-      const nextMis = conversation.misunderstandingCount + 1;
-      if (nextMis >= 2) {
-        return triggerHumanHandoff("Falha na validação determinística da resposta.");
-      }
-      await saveSession({ misunderstandingCount: nextMis });
-      if (tools.computeProactiveSlots) {
-        const refreshed = await tools.computeProactiveSlots({ now });
-        return renderOfferSlotsReply({
-          offer: refreshed,
-          templateOverride: "OFFER_EXPIRED",
-          includeGreeting: false,
-        });
-      }
-      return null;
+      // Falha na validação determinística NUNCA pausa a IA nem transborda para humano:
+      // descarta o texto do LLM e responde com fallback seguro mantendo AI_AUTOPILOT.
+      await saveSession({ misunderstandingCount: 0 });
+      return renderSafeFallbackReply();
     };
 
     const isPureGreeting = isPureGreetingMessage(latestClientMessage);
+
+    // 3.9 Saudação repetida no mesmo dia (a IA já respondeu hoje): nunca reinicia a abertura genérica,
+    // nunca chama o LLM (evita valores inventados) e retoma com naturalidade a pendência ativa,
+    // preservando a oferta/menu atual na sessão.
+    if (isPureGreeting && !isFirstSessionMessage) {
+      const upcoming = customerCtx?.upcomingAppointments?.[0];
+      const kind: GreetingResumeKind =
+        conversation.pendingQuestion === "REPLACE"
+          ? "PENDING_REPLACE"
+          : conversation.pendingQuestion !== null
+            ? "PENDING_OPTIONS"
+            : upcoming
+              ? "UPCOMING_APPOINTMENT"
+              : "CONTINUE";
+      return {
+        replyText: renderGreetingResumeReply({
+          kind,
+          nome: resolvedName,
+          servico: upcoming?.serviceName,
+          profissional: upcoming?.collaboratorName,
+          dataHora: upcoming
+            ? formatLocalDateTimeLabel(upcoming.localDate, upcoming.localTime, now, company.timezone)
+            : null,
+        }),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    }
 
     // 4. Saudação pura na 1ª mensagem (ou sem pergunta pendente) -> fluxo acolhedor por segmento (nunca USUAL_TIME_TAKEN direto).
     if (isPureGreeting && (isFirstSessionMessage || conversation.pendingQuestion === null)) {
@@ -1673,7 +1768,7 @@ export class DeterministicReceptionistService {
     if (/\b(renovar|assinar(\s+o)?\s+clube|quero\s+assinar|clube\s*vip|^clube$)\b/.test(normMsg)) {
       const plan = pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
       if (!plan) {
-        return triggerHumanHandoff("Sem planos ativos para assinatura.");
+        return renderNoClubPlansReply();
       }
       await saveSession({
         pendingQuestion: "PAYMENT_METHOD",
@@ -1935,11 +2030,8 @@ export class DeterministicReceptionistService {
       }
     }
 
-    const nextMis = conversation.misunderstandingCount + 1;
-    if (nextMis >= 2) {
-      return triggerHumanHandoff("Duas falhas consecutivas de entendimento.");
-    }
-    await saveSession({ misunderstandingCount: nextMis });
+    // Falhas de entendimento nunca transbordam para humano: a IA pede o dia/horário desejado.
+    await saveSession({ misunderstandingCount: conversation.misunderstandingCount + 1 });
     return {
       replyText: renderCanonicalTemplate(
         "NEW_BOOK",

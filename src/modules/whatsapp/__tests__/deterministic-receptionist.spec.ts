@@ -599,7 +599,8 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
     });
     expect(safeReply.replyText).not.toContain("23:45");
     expect(safeReply.replyText).not.toContain("999,00");
-    expect(repo2.conversation.misunderstandingCount).toBe(1);
+    expect(safeReply.handoffRequested).toBeUndefined();
+    expect(repo2.conversation.misunderstandingCount).toBe(0);
   });
 
   it("greets politely on 'Oi' without premature USUAL_TIME_TAKEN and never uses returning copy for NEW_CLIENT", async () => {

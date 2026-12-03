@@ -29,7 +29,15 @@ import {
   DEFAULT_INBOUND_DEBOUNCE_MS,
   WhatsAppAiTurnOrchestrator,
 } from "../services/whatsapp-ai-turn-orchestrator.js";
-import { renderCanonicalTemplate } from "../../domain/services/canonical-templates.service.js";
+import {
+  renderCanonicalTemplate,
+  renderGreetingResumeReply,
+} from "../../domain/services/canonical-templates.service.js";
+import {
+  isLegitimateHumanHandoff,
+  isPureGreetingMessage,
+} from "../../domain/services/scope-shield.service.js";
+import { getLocalDateTimeParts } from "../../../appointments/domain/services/timezone-utils.js";
 import type { DeterministicReceptionistService } from "../services/deterministic-receptionist.service.js";
 import type { AnalyzeWhatsAppConversationUseCase } from "./analyze-whatsapp-conversation.use-case.js";
 
@@ -664,13 +672,20 @@ export class ProcessInboundWhatsAppMessageUseCase {
       return null;
     }
 
-    // Janela deslizante estrita: envia no máximo as últimas 10 mensagens para o modelo.
-    const recentMessages =
+    // Memória do mesmo dia: no máximo as últimas 10 mensagens (até 5 interações), em ordem cronológica,
+    // restritas ao dia local da empresa. Assim a IA nunca responde como se o cliente não tivesse escrito hoje,
+    // e conversas de dias anteriores não contaminam a sessão atual.
+    const todayLocal = getLocalDateTimeParts(params.now, contextBundle.company.timezone).dateString;
+    const recentMessages = (
       await this.messagesRepository.listRecentByConversation(
         params.companyId,
         params.conversation.id,
         10,
-      );
+      )
+    ).filter(
+      (msg) =>
+        getLocalDateTimeParts(msg.sentAt, contextBundle.company.timezone).dateString === todayLocal,
+    );
 
     // Mantém presença "composing" ("digitando...") ativa durante toda a inferência do Gemini
     // (renovando a cada 3500ms) e garante limpeza do timer no bloco finally antes de enviar o texto.
@@ -733,6 +748,28 @@ export class ProcessInboundWhatsAppMessageUseCase {
           now: params.now,
           tools: contextBundle.tools,
         });
+        // Bloqueio de transbordo alucinado: o LLM só pode passar para HUMAN quando o cliente pediu explicitamente.
+        // Além de descartar o handoff, substitui o texto de transferência por fallback seguro mantendo AI_AUTOPILOT.
+        if (aiOutput.handoffRequested && !isLegitimateHumanHandoff(params.latestMessage)) {
+          const { handoffRequested: _ignored, ...rest } = aiOutput;
+          const hasPriorOutboundToday = recentMessages.some((m) => m.direction === "OUTBOUND");
+          const safeReplyText =
+            isPureGreetingMessage(params.latestMessage) && hasPriorOutboundToday
+              ? renderGreetingResumeReply({
+                  kind: "CONTINUE",
+                  nome: params.clientName,
+                })
+              : renderCanonicalTemplate(
+                  "NEW_BOOK",
+                  { nome: params.clientName },
+                  { isFirstSessionMessage: !hasPriorOutboundToday },
+                );
+          aiOutput = {
+            ...rest,
+            replyText: safeReplyText,
+            actions: rest.actions.filter((action) => action.tool !== "request_human_handoff"),
+          };
+        }
       }
     } finally {
       stopComposingHeartbeat();
@@ -757,12 +794,9 @@ export class ProcessInboundWhatsAppMessageUseCase {
         .catch(() => undefined);
     }
 
+    // Concluir agendamento NUNCA pausa a IA: a conversa permanece em AI_AUTOPILOT para atender
+    // novas mensagens do cliente (a preferência legada pauseAiAfterBooking é ignorada).
     let currentConversation = latestConversation;
-    const confirmedAppointment = aiOutput.actions.some((action) => {
-      if (!action.ok || action.tool !== "criar_agendamento") return false;
-      const data = action.data as { status?: string; requiresDeposit?: boolean; pauseAiAfterBooking?: boolean } | undefined;
-      return data?.status === "CONFIRMED" && !data.requiresDeposit && data.pauseAiAfterBooking !== false;
-    });
 
     // Se concluiu agendamento, zera contador horário anti-spam da conversa
     if (aiOutput.converted && this.conversationsRepository.updateHourlyRateLimit) {
@@ -798,15 +832,6 @@ export class ProcessInboundWhatsAppMessageUseCase {
             },
           })) ?? currentConversation;
       }
-    }
-    if (confirmedAppointment && this.conversationsRepository.updateAiPauseState) {
-      currentConversation =
-        (await this.conversationsRepository.updateAiPauseState({
-          companyId: params.companyId,
-          conversationId: currentConversation.id,
-          aiPausedUntil: null,
-          assignedMode: "HUMAN",
-        })) ?? currentConversation;
     }
 
     const paymentAction = [...aiOutput.actions].reverse().find((action) =>
@@ -952,10 +977,10 @@ export class ProcessInboundWhatsAppMessageUseCase {
         companyId: params.companyId,
         conversationId: currentConversation.id,
         sentAt,
-        ...(humanHandoffTriggered || confirmedAppointment
+        ...(humanHandoffTriggered
           ? { assignedMode: "HUMAN" as const }
           : {}),
-        // Marca intervenção humana somente em transbordo real; confirmação de agendamento pela IA mantém false.
+        // Marca intervenção humana somente em transbordo real; confirmação de agendamento mantém AI_AUTOPILOT.
         ...(humanHandoffTriggered ? { humanIntervened: true } : {}),
         status: aiOutput.converted && !handoffForcedOnPaymentFailure ? "CONVERTED" : "WAITING_CLIENT",
       })) ?? currentConversation;

@@ -564,7 +564,7 @@ describe("Inteligência • Atendimento — métricas reais com human_intervened
     expect(handoffRes.conversation.assignedMode).toBe("HUMAN");
     expect(handoffRes.conversation.humanIntervened).toBe(true);
 
-    // Caso B: IA confirma agendamento automaticamente -> assignedMode=HUMAN mas humanIntervened permanece false
+    // Caso B: IA confirma agendamento automaticamente -> permanece em AI_AUTOPILOT e humanIntervened=false
     const confirmAgent: AiBookingAgentPort = {
       async generateReply() {
         return {
@@ -605,6 +605,7 @@ describe("Inteligência • Atendimento — métricas reais com human_intervened
     });
 
     expect(confirmRes.conversation.status).toBe("CONVERTED");
+    expect(confirmRes.conversation.assignedMode).toBe("AI_AUTOPILOT");
     expect(confirmRes.conversation.humanIntervened).toBe(false);
 
     // Verifica os 3 KPIs agregados no summary

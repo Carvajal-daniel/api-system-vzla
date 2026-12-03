@@ -449,7 +449,8 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
   if (rules?.upcomingBlocks) operationalLines.push(`- Bloqueios futuros cadastrados: ${rules.upcomingBlocks}`);
   if (rules?.storeKnowledge) operationalLines.push(`- Conhecimento e observações da loja: ${rules.storeKnowledge}`);
   if (rules?.offerClubToNewClients === false) operationalLines.push("- Não ofereça planos do Clube proativamente a clientes novos; responda sobre eles se perguntarem.");
-  if (rules?.pauseAiAfterBooking === false) operationalLines.push("- A loja optou por manter a IA ativa após a confirmação do agendamento.");
+  // A IA permanece sempre ativa após confirmar o agendamento (pauseAiAfterBooking legado é ignorado).
+  operationalLines.push("- A IA permanece ativa após a confirmação do agendamento; continue atendendo normalmente se o cliente voltar a escrever.");
   const operationalSummary =
     operationalLines.length > 0
       ? `\nRegras operacionais da empresa:\n${operationalLines.join("\n")}\n`
