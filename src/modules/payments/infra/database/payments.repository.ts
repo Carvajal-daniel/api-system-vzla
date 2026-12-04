@@ -22,6 +22,7 @@ import type {
 } from "../../domain/club-subscription-welcome.port.js";
 import type { ChargeReference, GatewayPaymentEvent, PaymentEnvironment, PaymentGatewayPort, PaymentProvider, SubscriptionMethod, WebhookSignatureContext } from "../../domain/payment-gateway.js";
 import { missingPaymentResource, nextMonthlyDate, paymentConflict } from "../../domain/payment-policy.js";
+import { removeLocalPlanCoverFile } from "../../application/use-cases/upload-plan-cover.use-case.js";
 import {
   AsaasPaymentAdapter,
   createAsaasSubaccount,
@@ -235,14 +236,50 @@ export class PaymentsRepository {
     return db.select().from(SubscriptionPlanTable).where(eq(SubscriptionPlanTable.companyId, companyId)).orderBy(SubscriptionPlanTable.name);
   }
 
-  writePlan(companyId: string, fields: { [K in keyof PlanFields]?: PlanFields[K] | undefined }, id?: string) {
-    return db.transaction(async (tx) => {
+  async writePlan(companyId: string, fields: { [K in keyof PlanFields]?: PlanFields[K] | undefined }, id?: string) {
+    const { plan, previousCoverUrl } = await db.transaction(async (tx) => {
       if (fields.includedServiceIds) await assertServices(tx, companyId, fields.includedServiceIds);
-      const [plan] = id
+      let existingCover: string | null = null;
+      if (id && fields.coverImageUrl === null) {
+        const [current] = await tx
+          .select({ coverImageUrl: SubscriptionPlanTable.coverImageUrl })
+          .from(SubscriptionPlanTable)
+          .where(and(eq(SubscriptionPlanTable.companyId, companyId), eq(SubscriptionPlanTable.id, id)))
+          .limit(1);
+        existingCover = current?.coverImageUrl ?? null;
+      }
+      const [saved] = id
         ? await tx.update(SubscriptionPlanTable).set(fields).where(and(eq(SubscriptionPlanTable.companyId, companyId), eq(SubscriptionPlanTable.id, id))).returning()
         : await tx.insert(SubscriptionPlanTable).values({ ...fields, companyId, name: fields.name! }).returning();
+      if (!saved) throw missingPaymentResource("SUBSCRIPTION_PLAN_NOT_FOUND");
+      return { plan: saved, previousCoverUrl: existingCover };
+    });
+
+    if (fields.coverImageUrl === null && previousCoverUrl) {
+      await removeLocalPlanCoverFile(previousCoverUrl);
+    }
+
+    return plan;
+  }
+
+  // Atualiza exclusivamente a imagem de capa de um plano pertencente ao tenant autenticado.
+  updatePlanCover(companyId: string, planId: string, coverImageUrl: string | null) {
+    return db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ coverImageUrl: SubscriptionPlanTable.coverImageUrl })
+        .from(SubscriptionPlanTable)
+        .where(and(eq(SubscriptionPlanTable.companyId, companyId), eq(SubscriptionPlanTable.id, planId)))
+        .limit(1);
+      if (!current) throw missingPaymentResource("SUBSCRIPTION_PLAN_NOT_FOUND");
+
+      const [plan] = await tx
+        .update(SubscriptionPlanTable)
+        .set({ coverImageUrl })
+        .where(and(eq(SubscriptionPlanTable.companyId, companyId), eq(SubscriptionPlanTable.id, planId)))
+        .returning();
       if (!plan) throw missingPaymentResource("SUBSCRIPTION_PLAN_NOT_FOUND");
-      return plan;
+
+      return { plan, previousCoverUrl: current.coverImageUrl ?? null };
     });
   }
 

@@ -35,6 +35,9 @@ export const CANONICAL_TEMPLATE_KEYS = [
   "OFF_TOPIC_1",
   "OFF_TOPIC_2",
   "HUMAN",
+  "CONTEXTUAL_SLOTS",
+  "ASK_CPF",
+  "INVALID_CPF",
 ] as const;
 
 export type CanonicalTemplateKey = (typeof CANONICAL_TEMPLATE_KEYS)[number];
@@ -80,6 +83,7 @@ export interface CanonicalTemplateVars {
   showRemainingValue?: boolean | undefined;
   showClubWelcomeSlots?: boolean | undefined;
   showClubOption?: boolean | undefined;
+  showHabitualPairLine?: boolean | undefined;
   priceAlreadyInformedInOffer?: boolean | undefined;
   depositOutcome?: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE" | null | undefined;
   prazoEstornoHoras?: number | null | undefined;
@@ -354,8 +358,9 @@ export function renderCanonicalTemplate(
     }
 
     case "FREQUENT_WELCOME": {
+      // Só personaliza a frase de hábito quando há >= 3 atendimentos concluídos com aquela exata combinação serviço + profissional.
       const habitualLine =
-        vars.servico && vars.profissional
+        vars.showHabitualPairLine && vars.servico && vars.profissional
           ? `Sempre ótimo cuidar do seu *${vars.servico}* com *${vars.profissional}*!`
           : null;
       raw = [
@@ -641,6 +646,57 @@ export function renderCanonicalTemplate(
       raw = `Claro${nome ? `, ${nome}` : ""}! Encaminhei sua conversa para nossa equipe com o resumo anotado para você não precisar repetir nada. Em instantes alguém continua por aqui!`;
       break;
     }
+
+    case "CONTEXTUAL_SLOTS": {
+      // Template neutro para oferta/retomada de vagas no meio da conversa (ou cliente novo com vagas reais), sem nunca disparar boas-vindas.
+      const depositLine =
+        vars.showDepositNotice && vars.valorSinal
+          ? `• *Sinal via Pix:* *${vars.valorSinal}*`
+          : null;
+      const outOfPlanLine =
+        vars.showOutOfPlanNotice && vars.valor
+          ? `Este serviço ou dia está fora da cobertura do plano: valor avulso de *${vars.valor}*, sem sinal.`
+          : null;
+      const clubLine = vars.showClubOption
+        ? '👑 *Assinar o Clube VIP* (economize e não pague sinal) — responda *"quero assinar o clube"* para ver o plano e escolher Cartão ou Pix.'
+        : null;
+      const planLabel = vars.planoNome?.trim() || "plano";
+      const serviceHeader =
+        vars.servico && vars.valor
+          ? vars.showClubCoveredLine
+            ? `*${vars.servico}* _(incluso no ${planLabel})_ com *${vars.profissional ?? "nossa equipe"}*`
+            : `*${vars.servico}* (*${vars.valor}*) com *${vars.profissional ?? "nossa equipe"}*`
+          : vars.servico
+            ? `*${vars.servico}* com *${vars.profissional ?? "nossa equipe"}*`
+            : `horários com *${vars.profissional ?? "nossa equipe"}*`;
+      raw = [
+        `${nomePrefixComma}separei estes horários livres para *${(vars.dia ?? "hoje").toLowerCase()}* (${serviceHeader}):`,
+        vars.vagas ?? "",
+        ...(depositLine ? [depositLine] : []),
+        ...(outOfPlanLine ? [outOfPlanLine] : []),
+        ...(clubLine ? [clubLine] : []),
+        "",
+        "Responda com o *número da opção* (ou o horário direto) para confirmar, ou me diga outro dia/profissional.",
+      ].join("\n");
+      break;
+    }
+
+    case "ASK_CPF": {
+      const targetLabel =
+        vars.servico && vars.dataHora
+          ? `*${vars.servico}* (${vars.dataHora})`
+          : vars.planoNome
+            ? `*${vars.planoNome}*`
+            : "sua reserva";
+      const depositPart = vars.valorSinal ? ` de *${vars.valorSinal}*` : "";
+      raw = `Perfeito${nome ? `, ${nome}` : ""}! Para gerar o Pix do sinal${depositPart} e garantir ${targetLabel}, me informe por favor o seu *CPF* (somente os 11 números).`;
+      break;
+    }
+
+    case "INVALID_CPF": {
+      raw = `${nomePrefixComma}o CPF informado não é válido. Por favor, confira e envie novamente os *11 dígitos do seu CPF* (ex: 12345678901) para eu gerar o Pix e confirmar sua reserva.`;
+      break;
+    }
   }
 
   return normalizeCanonicalWhatsAppText(raw);
@@ -704,8 +760,24 @@ function normalizeTimeToken(raw: string): string {
   return `${h!.padStart(2, "0")}:${m!}`;
 }
 
-function normalizeMoneyToken(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
+function parseMoneyTokenToCents(raw: string): number | null {
+  const cleaned = raw
+    .replace(/r\$/gi, "")
+    .replace(/\breais\b/gi, "")
+    .trim();
+  if (!cleaned) return null;
+  // Formato brasileiro com milhares (ex.: 1.250,00 ou 1.250) ou decimal com vírgula/ponto (ex.: 50,00 / 50.00 / 50)
+  let normalized: string;
+  if (cleaned.includes(",")) {
+    normalized = cleaned.replace(/\./g, "").replace(",", ".");
+  } else if (/^\d{1,3}(?:\.\d{3})+$/.test(cleaned)) {
+    normalized = cleaned.replace(/\./g, "");
+  } else {
+    normalized = cleaned;
+  }
+  const value = Number(normalized);
+  if (!Number.isFinite(value) || value < 0) return null;
+  return Math.round(value * 100);
 }
 
 // Validador anti-alucinação (Seção 1.2):
@@ -735,12 +807,17 @@ export function validateRenderedReply(
     }
   }
 
-  const allowedAmounts = new Set(allowedContext.allowedAmountsBrl.map(normalizeMoneyToken));
-  const moneyMatches = text.match(/R\$\s?\d+(?:\.\d{3})*,\d{2}/g) ?? [];
-  for (const m of moneyMatches) {
-    const normalized = normalizeMoneyToken(m);
-    if (!allowedAmounts.has(normalized)) {
-      violations.push(`Valor monetário não presente no contexto: ${normalized}`);
+  const allowedAmountsCents = new Set<number>();
+  for (const rawAllowed of allowedContext.allowedAmountsBrl) {
+    const cents = parseMoneyTokenToCents(rawAllowed);
+    if (cents !== null) allowedAmountsCents.add(cents);
+  }
+  const currencyMatches = text.match(/R\$\s*\d+(?:\.\d{3})*(?:[.,]\d{1,2})?/gi) ?? [];
+  const reaisMatches = text.match(/\b\d+(?:\.\d{3})*(?:[.,]\d{1,2})?\s*reais\b/gi) ?? [];
+  for (const m of [...currencyMatches, ...reaisMatches]) {
+    const cents = parseMoneyTokenToCents(m);
+    if (cents !== null && !allowedAmountsCents.has(cents)) {
+      violations.push(`Valor monetário não presente no contexto: ${m.trim()}`);
     }
   }
 

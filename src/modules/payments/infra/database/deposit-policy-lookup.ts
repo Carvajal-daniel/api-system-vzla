@@ -29,8 +29,51 @@ function isOnlineProviderOperational(
   return true;
 }
 
-// Compara telefones brasileiros de forma flexível (com/sem +55 e últimos 10 ou 11 dígitos)
-// para reconhecer clientes e assinantes independentemente do formato salvo.
+// Extrai DDD (2 dígitos) + últimos 8 dígitos de telefones brasileiros, tolerando prefixo 55 e 9º dígito.
+export function extractBrazilianPhoneKey(rawPhone: string): {
+  ddd: string;
+  last8: string;
+  canonicalKey: string;
+} | null {
+  const digits = rawPhone.replace(/\D/g, "");
+  if (digits.length < 10) return null;
+  const withoutCountry =
+    digits.length >= 12 && digits.startsWith("55") ? digits.slice(2) : digits;
+  if (withoutCountry.length < 10) return null;
+  const ddd = withoutCountry.slice(0, 2);
+  const last8 = withoutCountry.slice(-8);
+  return { ddd, last8, canonicalKey: `${ddd}${last8}` };
+}
+
+// Compara dois telefones brasileiros tolerando prefixo +55 e presença/ausência do 9º dígito.
+export function phonesMatchBrazilianFlexible(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const digitsA = a.replace(/\D/g, "");
+  const digitsB = b.replace(/\D/g, "");
+  if (!digitsA || !digitsB) return false;
+  if (digitsA === digitsB) return true;
+  const keyA = extractBrazilianPhoneKey(digitsA);
+  const keyB = extractBrazilianPhoneKey(digitsB);
+  if (keyA && keyB) {
+    return keyA.canonicalKey === keyB.canonicalKey;
+  }
+  return digitsA.length >= 10 && digitsB.length >= 10 && digitsA.slice(-10) === digitsB.slice(-10);
+}
+
+// Compara telefones brasileiros por chave canônica (DDD + últimos 8 dígitos) sem usar OR,
+// tolerando prefixo +55 e presença/ausência do 9º dígito em uma única igualdade SQL.
+export function buildCanonicalBrazilianPhoneSqlMatch(
+  column: AnyColumn,
+  normalizedPhoneDigits: string,
+): SQL {
+  const colDigits = sql`regexp_replace(${column}, '[^0-9]', '', 'g')`;
+  const canonicalExpr = (expr: SQL) =>
+    sql`CASE WHEN LENGTH(${expr}) >= 12 AND LEFT(${expr}, 2) = '55' THEN SUBSTRING(${expr} FROM 3 FOR 2) || RIGHT(${expr}, 8) ELSE LEFT(${expr}, 2) || RIGHT(${expr}, 8) END`;
+  return sql`${canonicalExpr(colDigits)} = ${canonicalExpr(sql`${normalizedPhoneDigits}::text`)}`;
+}
+
+// Compara telefones brasileiros de forma flexível (com/sem +55, com/sem 9º dígito via DDD + últimos 8 dígitos)
+// para reconhecer clientes, agendamentos e assinantes independentemente do formato salvo.
 export function buildFlexiblePhoneMatch(column: AnyColumn, rawPhone: string): SQL {
   const digits = rawPhone.replace(/\D/g, "");
   const dbDigits = sql`REGEXP_REPLACE(${column}, '\\D', '', 'g')`;
@@ -44,6 +87,13 @@ export function buildFlexiblePhoneMatch(column: AnyColumn, rawPhone: string): SQ
   if (digits.length >= 11) {
     const last11 = digits.slice(-11);
     conditions.push(sql`RIGHT(${dbDigits}, 11) = ${last11}`);
+  }
+
+  const brKey = extractBrazilianPhoneKey(digits);
+  if (brKey) {
+    conditions.push(
+      sql`(CASE WHEN LENGTH(${dbDigits}) >= 12 AND LEFT(${dbDigits}, 2) = '55' THEN SUBSTRING(${dbDigits} FROM 3 FOR 2) ELSE LEFT(${dbDigits}, 2) END = ${brKey.ddd} AND RIGHT(${dbDigits}, 8) = ${brKey.last8})`,
+    );
   }
 
   return or(...conditions)!;

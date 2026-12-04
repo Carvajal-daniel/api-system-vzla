@@ -26,7 +26,7 @@ import {
   AppointmentTable,
 } from "../schema/appointments-schema.js";
 
-import { AppointmentPolicyService } from "../../../domain/services/appointment-policy.service.js";
+import { AppointmentPolicyError, AppointmentPolicyService } from "../../../domain/services/appointment-policy.service.js";
 import { getLocalDateTimeParts } from "../../../domain/services/timezone-utils.js";
 import { recordSaasTelemetry } from "../../../../billing/infra/database/repositories/drizzle-saas-telemetry.repository.js";
 import { ClientTable } from "../../../../clients/infra/database/schema/clients-schema.js";
@@ -227,6 +227,25 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         }
 
         const toReplace = Array.from(toReplaceById.values());
+        // Proteção contra substituição silenciosa na Recepcionista IA:
+        // se o cliente já possui agendamento ativo (CONFIRMED, PENDING ou PENDING_PAYMENT) e não confirmou explicitamente
+        // a substituição (confirmReplace !== true), bloqueia a criação sem cancelar o horário atual.
+        if (toReplace.length > 0 && policy.ai && policy.confirmReplace !== true) {
+          const existing = toReplace[0]!;
+          throw new AppointmentPolicyError(
+            "ACTIVE_APPOINTMENT_EXISTS",
+            "O cliente já possui um agendamento ativo. Pergunte se deseja manter o horário atual ou substituir pelo novo antes de criar.",
+            {
+              id: existing.id,
+              startsAt: existing.startsAt.toISOString(),
+              endsAt: existing.endsAt.toISOString(),
+              serviceId: existing.serviceId,
+              serviceName: existing.serviceNameSnapshot,
+              collaboratorId: existing.collaboratorId,
+              status: existing.status,
+            },
+          );
+        }
         if (toReplace.length > 0 && !deferReplacementUntilPaid) {
           await tx.update(AppointmentTable).set({
             status: "CANCELED",

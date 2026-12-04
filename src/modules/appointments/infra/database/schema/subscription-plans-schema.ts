@@ -16,6 +16,8 @@ export const SubscriptionPlanTable = pgTable("subscription_plans", {
   gracePeriodDays: integer("grace_period_days").default(3).notNull(),
   // Permite segundo agendamento no mesmo dia para dependentes (ex: Combo Pai & Filho).
   allowMultipleBookingsPerDay: boolean("allow_multiple_bookings_per_day").default(false).notNull(),
+  // Imagem de capa opcional do plano (caminho relativo /uploads/club-plans/... ou URL externa).
+  coverImageUrl: text("cover_image_url"),
 }, (table) => [
   primaryKey({ columns: [table.companyId, table.id] }),
   check("subscription_plans_price_cents_check", sql`${table.priceCents} >= 0`),

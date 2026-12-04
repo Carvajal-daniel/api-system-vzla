@@ -22,6 +22,7 @@ export class AppointmentPolicyError extends DomainError {
   constructor(
     reason:
       | "SUBSCRIBER_ACTIVE_APPOINTMENT_EXISTS"
+      | "ACTIVE_APPOINTMENT_EXISTS"
       | "CLIENT_SAME_DAY_BOOKING_EXISTS"
       | "DEPENDENT_NAME_REQUIRED"
       | "PLAN_DAY_RESTRICTED"

@@ -24,6 +24,7 @@ export interface ClientHabitProfile {
   preferredCollaboratorName: string | null;
   preferredServiceId: string | null;
   preferredServiceName: string | null;
+  preferredPairCompletedCount?: number;
   completedVisitsAnalyzed: number;
   completedVisitsLast45Days: number;
 }
@@ -124,6 +125,7 @@ export function computeClientHabit(input: {
       preferredCollaboratorName: null,
       preferredServiceId: null,
       preferredServiceName: null,
+      preferredPairCompletedCount: 0,
       completedVisitsAnalyzed: 0,
       completedVisitsLast45Days,
     };
@@ -169,6 +171,15 @@ export function computeClientHabit(input: {
     recent.map((v) => ({ id: v.serviceId, name: v.serviceName })),
     input.activeServiceIds,
   );
+  // Conta quantos atendimentos concluídos possuem exatamente a combinação (serviço preferido + profissional preferido).
+  const preferredPairCompletedCount =
+    preferredService && preferredCollaborator
+      ? sortedDesc.filter(
+          (v) =>
+            v.serviceId === preferredService.id &&
+            v.collaboratorId === preferredCollaborator.id,
+        ).length
+      : 0;
 
   return {
     preferredPeriod: effectivePeriod,
@@ -188,6 +199,7 @@ export function computeClientHabit(input: {
     preferredCollaboratorName: preferredCollaborator?.name ?? null,
     preferredServiceId: preferredService?.id ?? null,
     preferredServiceName: preferredService?.name ?? null,
+    preferredPairCompletedCount,
     completedVisitsAnalyzed: recent.length,
     completedVisitsLast45Days,
   };

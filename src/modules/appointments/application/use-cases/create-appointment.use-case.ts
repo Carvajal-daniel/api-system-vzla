@@ -75,6 +75,7 @@ export class CreateAppointmentUseCase {
       dependentName: input.dependentName,
       isGuest: input.isGuest,
       payFullPrice: input.payFullPrice,
+      confirmReplace: input.confirmReplace,
       ai: input.actorSource === "WHATSAPP_AI",
       initialStatus: input.initialStatus ?? "CONFIRMED",
       holdExpiresAt: input.holdExpiresAt,
@@ -102,6 +103,7 @@ export class CreateAppointmentUseCase {
     ai?: boolean;
     isGuest?: boolean | undefined;
     payFullPrice?: boolean | undefined;
+    confirmReplace?: boolean | undefined;
     publicDetails?: PublicBookingDetails | undefined;
     now: Date;
   }): Promise<AppointmentOutputDTO> {
@@ -274,6 +276,7 @@ export class CreateAppointmentUseCase {
       dependentName: trimmedDependent,
       isGuest: params.isGuest,
       payFullPrice: params.payFullPrice,
+      confirmReplace: params.confirmReplace,
       onReplacedAppointment: (replaced) => {
         replacedAppointment = replaced;
       },

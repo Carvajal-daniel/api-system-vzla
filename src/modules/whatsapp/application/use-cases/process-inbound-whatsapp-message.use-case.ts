@@ -855,8 +855,19 @@ export class ProcessInboundWhatsAppMessageUseCase {
     }
 
     // Se o gateway falhou ou não retornou Pix Copia e Cola, NUNCA promete "Pix a seguir" — aciona PAYMENT_ERROR e transbordo.
+    // Erros recuperáveis de fluxo (CPF obrigatório/inválido, conflito de horário ou agendamento ativo) NUNCA disparam PAYMENT_ERROR nem pausam a IA.
+    const recoverablePaymentCodes = new Set([
+      "PAYMENT_CUSTOMER_DOCUMENT_REQUIRED",
+      "INVALID_CPF",
+      "SLOT_CONFLICT",
+      "ACTIVE_APPOINTMENT_EXISTS",
+      "CLIENT_BLOCKED",
+      "COLLABORATOR_BLOCKED",
+    ]);
     const pixGenerationFailed =
-      expectsPix && (!paymentAction?.ok || !rawSecondBubble);
+      expectsPix &&
+      (!paymentAction?.ok || !rawSecondBubble) &&
+      !(paymentData?.code && recoverablePaymentCodes.has(paymentData.code));
 
     let paymentSummary: string;
     if (pixGenerationFailed) {

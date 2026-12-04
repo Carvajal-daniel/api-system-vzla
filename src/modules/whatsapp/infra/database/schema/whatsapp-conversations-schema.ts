@@ -23,7 +23,13 @@ export type WhatsAppConversationStatus =
   | "ARCHIVED";
 
 export type WhatsAppAssignedMode = "AI_AUTOPILOT" | "HUMAN";
-export type PendingConversationQuestion = "MENU" | "SLOT" | "REPLACE" | "PAYMENT_METHOD";
+export type PendingConversationQuestion =
+  | "MENU"
+  | "SLOT"
+  | "REPLACE"
+  | "PAYMENT_METHOD"
+  | "CPF"
+  | "CANCEL";
 
 // Armazena o estado conversacional 1-a-1 por empresa e telefone normalizado (VO Phone).
 export const WhatsAppConversationsTable = pgTable(

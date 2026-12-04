@@ -45,12 +45,15 @@ import {
   isActiveClubSubscriber,
 } from "../../../payments/domain/deposit-policy.service.js";
 import {
+  buildCanonicalBrazilianPhoneSqlMatch,
   buildFlexiblePhoneMatch,
   evaluateTenantDepositForClient,
   findActiveClubSubscriptionByPhone,
   findLatestClubSubscriptionByPhone,
   loadTenantDepositPolicy,
+  phonesMatchBrazilianFlexible,
 } from "../../../payments/infra/database/deposit-policy-lookup.js";
+import { isValidCpf } from "../../domain/services/cpf-validator.service.js";
 import { PaymentsRepository } from "../../../payments/infra/database/payments.repository.js";
 import { CollaboratorServiceTable } from "../../../services/infra/database/schema/collaborator-services-schema.js";
 import { ServiceTable } from "../../../services/infra/database/schema/services-schema.js";
@@ -67,6 +70,7 @@ import {
   type AvailabilitySlotCandidate,
 } from "../../domain/services/proactive-slots.service.js";
 import type {
+  AiBookingClosedAppointment,
   AiBookingCollaboratorSummary,
   AiBookingCompanyContext,
   AiBookingCustomerAppointment,
@@ -527,7 +531,7 @@ export class DrizzleAiBookingContextProvider
       phone,
     );
 
-    const [clientRows, conversationRows, historyRows, upcomingResult, latestSubscription] =
+    const [clientRows, conversationRows, historyRows, upcomingResult, recentClosedAppointments, latestSubscription] =
       await Promise.all([
         db
           .select({
@@ -586,6 +590,12 @@ export class DrizzleAiBookingContextProvider
           timezone: params.timezone,
           // Retrocede 2h para incluir agendamentos de hoje em caso de atraso do cliente.
           now: new Date(params.now.getTime() - 2 * 60 * 60 * 1000),
+        }),
+        this.listRecentClosedAppointments({
+          companyId: params.companyId,
+          customerPhone: params.customerPhone,
+          timezone: params.timezone,
+          now: params.now,
         }),
         findLatestClubSubscriptionByPhone(params.companyId, params.customerPhone, params.now),
       ]);
@@ -933,19 +943,98 @@ export class DrizzleAiBookingContextProvider
       activePackagesOrTags,
       todayAppointments,
       upcomingAppointments: activeAppointments,
+      recentClosedAppointments,
     };
   }
 
-  // Busca agendamentos futuros ativos (PENDING/CONFIRMED) do cliente na empresa, normalizando os dígitos do telefone.
+  // Busca os últimos 3 agendamentos cancelados/expirados nos últimos 7 dias para contextualizar falas como "Eu tinha um".
+  async listRecentClosedAppointments(input: {
+    companyId: string;
+    customerPhone: string;
+    now?: Date | undefined;
+    timezone?: string | undefined;
+  }): Promise<AiBookingClosedAppointment[]> {
+    const phone = normalizeCustomerPhone(input.customerPhone);
+    if (!phone) return [];
+
+    let timezone = input.timezone;
+    if (!timezone) {
+      const [companyRow] = await db
+        .select({ timezone: CompanyTable.timezone })
+        .from(CompanyTable)
+        .where(eq(CompanyTable.id, input.companyId))
+        .limit(1);
+      if (!companyRow) return [];
+      timezone = companyRow.timezone;
+    }
+
+    const referenceNow = input.now ?? new Date();
+    const sevenDaysAgo = new Date(referenceNow.getTime() - 7 * 24 * 60 * 60 * 1000);
+
+    const rows = await db
+      .select({
+        appointmentId: AppointmentTable.id,
+        serviceName: AppointmentTable.serviceNameSnapshot,
+        collaboratorName: CollaboratorTable.name,
+        startsAt: AppointmentTable.startsAt,
+        status: AppointmentTable.status,
+        cancellationReason: AppointmentTable.cancellationReason,
+        updatedAt: AppointmentTable.updatedAt,
+      })
+      .from(AppointmentTable)
+      .innerJoin(
+        CollaboratorTable,
+        and(
+          eq(AppointmentTable.collaboratorId, CollaboratorTable.id),
+          eq(AppointmentTable.companyId, CollaboratorTable.companyId),
+        ),
+      )
+      .where(
+        and(
+          eq(AppointmentTable.companyId, input.companyId),
+          eq(AppointmentTable.status, "CANCELED"),
+          gte(AppointmentTable.updatedAt, sevenDaysAgo),
+          buildCanonicalBrazilianPhoneSqlMatch(AppointmentTable.clientPhone, phone),
+        ),
+      )
+      .orderBy(desc(AppointmentTable.updatedAt))
+      .limit(3);
+
+    return rows.map((row) => {
+      const parts = getLocalDateTimeParts(row.startsAt, timezone);
+      const hh = String(parts.hour).padStart(2, "0");
+      const mm = String(parts.minute).padStart(2, "0");
+      return {
+        appointmentId: row.appointmentId,
+        serviceName: row.serviceName,
+        collaboratorName: row.collaboratorName,
+        localDate: parts.dateString,
+        localTime: `${hh}:${mm}`,
+        startsAt: row.startsAt.toISOString(),
+        status: row.status,
+        cancellationReason: row.cancellationReason ?? null,
+        updatedAt:
+          row.updatedAt instanceof Date
+            ? row.updatedAt.toISOString()
+            : row.startsAt.toISOString(),
+      };
+    });
+  }
+
+  // Busca agendamentos futuros ativos (PENDING/PENDING_PAYMENT/CONFIRMED) do cliente na empresa,
+  // usando matching brasileiro flexível (DDD + últimos 8 dígitos, tolerando +55 e 9º dígito).
   async listCustomerUpcomingAppointments(input: {
     companyId: string;
     customerPhone: string;
     now?: Date | undefined;
     timezone?: string | undefined;
-  }): Promise<{ appointments: AiBookingCustomerAppointment[] }> {
+  }): Promise<{
+    appointments: AiBookingCustomerAppointment[];
+    recentClosedAppointments: AiBookingClosedAppointment[];
+  }> {
     const phone = normalizeCustomerPhone(input.customerPhone);
     if (!phone) {
-      return { appointments: [] };
+      return { appointments: [], recentClosedAppointments: [] };
     }
 
     let timezone = input.timezone;
@@ -956,13 +1045,13 @@ export class DrizzleAiBookingContextProvider
         .where(eq(CompanyTable.id, input.companyId))
         .limit(1);
       if (!companyRow) {
-        return { appointments: [] };
+        return { appointments: [], recentClosedAppointments: [] };
       }
       timezone = companyRow.timezone;
     }
 
     const referenceNow = input.now ?? new Date();
-    const [rows, settingsPrefRow] = await Promise.all([
+    const [rows, settingsPrefRow, recentClosedAppointments] = await Promise.all([
       db
         .select({
           appointmentId: AppointmentTable.id,
@@ -986,7 +1075,7 @@ export class DrizzleAiBookingContextProvider
             eq(AppointmentTable.companyId, input.companyId),
             inArray(AppointmentTable.status, ["PENDING", "PENDING_PAYMENT", "CONFIRMED"]),
             gte(AppointmentTable.startsAt, referenceNow),
-            sql`RIGHT(regexp_replace(${AppointmentTable.clientPhone}, '[^0-9]', '', 'g'), 10) = RIGHT(${phone}, 10)`,
+            buildCanonicalBrazilianPhoneSqlMatch(AppointmentTable.clientPhone, phone),
           ),
         )
         .orderBy(asc(AppointmentTable.startsAt)),
@@ -996,6 +1085,12 @@ export class DrizzleAiBookingContextProvider
         .where(eq(CompanySettingsTable.companyId, input.companyId))
         .limit(1)
         .then((res) => res[0] ?? null),
+      this.listRecentClosedAppointments({
+        companyId: input.companyId,
+        customerPhone: input.customerPhone,
+        timezone,
+        now: referenceNow,
+      }),
     ]);
 
     const autoRefundHours = settingsPrefRow?.preferences?.onlinePayment?.autoRefundHours ?? 24;
@@ -1056,6 +1151,7 @@ export class DrizzleAiBookingContextProvider
           depositRefundEligible,
         };
       }),
+      recentClosedAppointments,
     };
   }
 
@@ -1167,10 +1263,12 @@ export class DrizzleAiBookingContextProvider
       return concurrent;
     };
 
-    const customerPhone = normalizeCustomerPhone(clientPhone);
     const requireCustomerAppointment = async (appointmentId: string) => {
       const appointment = await this.appointmentsRepository.findById(companyId, appointmentId);
-      if (!customerPhone || !appointment || normalizeCustomerPhone(appointment.clientPhone) !== customerPhone) {
+      if (
+        !appointment ||
+        !phonesMatchBrazilianFlexible(appointment.clientPhone, clientPhone)
+      ) {
         throw new Error("Agendamento não encontrado para este número de WhatsApp.");
       }
     };
@@ -1597,6 +1695,7 @@ export class DrizzleAiBookingContextProvider
         isGuest,
         payFullPrice,
         document,
+        confirmReplace,
       }) => {
         // Guarda de perfil 360º: impede agendamento automático para clientes bloqueados.
         if (normalizedCustomerContext.isBlocked) {
@@ -1605,6 +1704,17 @@ export class DrizzleAiBookingContextProvider
             code: "CLIENT_BLOCKED",
             error:
               "😔 Seu cadastro está temporariamente bloqueado para novos agendamentos. Por favor, entre em contato com a nossa recepção para atendimento.",
+            availableSlots: [],
+          };
+        }
+
+        // Validação algorítmica de CPF antes de tocar a agenda ou o gateway de pagamento.
+        if (document !== undefined && document.trim().length > 0 && !isValidCpf(document)) {
+          return {
+            success: false,
+            code: "INVALID_CPF",
+            error:
+              "O CPF informado não é válido. Peça ao cliente para conferir e enviar novamente os 11 dígitos do CPF.",
             availableSlots: [],
           };
         }
@@ -1760,6 +1870,7 @@ export class DrizzleAiBookingContextProvider
             dependentName,
             isGuest,
             payFullPrice,
+            confirmReplace,
             notes: notes?.trim() || "Agendado via WhatsApp IA",
             initialStatus: requiresDeposit ? "PENDING_PAYMENT" : "CONFIRMED",
             holdExpiresAt: requiresDeposit ? new Date(bookingNow.getTime() + 15 * 60_000) : null,
@@ -1870,6 +1981,7 @@ export class DrizzleAiBookingContextProvider
             const refreshedSlots = await loadAvailableSlots();
             return {
               success: false,
+              code: "SLOT_CONFLICT",
               error: "Horário já ocupado na agenda",
               availableSlots: refreshedSlots,
             };
@@ -1879,6 +1991,14 @@ export class DrizzleAiBookingContextProvider
       },
 
       createClubPayment: async ({ action, planId, paymentMethod, document }) => {
+        if (document !== undefined && document.trim().length > 0 && !isValidCpf(document)) {
+          return {
+            ok: false,
+            code: "INVALID_CPF",
+            message:
+              "O CPF informado não é válido. Peça ao cliente para conferir e enviar novamente os 11 dígitos do CPF.",
+          };
+        }
         if (!depositPolicy.hasActivePaymentProvider) {
           return {
             ok: false,

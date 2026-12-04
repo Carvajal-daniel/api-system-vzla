@@ -42,7 +42,7 @@ const HUMAN_REQUEST_PATTERNS: readonly RegExp[] = [
 
 // Variações explícitas de pedido de atendimento humano (dono, equipe, responsável, atendente).
 const EXTENDED_HUMAN_REQUEST_PATTERNS: readonly RegExp[] = [
-  /\b(falar|conversar)\s+com\s+(o\s+|a\s+|um\s+|uma\s+|algu[eé]m\s+da\s+)?(dono|dona|propriet[aá]rio|equipe|respons[aá]vel|atendente|humano|pessoa)\b/i,
+  /\b(falar|conversar)\s+com\s+(o\s+|a\s+|um\s+|uma\s+|algu[eé]m\s+da\s+)?(dono|dona|propriet[aá]rio|equipe|respons[aá]vel|atendente|humano|pessoa|gerente|barbeiro|recep(c|ç)(a|ã)o)\b/i,
   /\b(quero|preciso)\s+(de\s+)?(um\s+|uma\s+)?(atendente|humano|atendimento\s+humano|pessoa\s+real)\b/i,
 ];
 

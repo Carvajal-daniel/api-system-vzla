@@ -1,4 +1,5 @@
 import { AppointmentPolicyError } from "../../../appointments/domain/services/appointment-policy.service.js";
+import { isValidCpf } from "../../domain/services/cpf-validator.service.js";
 import type {
   AiBookingAgentInput,
   AiBookingServiceCategoryGroup,
@@ -209,7 +210,7 @@ export const AI_BOOKING_TOOL_DEFINITIONS: AiToolDefinition[] = [
   {
     name: "consultar_meus_agendamentos",
     description:
-      "Localiza automaticamente os agendamentos futuros ativos (PENDING ou CONFIRMED) do cliente atual usando o telefone da conversa no WhatsApp. Use sempre antes de cancelar, reagendar ou informar horários já marcados do cliente.",
+      "Localiza automaticamente os agendamentos futuros ativos (PENDING, PENDING_PAYMENT ou CONFIRMED) e também os últimos agendamentos cancelados/expirados recentes (recentClosedAppointments) do cliente atual usando o telefone da conversa no WhatsApp. Use sempre antes de cancelar, reagendar ou quando o cliente mencionar um horário anterior ('Eu tinha um').",
     parameters: {
       type: "object",
       properties: {},
@@ -268,7 +269,12 @@ export const AI_BOOKING_TOOL_DEFINITIONS: AiToolDefinition[] = [
         },
         document: {
           type: "string",
-          description: "CPF ou CNPJ do cliente (apenas dígitos) quando exigido pelo gateway para gerar o Pix do sinal.",
+          description: "CPF válido do cliente (11 dígitos) quando exigido pelo gateway para gerar o Pix do sinal.",
+        },
+        confirmReplace: {
+          type: "boolean",
+          description:
+            "Verdadeiro SOMENTE depois que o cliente confirmou explicitamente que deseja substituir seu agendamento ativo atual por um novo horário.",
         },
       },
       required: ["serviceId", "collaboratorId", "startsAt", "localDate", "localTime"],
@@ -623,6 +629,29 @@ export function buildAiBookingSystemPrompt(input: AiBookingAgentInput): string {
   } else {
     customerLines.push("- Agendamentos futuros ativos do cliente: nenhum.");
   }
+  if (customerCtx?.recentClosedAppointments && customerCtx.recentClosedAppointments.length > 0) {
+    const closedList = customerCtx.recentClosedAppointments
+      .map(
+        (appt) =>
+          `[id: ${appt.appointmentId}] ${appt.localDate} às ${appt.localTime} — ${appt.serviceName} com ${appt.collaboratorName} (status: ${appt.status}${appt.cancellationReason ? `, motivo: ${appt.cancellationReason}` : ""})`,
+      )
+      .join("\n  ");
+    customerLines.push(
+      `- Agendamentos recentemente cancelados ou expirados (últimos 7 dias):\n  ${closedList}`,
+    );
+  }
+  if (input.sessionState) {
+    customerLines.push(`- Estado atual da máquina de estados: ${input.sessionState.conversationState}`);
+    if (input.sessionState.activeDraft) {
+      customerLines.push(`- Rascunho ativo da negociação (activeDraft): ${JSON.stringify(input.sessionState.activeDraft)}`);
+    }
+    if (input.sessionState.offeredSlots && input.sessionState.offeredSlots.length > 0) {
+      const slotsText = input.sessionState.offeredSlots
+        .map((s, i) => `${i + 1}) ${s.localDate} ${s.localTime} — ${s.serviceName} com ${s.collaboratorName} (id: ${s.collaboratorId})`)
+        .join("; ");
+      customerLines.push(`- Últimas opções de horários oferecidas nesta conversa: ${slotsText}`);
+    }
+  }
   if (customerCtx?.clientSegment === "HAS_ACTIVE_APPOINTMENT" && customerCtx.upcomingAppointments?.length) {
     customerLines.push("- Prioridade: informe imediatamente o próximo agendamento ativo com serviço, profissional, data e hora. Pergunte se deseja confirmar, remarcar, cancelar ou falar com a equipe. Não abra fluxo de novo agendamento.");
   }
@@ -958,7 +987,15 @@ export async function dispatchAiBookingToolCall(
           input: rawArgs,
           ok: true,
           summary: `${data.slots.length} horário(s) disponível(is) em ${date}.`,
-          data: { date, totalSlots: data.slots.length, slotTimes, nextAvailableTimes },
+          data: {
+            date,
+            serviceId,
+            collaboratorId,
+            totalSlots: data.slots.length,
+            slotTimes,
+            nextAvailableTimes,
+            slots: data.slots,
+          },
         });
         return { result: data, converted: false };
       }
@@ -976,6 +1013,23 @@ export async function dispatchAiBookingToolCall(
       }
 
       case "criar_agendamento": {
+        const rawDoc = rawArgs.document ? String(rawArgs.document).replace(/\D/g, "") || undefined : undefined;
+        if (rawDoc && !isValidCpf(rawDoc)) {
+          const invalidCpfData = {
+            success: false as const,
+            code: "INVALID_CPF",
+            error: "O CPF informado não é válido. Peça ao cliente para conferir e enviar os 11 dígitos do CPF.",
+            availableSlots: [],
+          };
+          actions.push({
+            tool: "criar_agendamento",
+            input: rawArgs,
+            ok: false,
+            summary: invalidCpfData.error,
+            data: invalidCpfData,
+          });
+          return { result: invalidCpfData, converted: false };
+        }
         const data = await tools.createAppointment({
           serviceId: String(rawArgs.serviceId ?? ""),
           collaboratorId: String(rawArgs.collaboratorId ?? ""),
@@ -987,7 +1041,8 @@ export async function dispatchAiBookingToolCall(
           notes: rawArgs.notes ? String(rawArgs.notes) : undefined,
           isGuest: rawArgs.isGuest === true,
           payFullPrice: rawArgs.payFullPrice === true,
-          document: rawArgs.document ? String(rawArgs.document).replace(/\D/g, "") || undefined : undefined,
+          confirmReplace: rawArgs.confirmReplace === true,
+          document: rawDoc,
         });
         if (data.success === false) {
           actions.push({
@@ -1028,11 +1083,27 @@ export async function dispatchAiBookingToolCall(
         const action = actionRaw === "RENEW" ? "RENEW" : "SUBSCRIBE";
         const methodRaw = String(rawArgs.paymentMethod ?? "PIX").toUpperCase();
         const paymentMethod = methodRaw === "CREDIT_CARD" ? "CREDIT_CARD" : "PIX";
+        const rawDoc = rawArgs.document ? String(rawArgs.document).replace(/\D/g, "") || undefined : undefined;
+        if (rawDoc && !isValidCpf(rawDoc)) {
+          const invalidCpfData = {
+            ok: false,
+            code: "INVALID_CPF",
+            message: "O CPF informado não é válido. Peça ao cliente para conferir e enviar os 11 dígitos do CPF.",
+          };
+          actions.push({
+            tool: "gerar_pagamento_clube",
+            input: rawArgs,
+            ok: false,
+            summary: invalidCpfData.message,
+            data: invalidCpfData,
+          });
+          return { result: invalidCpfData, converted: false };
+        }
         const data = await tools.createClubPayment({
           action,
           planId: rawArgs.planId ? String(rawArgs.planId).trim() || undefined : undefined,
           paymentMethod,
-          document: rawArgs.document ? String(rawArgs.document).replace(/\D/g, "") || undefined : undefined,
+          document: rawDoc,
         });
         actions.push({
           tool: "gerar_pagamento_clube",

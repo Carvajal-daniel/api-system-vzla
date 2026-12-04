@@ -9,6 +9,7 @@ import {
   type PaymentWebhookSettlementRepositoryPort,
 } from "../../application/use-cases/process-payment-webhook.use-case.js";
 import { SimulatePaymentApprovalUseCase } from "../../application/use-cases/simulate-payment-approval.use-case.js";
+import { UploadPlanCoverUseCase } from "../../application/use-cases/upload-plan-cover.use-case.js";
 import { EvolutionWhatsAppAdapter } from "../../../whatsapp/infra/adapters/whatsapp/evolution-whatsapp.adapter.js";
 import { DrizzleTenantWhatsAppChannelsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
 import { DrizzleWhatsAppConversationsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
@@ -33,6 +34,8 @@ const planFields = z.object({
   maxMonthlyUses: z.number().int().min(0).max(10000).nullable(),
   allowMultipleBookingsPerDay: z.boolean(),
   active: z.boolean(),
+  // Remoção explícita de capa via PATCH; upload de novas capas usa POST /subscription-plans/:id/cover.
+  coverImageUrl: z.null().optional(),
 });
 
 const newPlan = planFields.extend({
@@ -111,6 +114,7 @@ export async function paymentRoutes(
         new DrizzleWhatsAppMessagesRepository(),
       );
   const repository = options?.repository ?? new PaymentsRepository(fetch, clubWelcomeAdapter);
+  const uploadPlanCoverUseCase = new UploadPlanCoverUseCase(repository);
   const drizzleWebhookRepo = options?.webhookRepository ? null : new DrizzlePaymentWebhookRepository();
   const webhookRepo: PaymentWebhookSettlementRepositoryPort =
     options?.webhookRepository ?? drizzleWebhookRepo!;
@@ -136,6 +140,63 @@ export async function paymentRoutes(
   app.patch("/subscription-plans/:id", owner, async (request) => {
     const payload = planFields.partial().refine((changes) => Object.keys(changes).length > 0).parse(request.body);
     return repository.writePlan(request.actor!.companyId, payload, id.parse(request.params).id);
+  });
+
+  app.post("/subscription-plans/:id/cover", {
+    ...owner,
+    schema: {
+      tags: ["Club Subscriptions"],
+      summary: "Upload optional cover image for a subscription plan (JPEG, PNG, WEBP, max 5MB)",
+      security: [{ bearerAuth: [] }],
+      params: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+        },
+      },
+      response: {
+        200: {
+          type: "object",
+          properties: {
+            id: { type: "string", format: "uuid" },
+            companyId: { type: "string", format: "uuid" },
+            name: { type: "string" },
+            description: { type: ["string", "null"] },
+            priceCents: { type: "integer" },
+            billingCycle: { type: "string" },
+            includedServiceIds: { type: "array", items: { type: "string" } },
+            maxMonthlyUses: { type: ["integer", "null"] },
+            active: { type: "boolean" },
+            allowedDaysOfWeek: { type: ["array", "null"], items: { type: "integer" } },
+            gracePeriodDays: { type: "integer" },
+            allowMultipleBookingsPerDay: { type: "boolean" },
+            coverImageUrl: { type: ["string", "null"] },
+          },
+        },
+        400: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } },
+        401: { type: "object", properties: { message: { type: "string" } } },
+        403: { type: "object", properties: { message: { type: "string" } } },
+        404: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } },
+      },
+    },
+  }, async (request) => {
+    const planId = id.parse(request.params).id;
+    const file = await request.file();
+    if (!file) {
+      throw new PaymentError(
+        "Nenhum arquivo enviado no corpo da requisição.",
+        "VALIDATION",
+        "PLAN_COVER_FILE_REQUIRED",
+      );
+    }
+    const buffer = await file.toBuffer();
+    return uploadPlanCoverUseCase.execute({
+      companyId: request.actor!.companyId,
+      planId,
+      mimetype: file.mimetype,
+      buffer,
+    });
   });
 
   app.get("/client-subscriptions", owner, async (request) => {

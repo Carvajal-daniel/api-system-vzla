@@ -10,7 +10,112 @@ export type WhatsAppConversationStatus =
   | "ARCHIVED";
 
 export type WhatsAppAssignedMode = "AI_AUTOPILOT" | "HUMAN";
-export type PendingConversationQuestion = "MENU" | "SLOT" | "REPLACE" | "PAYMENT_METHOD";
+export type PendingConversationQuestion =
+  | "MENU"
+  | "SLOT"
+  | "REPLACE"
+  | "PAYMENT_METHOD"
+  | "CPF"
+  | "CANCEL";
+
+export type ConversationState =
+  | "IDLE"
+  | "AWAITING_MENU_CHOICE"
+  | "AWAITING_SLOT_CHOICE"
+  | "AWAITING_CPF"
+  | "AWAITING_PIX_PAYMENT"
+  | "AWAITING_REPLACE_CONFIRMATION"
+  | "AWAITING_CANCEL_CONFIRMATION"
+  | "AWAITING_PAYMENT_METHOD";
+
+export interface ActiveBookingDraft {
+  serviceId?: string | null;
+  serviceName?: string | null;
+  collaboratorId?: string | null;
+  collaboratorName?: string | null;
+  localDate?: string | null;
+  localTime?: string | null;
+  startsAt?: string | null;
+  priceCents?: number | null;
+  depositCents?: number | null;
+  isCoveredByClub?: boolean | null;
+  awaitingCpfFor?: "DEPOSIT" | "CLUB" | null;
+  planId?: string | null;
+  planName?: string | null;
+  clubAction?: "SUBSCRIBE" | "RENEW" | null;
+  replacingAppointmentId?: string | null;
+  previousDepositPaidCents?: number | null;
+  confirmReplace?: boolean | null;
+}
+
+// Sincroniza o estado explícito da máquina de estados com `pendingQuestion` e `sessionContext.conversationState`.
+export function resolveConversationState(conversation: {
+  pendingQuestion: PendingConversationQuestion | null;
+  sessionContext: Record<string, unknown> | null;
+}): ConversationState {
+  const explicit = conversation.sessionContext?.conversationState;
+  if (
+    explicit === "IDLE" ||
+    explicit === "AWAITING_MENU_CHOICE" ||
+    explicit === "AWAITING_SLOT_CHOICE" ||
+    explicit === "AWAITING_CPF" ||
+    explicit === "AWAITING_PIX_PAYMENT" ||
+    explicit === "AWAITING_REPLACE_CONFIRMATION" ||
+    explicit === "AWAITING_CANCEL_CONFIRMATION" ||
+    explicit === "AWAITING_PAYMENT_METHOD"
+  ) {
+    return explicit;
+  }
+  switch (conversation.pendingQuestion) {
+    case "MENU":
+      return "AWAITING_MENU_CHOICE";
+    case "SLOT":
+      return "AWAITING_SLOT_CHOICE";
+    case "CPF":
+      return "AWAITING_CPF";
+    case "REPLACE":
+      return "AWAITING_REPLACE_CONFIRMATION";
+    case "CANCEL":
+      return "AWAITING_CANCEL_CONFIRMATION";
+    case "PAYMENT_METHOD":
+      return "AWAITING_PAYMENT_METHOD";
+    default:
+      return "IDLE";
+  }
+}
+
+export function mapConversationStateToPendingQuestion(
+  state: ConversationState,
+): PendingConversationQuestion | null {
+  switch (state) {
+    case "AWAITING_MENU_CHOICE":
+      return "MENU";
+    case "AWAITING_SLOT_CHOICE":
+      return "SLOT";
+    case "AWAITING_CPF":
+      return "CPF";
+    case "AWAITING_REPLACE_CONFIRMATION":
+      return "REPLACE";
+    case "AWAITING_CANCEL_CONFIRMATION":
+      return "CANCEL";
+    case "AWAITING_PAYMENT_METHOD":
+      return "PAYMENT_METHOD";
+    case "AWAITING_PIX_PAYMENT":
+    case "IDLE":
+    default:
+      return null;
+  }
+}
+
+export function extractActiveBookingDraft(
+  sessionContext: Record<string, unknown> | null | undefined,
+): ActiveBookingDraft | null {
+  const raw = sessionContext?.activeDraft;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  return raw as ActiveBookingDraft;
+}
 
 export interface WhatsAppConversationProps {
   id: string;

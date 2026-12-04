@@ -1,7 +1,14 @@
 import type { AppointmentPolicyConflict } from "../../../appointments/domain/services/appointment-policy.service.js";
+import type {
+  ActiveBookingDraft,
+  ConversationState,
+} from "../../domain/entities/whatsapp-conversation.entity.js";
 import type { ClientSegment } from "../../domain/services/client-segmentation.service.js";
 import type { ClientHabitProfile } from "../../domain/services/habit-engine.service.js";
-import type { ProactiveSlotsResult } from "../../domain/services/proactive-slots.service.js";
+import type {
+  ProactiveOfferSlot,
+  ProactiveSlotsResult,
+} from "../../domain/services/proactive-slots.service.js";
 
 export interface AiBookingServiceSummary {
   id: string;
@@ -134,6 +141,7 @@ export interface AiBookingCustomerContext {
   activePackagesOrTags?: string[];
   todayAppointments?: AiBookingCustomerAppointment[];
   upcomingAppointments?: AiBookingCustomerAppointment[];
+  recentClosedAppointments?: AiBookingClosedAppointment[];
 }
 
 export interface AiBookingCompanyContext {
@@ -193,6 +201,18 @@ export interface AiBookingCustomerAppointment {
   depositPaidCents?: number;
   usesClubBenefit?: boolean;
   depositRefundEligible?: boolean | null;
+}
+
+export interface AiBookingClosedAppointment {
+  appointmentId: string;
+  serviceName: string;
+  collaboratorName: string;
+  localDate: string;
+  localTime: string;
+  startsAt: string;
+  status: string;
+  cancellationReason: string | null;
+  updatedAt: string;
 }
 
 export interface AiBookingAvailabilitySlot {
@@ -301,6 +321,7 @@ export interface AiBookingToolExecutor {
 
   listCustomerUpcomingAppointments(): Promise<{
     appointments: AiBookingCustomerAppointment[];
+    recentClosedAppointments?: AiBookingClosedAppointment[];
   }>;
 
   createAppointment(input: {
@@ -315,6 +336,7 @@ export interface AiBookingToolExecutor {
     isGuest?: boolean | undefined;
     payFullPrice?: boolean | undefined;
     document?: string | undefined;
+    confirmReplace?: boolean | undefined;
   }): Promise<AiBookingCreateAppointmentResult>;
 
   createClubPayment?(input: {
@@ -379,6 +401,12 @@ export interface AiBookingToolExecutor {
   }>;
 }
 
+export interface AiBookingSessionStateSnapshot {
+  conversationState: ConversationState;
+  activeDraft: ActiveBookingDraft | null;
+  offeredSlots: ProactiveOfferSlot[] | null;
+}
+
 export interface AiBookingAgentInput {
   company: AiBookingCompanyContext;
   client: {
@@ -390,6 +418,7 @@ export interface AiBookingAgentInput {
   latestClientMessage: string;
   now: Date;
   tools: AiBookingToolExecutor;
+  sessionState?: AiBookingSessionStateSnapshot | undefined;
 }
 
 export interface AiBookingTokenUsage {

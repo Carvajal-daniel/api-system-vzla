@@ -80,6 +80,7 @@ export interface CreateInternalAppointmentInputDTO {
   dependentName?: string | undefined;
   isGuest?: boolean | undefined;
   payFullPrice?: boolean | undefined;
+  confirmReplace?: boolean | undefined;
   initialStatus?: InitialAppointmentStatusValue | undefined;
   holdExpiresAt?: Date | null | undefined;
   replacesAppointmentId?: string | null | undefined;
