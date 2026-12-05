@@ -80,6 +80,21 @@ export interface PostVisitSurveyRepositoryPort {
   }): Promise<{ id: string }>;
 }
 
+export interface PostVisitDetractorHook {
+  onDetractorRatingSubmitted(input: {
+    companyId: string;
+    appointmentId?: string | null | undefined;
+    clientId?: string | null | undefined;
+    clientName: string;
+    clientPhone?: string | null | undefined;
+    serviceName: string;
+    collaboratorName?: string | null | undefined;
+    rating: number;
+    comment?: string | null | undefined;
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 // Blindagem de Reputação em 2 Passos:
 // 1) Ao fechar comanda, agenda pesquisa 1..5 para 2 horas depois.
 // 2) Na camada L0 (0 tokens), intercepta resposta numérica 1..5 nas últimas 24h:
@@ -90,6 +105,7 @@ export class PostVisitSurveyUseCase {
   constructor(
     private readonly repository: PostVisitSurveyRepositoryPort,
     private readonly notificationPort: OperationsNotificationPort,
+    private readonly onDetractorRating?: PostVisitDetractorHook,
   ) {}
 
   async scheduleForClosedOrder(input: {
@@ -248,6 +264,23 @@ export class PostVisitSurveyUseCase {
         },
       });
       ownerAlertId = alert.id;
+
+      if (this.onDetractorRating) {
+        await this.onDetractorRating
+          .onDetractorRatingSubmitted({
+            companyId: input.companyId,
+            appointmentId: activeSurvey.appointmentId,
+            clientId: activeSurvey.clientId,
+            clientName: activeSurvey.clientName,
+            clientPhone: activeSurvey.clientPhone || input.phone,
+            serviceName: activeSurvey.serviceName,
+            collaboratorName: activeSurvey.collaboratorName,
+            rating: parsed.score,
+            comment: parsed.feedbackText,
+            now,
+          })
+          .catch(() => undefined);
+      }
     }
 
     const replyText = buildPostVisitSurveyL0Reply({

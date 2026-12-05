@@ -1,4 +1,8 @@
+import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
+import { db } from "../../../../shared/database/database.js";
+import { getLocalDateTimeParts } from "../../../appointments/domain/services/timezone-utils.js";
+import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
 import { DrizzleTenantUsageRepository } from "../../../billing/infra/database/repositories/drizzle-tenant-usage.repository.js";
 import { ProcessAppointmentRemindersUseCase } from "../../../whatsapp/application/use-cases/process-appointment-reminders.use-case.js";
@@ -16,7 +20,11 @@ import { DrizzleWhatsAppConversationsRepository } from "../../../whatsapp/infra/
 import { DrizzleWhatsAppMessagesRepository } from "../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
 import { GenerateDailyOwnerBriefingUseCase } from "../../application/use-cases/generate-daily-owner-briefing.use-case.js";
 import { ProactiveIntelligenceUseCase } from "../../application/use-cases/proactive-intelligence.use-case.js";
+import { ProactiveOwnerAlertsUseCase } from "../../application/use-cases/proactive-owner-alerts.use-case.js";
 import { RetentionClassifierUseCase } from "../../application/use-cases/retention-classifier.use-case.js";
+import { ManagerToolsService } from "../../application/services/manager-tools.service.js";
+import { DrizzleOwnerWhatsAppRepository } from "../database/repositories/drizzle-owner-whatsapp.repository.js";
+import { DrizzlePendingCopilotActionsRepository } from "../database/repositories/drizzle-pending-copilot-actions.repository.js";
 import { GeminiIntelligenceAdapter } from "../ai/gemini-intelligence.adapter.js";
 import { DrizzleIntelligenceDataRepository } from "../database/repositories/drizzle-intelligence-data.repository.js";
 import { DrizzleProactiveInsightsRepository } from "../database/repositories/drizzle-proactive-insights.repository.js";
@@ -126,6 +134,19 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
     conversationsRepository,
     messagesRepository,
   );
+  const managerTools = new ManagerToolsService(
+    new DrizzlePendingCopilotActionsRepository(),
+    dataRepository,
+    hybridGateway,
+    planQuotaGuard,
+  );
+  const proactiveOwnerAlertsUseCase = new ProactiveOwnerAlertsUseCase(
+    new DrizzleOwnerWhatsAppRepository(),
+    managerTools,
+    hybridGateway,
+    aiAdapter,
+    planQuotaGuard,
+  );
 
   const inFlightJobs = new Set<string>();
   const lastRunDateByJob = new Map<string, string>();
@@ -157,51 +178,63 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
   };
 
   const checkDailyJobs = async (): Promise<void> => {
-    const clock = getSaoPauloClock();
+    const now = new Date();
+    const activeCompanies = await db
+      .select({ id: CompanyTable.id, timezone: CompanyTable.timezone })
+      .from(CompanyTable)
+      .where(eq(CompanyTable.isActive, true));
 
-    // 08:00 (America/Sao_Paulo): Motor Proativo de Insights seguido do Briefing Diário do Dono.
-    if (
-      clock.hour === 8 &&
-      clock.minute >= 0 &&
-      lastRunDateByJob.get("morning_insights_and_briefing") !== clock.dateKey
-    ) {
-      lastRunDateByJob.set("morning_insights_and_briefing", clock.dateKey);
-      await runWithLock("morning_insights_and_briefing", async () => {
-        const tenantIds = await dataRepository.listActiveTenantIds();
-        for (const tenantId of tenantIds) {
-          try {
-            await proactiveIntelligenceUseCase.refreshForTenant(tenantId);
-            await dailyBriefingUseCase.executeForTenant(tenantId);
-          } catch (error) {
-            app.log.error(
-              error,
-              `[Scheduler] Erro no ciclo matinal (insights + briefing) para tenant ${tenantId}`,
-            );
-          }
-        }
-      });
-    }
+    for (const company of activeCompanies) {
+      const tz = company.timezone || SCHEDULER_TIMEZONE;
+      const local = getLocalDateTimeParts(now, tz);
 
-    // 10:00 (America/Sao_Paulo): Varredura de Resgate de Clientes Sumidos em 3 Trilhas.
-    if (
-      clock.hour === 10 &&
-      clock.minute >= 0 &&
-      lastRunDateByJob.get("daily_retention_rescue") !== clock.dateKey
-    ) {
-      lastRunDateByJob.set("daily_retention_rescue", clock.dateKey);
-      await runWithLock("daily_retention_rescue", async () => {
-        const tenantIds = await dataRepository.listActiveTenantIds();
-        for (const tenantId of tenantIds) {
-          try {
-            await retentionClassifierUseCase.executeForTenant(tenantId);
-          } catch (error) {
-            app.log.error(
-              error,
-              `[Scheduler] Erro no resgate de retenção para tenant ${tenantId}`,
+      // 08:00 no fuso da empresa: Motor Proativo de Insights + Briefing Matinal do Dono.
+      const morningKey = `${company.id}:morning_insights_and_briefing`;
+      if (
+        local.hour === 8 &&
+        local.minute >= 0 &&
+        lastRunDateByJob.get(morningKey) !== local.dateString
+      ) {
+        lastRunDateByJob.set(morningKey, local.dateString);
+        void runWithLock(morningKey, async () => {
+          await proactiveIntelligenceUseCase.refreshForTenant(company.id);
+          const ownerResult =
+            await proactiveOwnerAlertsUseCase.sendMorningBriefingForCompany(
+              company.id,
             );
+          if (ownerResult.sentCount === 0) {
+            await dailyBriefingUseCase.executeForTenant(company.id);
           }
-        }
-      });
+        });
+      }
+
+      // 10:00 no fuso da empresa: Varredura de Resgate de Clientes Sumidos em 3 Trilhas.
+      const retentionKey = `${company.id}:daily_retention_rescue`;
+      if (
+        local.hour === 10 &&
+        local.minute >= 0 &&
+        lastRunDateByJob.get(retentionKey) !== local.dateString
+      ) {
+        lastRunDateByJob.set(retentionKey, local.dateString);
+        void runWithLock(retentionKey, async () => {
+          await retentionClassifierUseCase.executeForTenant(company.id);
+        });
+      }
+
+      // 20:30 no fuso da empresa: Fechamento Noturno consolidado no WhatsApp do Dono.
+      const nightlyKey = `${company.id}:nightly_owner_summary`;
+      if (
+        (local.hour > 20 || (local.hour === 20 && local.minute >= 30)) &&
+        local.hour < 23 &&
+        lastRunDateByJob.get(nightlyKey) !== local.dateString
+      ) {
+        lastRunDateByJob.set(nightlyKey, local.dateString);
+        void runWithLock(nightlyKey, async () => {
+          await proactiveOwnerAlertsUseCase.sendNightlySummaryForCompany(
+            company.id,
+          );
+        });
+      }
     }
   };
 

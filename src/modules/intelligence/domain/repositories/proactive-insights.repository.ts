@@ -6,11 +6,13 @@ import type {
   CreateProactiveInsightRecordInput,
   ProactiveInsightRecord,
 } from "../entities/proactive-insight.types.js";
+import type { ProactiveInsightScope } from "../../application/services/insight-enrichment.service.js";
 
 export interface ListProactiveInsightsParams {
   tenantId: string;
   module?: AiProactiveInsightModule | undefined;
   status?: AiProactiveInsightStatus | undefined;
+  scope?: ProactiveInsightScope | undefined;
   limit?: number | undefined;
 }
 
@@ -35,6 +37,12 @@ export interface ProactiveInsightsRepository {
     type: string,
     now?: Date,
   ): Promise<boolean>;
+
+  findPendingByTypeAndTitle(
+    tenantId: string,
+    type: string,
+    title: string,
+  ): Promise<ProactiveInsightRecord | null>;
 
   create(
     input: CreateProactiveInsightRecordInput,

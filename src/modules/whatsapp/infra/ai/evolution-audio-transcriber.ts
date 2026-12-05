@@ -31,7 +31,13 @@ async function readErrorBody(response: Response): Promise<string> {
   }
 }
 
-export async function transcribeEvolutionAudio(input: {
+export interface ExtractedEvolutionAudio {
+  base64: string;
+  mimeType: string;
+}
+
+// Extrai o base64 e o mimeType de um áudio recebido via webhook Evolution (WEBHOOK_BASE64 ou /chat/getBase64FromMediaMessage).
+export async function extractEvolutionAudioBase64(input: {
   apiUrl: string;
   apiKey: string;
   instanceName: string;
@@ -40,16 +46,14 @@ export async function transcribeEvolutionAudio(input: {
   key?: EvolutionMediaMessageKey;
   message: EvolutionAudioMessage;
   mediaBase64?: string | undefined;
-  geminiApiKey?: string;
-  geminiModel?: string;
   fetcher?: typeof fetch;
   logger?: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
-}): Promise<string | null> {
+}): Promise<ExtractedEvolutionAudio | null> {
   const fetcher = input.fetcher ?? fetch;
   const media = input.message.audioMessage ?? input.message.pttMessage ?? input.message;
   if (!input.message.audioMessage && !input.message.pttMessage && !input.message.base64 && !input.mediaBase64) return null;
 
-  // Prefere a mÃ­dia jÃ¡ enviada no webhook (WEBHOOK_BASE64=true). A URL de mÃ­dia do WhatsApp Ã© criptografada e nunca deve ser baixada diretamente.
+  // Prefere a mídia já enviada no webhook (WEBHOOK_BASE64=true). A URL de mídia do WhatsApp é criptografada e nunca deve ser baixada diretamente.
   const messageMediaBase64 = typeof input.message.media === "string"
     ? input.message.media
     : input.message.media?.base64;
@@ -147,10 +151,30 @@ export async function transcribeEvolutionAudio(input: {
   }
   const base64 = stripDataUrlPrefix(encoded).replace(/\s+/g, "");
   if (!base64) throw new Error("Evolution returned an empty audio base64 value");
+  const mimeType = ((payloadMimeType ?? media.mimetype ?? "audio/ogg").split(";")[0] ?? "").trim() || "audio/ogg";
+  return { base64, mimeType };
+}
 
+export async function transcribeEvolutionAudio(input: {
+  apiUrl: string;
+  apiKey: string;
+  instanceName: string;
+  remoteJid: string;
+  messageId: string;
+  key?: EvolutionMediaMessageKey;
+  message: EvolutionAudioMessage;
+  mediaBase64?: string | undefined;
+  geminiApiKey?: string;
+  geminiModel?: string;
+  fetcher?: typeof fetch;
+  logger?: Pick<FastifyBaseLogger, "info" | "warn" | "error">;
+}): Promise<string | null> {
+  const fetcher = input.fetcher ?? fetch;
+  const extracted = await extractEvolutionAudioBase64(input);
+  if (!extracted) return null;
+  const { base64, mimeType } = extracted;
   const apiKey = input.geminiApiKey?.trim() ?? getGeminiApiKey();
   if (!apiKey) throw new Error("GEMINI_API_KEY is not configured for audio transcription");
-  const mimeType = ((payloadMimeType ?? media.mimetype ?? "audio/ogg").split(";")[0] ?? "").trim() || "audio/ogg";
   // Usa o modelo configurado em GEMINI_MODEL (padrÃ£o gemini-3.5-flash-lite), evitando modelos legados descontinuados.
   const model = input.geminiModel?.trim() || getAiEnv().geminiModel;
   input.logger?.info({

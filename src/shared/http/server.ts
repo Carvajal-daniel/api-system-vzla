@@ -2,7 +2,6 @@ import "dotenv/config";
 import { and, eq } from "drizzle-orm";
 import { db } from "../database/database.js";
 import { AppointmentTable } from "../../modules/appointments/infra/database/schema/appointments-schema.js";
-import { registerForgottenAppointmentsScheduler } from "../../modules/appointments/infra/scheduler/forgotten-appointments-scheduler.js";
 import { registerIntelligenceScheduler } from "../../modules/intelligence/infra/scheduler/intelligence-scheduler.js";
 import { registerScheduledJobsWorker } from "../../modules/operations/infra/scheduler/scheduled-jobs-worker.js";
 import { MessagingService } from "../../modules/whatsapp/application/services/messaging.service.js";
@@ -117,7 +116,6 @@ export async function start() {
         );
     });
 
-    registerForgottenAppointmentsScheduler(app);
     await app.listen({
       port: PORT,
       host: "0.0.0.0",

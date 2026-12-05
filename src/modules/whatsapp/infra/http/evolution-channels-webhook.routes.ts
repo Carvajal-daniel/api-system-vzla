@@ -24,7 +24,13 @@ import {
   mapEvolutionConnectionState,
 } from "../adapters/whatsapp/evolution-whatsapp.adapter.js";
 import { maskChannelCredentials } from "../adapters/whatsapp/whatsapp-gateway.router.js";
-import { transcribeEvolutionAudio } from "../ai/evolution-audio-transcriber.js";
+import {
+  extractEvolutionAudioBase64,
+  transcribeEvolutionAudio,
+} from "../ai/evolution-audio-transcriber.js";
+import type { WhatsAppRoleResolverService } from "../../../intelligence/application/services/whatsapp-role-resolver.service.js";
+import type { ManagerCopilotAgentUseCase } from "../../../intelligence/application/use-cases/manager-copilot-agent.use-case.js";
+import type { BarberAssistantAgentUseCase } from "../../../intelligence/application/use-cases/barber-assistant-agent.use-case.js";
 
 export interface EvolutionWebhookMessage {
   conversation?: string | undefined;
@@ -102,10 +108,17 @@ const evolutionWebhookPayloadSchema = z.object({
   }).passthrough().optional(),
 }).passthrough();
 
+export interface ProactiveRoleRouterDeps {
+  roleResolver: Pick<WhatsAppRoleResolverService, "resolve">;
+  managerAgent: Pick<ManagerCopilotAgentUseCase, "handleTurn">;
+  barberAgent: Pick<BarberAssistantAgentUseCase, "handleTurn">;
+}
+
 export interface EvolutionChannelsWebhookDependencies {
   channelsRepository: TenantWhatsAppChannelsRepository;
   evolutionAdapter: EvolutionWhatsAppAdapter;
   processInboundUseCase: Pick<ProcessInboundWhatsAppMessageUseCase, "execute">;
+  proactiveRoleRouter?: ProactiveRoleRouterDeps | undefined;
   envProvider?: () => EvolutionEnvConfig;
   isConfiguredProvider?: () => boolean;
 }
@@ -652,6 +665,128 @@ export async function registerEvolutionChannelsWebhookRoutes(
       const messageId = readEvolutionMessageId(payload.data);
       let text = extractInboundMessageText(payload.data?.message);
       const audio = findEvolutionAudio(payload.data?.message, payload.data);
+
+      // Roteamento de papel (Bloco 1): Proprietário verificado ou Colaborador ativo antes do fluxo de clientes finais.
+      if (phone && messageId && deps.proactiveRoleRouter) {
+        const resolvedRole = await deps.proactiveRoleRouter.roleResolver.resolve(
+          channel.tenantId,
+          phone,
+        );
+
+        if (
+          resolvedRole.role === "OWNER" ||
+          resolvedRole.role === "COLLABORATOR"
+        ) {
+          let multimodalAudio: { base64: string; mimeType: string } | null = null;
+          if (!text && audio && mediaRemoteJid) {
+            const env = envProvider();
+            try {
+              multimodalAudio = await extractEvolutionAudioBase64({
+                apiUrl: env.apiUrl ?? "",
+                apiKey: env.apiKey ?? "",
+                instanceName,
+                remoteJid: mediaRemoteJid,
+                messageId,
+                key: payload.data?.key ?? {
+                  remoteJid: mediaRemoteJid,
+                  id: messageId,
+                },
+                message: { audioMessage: audio.media },
+                logger: request.log,
+                ...(audio.base64 ? { mediaBase64: audio.base64 } : {}),
+              });
+            } catch (error) {
+              request.log.error(
+                { err: error, instanceName, messageId, role: resolvedRole.role },
+                "Failed to extract Evolution audio for proactive assistant",
+              );
+              await deps.evolutionAdapter
+                .sendText({
+                  tenantId: channel.tenantId,
+                  to: phone,
+                  purpose: "RECEPTION",
+                  text: "Não consegui baixar esse áudio agora. Pode enviar novamente ou digitar sua mensagem?",
+                })
+                .catch(() => undefined);
+              return reply
+                .status(200)
+                .send({ ignored: true, reason: "AUDIO_EXTRACT_FAILED" });
+            }
+          }
+
+          if (!text && !multimodalAudio) {
+            return reply
+              .status(200)
+              .send({ ignored: true, reason: "UNSUPPORTED_MESSAGE" });
+          }
+
+          if (resolvedRole.role === "OWNER") {
+            const ownerOutput =
+              await deps.proactiveRoleRouter.managerAgent.handleTurn({
+                companyId: channel.tenantId,
+                channel: "WHATSAPP",
+                actorId: resolvedRole.phone,
+                text,
+                audio: multimodalAudio,
+                externalMessageId: messageId,
+              });
+
+            if (!ownerOutput.duplicated && ownerOutput.replyText.trim()) {
+              await deps.evolutionAdapter
+                .sendText({
+                  tenantId: channel.tenantId,
+                  to: phone,
+                  purpose: "RECEPTION",
+                  text: ownerOutput.replyText,
+                })
+                .catch((err) => {
+                  request.log.error(
+                    { err, instanceName, messageId },
+                    "Failed to send ManagerCopilot reply via Evolution",
+                  );
+                });
+            }
+
+            return reply.status(200).send({
+              accepted: true,
+              routedRole: "OWNER",
+              duplicated: Boolean(ownerOutput.duplicated),
+            });
+          }
+
+          const barberOutput =
+            await deps.proactiveRoleRouter.barberAgent.handleTurn({
+              companyId: channel.tenantId,
+              collaboratorId: resolvedRole.collaboratorId,
+              collaboratorName: resolvedRole.collaboratorName,
+              text,
+              audio: multimodalAudio,
+              externalMessageId: messageId,
+            });
+
+          if (!barberOutput.duplicated && barberOutput.replyText.trim()) {
+            await deps.evolutionAdapter
+              .sendText({
+                tenantId: channel.tenantId,
+                to: phone,
+                purpose: "RECEPTION",
+                text: barberOutput.replyText,
+              })
+              .catch((err) => {
+                request.log.error(
+                  { err, instanceName, messageId },
+                  "Failed to send BarberAssistant reply via Evolution",
+                );
+              });
+          }
+
+          return reply.status(200).send({
+            accepted: true,
+            routedRole: "COLLABORATOR",
+            duplicated: Boolean(barberOutput.duplicated),
+          });
+        }
+      }
       let inputKind: "TEXT" | "AUDIO" = "TEXT";
       if (!text && audio && (!messageId || !mediaRemoteJid)) {
         request.log.warn({

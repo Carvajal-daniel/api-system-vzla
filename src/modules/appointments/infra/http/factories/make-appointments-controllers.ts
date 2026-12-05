@@ -38,6 +38,7 @@ import { DrizzleTenantWhatsAppChannelsRepository } from "../../../../whatsapp/in
 import { DrizzleWhatsAppConversationsRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
 import { DrizzleWhatsAppMessagesRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
 import { WhatsAppAbsenceNotificationAdapter } from "../../../../whatsapp/infra/notifications/whatsapp-absence-notification.adapter.js";
+import { ProactiveOwnerAlertsUseCase } from "../../../../intelligence/application/use-cases/proactive-owner-alerts.use-case.js";
 import { AppointmentsController } from "../controllers/appointments.controller.js";
 import { ScheduleBlocksController } from "../controllers/schedule-blocks.controller.js";
 
@@ -123,6 +124,7 @@ export function makeAppointmentsControllers(
   const loyaltyService = new LoyaltyService();
   const postVisitSurveyV2Service = new PostVisitSurveyV2Service();
   const depositCancellationService = new DepositCancellationService();
+  const proactiveOwnerAlerts = new ProactiveOwnerAlertsUseCase();
 
   const appointmentsController = new AppointmentsController(
     new GetAvailabilityUseCase(
@@ -142,6 +144,7 @@ export function makeAppointmentsControllers(
       loyaltyService,
       postVisitSurveyV2Service,
       depositCancellationService,
+      proactiveOwnerAlerts,
     ),
     new RescheduleAppointmentUseCase(
       lookupRepository,

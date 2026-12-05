@@ -67,6 +67,7 @@ export interface AgendaGapSummary {
   habitualClients: Array<{
     clientName: string;
     clientPhone: string;
+    reason?: string | null;
   }>;
 }
 

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ne, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import {
   AiProactiveInsightsTable,
@@ -39,7 +39,11 @@ export class DrizzleProactiveInsightsRepository
   public async listByTenant(
     params: ListProactiveInsightsParams,
   ): Promise<ListProactiveInsightsResult> {
-    const conditions = [eq(AiProactiveInsightsTable.tenantId, params.tenantId)];
+    const conditions = [
+      eq(AiProactiveInsightsTable.tenantId, params.tenantId),
+      // Pendências de confirmação de agenda são geridas diretamente no módulo Agenda.
+      ne(AiProactiveInsightsTable.type, "FORGOTTEN_APPOINTMENT"),
+    ];
     if (params.module) {
       conditions.push(eq(AiProactiveInsightsTable.module, params.module));
     }
@@ -65,6 +69,7 @@ export class DrizzleProactiveInsightsRepository
           and(
             eq(AiProactiveInsightsTable.tenantId, params.tenantId),
             eq(AiProactiveInsightsTable.status, "PENDING"),
+            ne(AiProactiveInsightsTable.type, "FORGOTTEN_APPOINTMENT"),
           ),
         ),
     ]);
@@ -116,6 +121,29 @@ export class DrizzleProactiveInsightsRepository
       .limit(1);
 
     return Boolean(row);
+  }
+
+  public async findPendingByTypeAndTitle(
+    tenantId: string,
+    type: string,
+    title: string,
+  ): Promise<ProactiveInsightRecord | null> {
+    const normalizedTitle = title.trim().toLowerCase();
+    const [row] = await db
+      .select()
+      .from(AiProactiveInsightsTable)
+      .where(
+        and(
+          eq(AiProactiveInsightsTable.tenantId, tenantId),
+          eq(AiProactiveInsightsTable.type, type),
+          eq(AiProactiveInsightsTable.status, "PENDING"),
+          sql`LOWER(TRIM(${AiProactiveInsightsTable.title})) = ${normalizedTitle}`,
+        ),
+      )
+      .orderBy(desc(AiProactiveInsightsTable.createdAt))
+      .limit(1);
+
+    return row ? mapRow(row) : null;
   }
 
   public async create(

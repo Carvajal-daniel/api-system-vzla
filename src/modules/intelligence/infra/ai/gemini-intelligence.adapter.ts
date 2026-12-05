@@ -78,8 +78,10 @@ export function buildDeterministicProactiveInsights(
 ): ProactiveInsightCandidate[] {
   const candidates: ProactiveInsightCandidate[] = [];
 
-  // 1. AGENDA: buracos >50% nas próximas 48h
-  const criticalGap = metrics.agendaGaps.find((gap) => gap.idlePercentage > 50);
+  // 1. AGENDA: buracos >50% nas próximas 48h (exige ao menos 2 clientes habituais válidos para campanha em lote)
+  const criticalGap = metrics.agendaGaps.find(
+    (gap) => gap.idlePercentage > 50 && gap.habitualClients.length >= 2,
+  );
   if (criticalGap) {
     candidates.push({
       module: "AGENDA",

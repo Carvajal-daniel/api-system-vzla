@@ -61,6 +61,15 @@ import { DrizzleWhatsAppMessagesRepository } from "../database/repositories/driz
 import { DatafyWhatsAppAdapter } from "../whatsapp/datafy-whatsapp.adapter.js";
 import { EvolutionWhatsAppAdapter } from "../whatsapp/evolution-whatsapp.adapter.js";
 import { WhatsAppGatewayRouter } from "../whatsapp/whatsapp-gateway-router.js";
+import { ManagerToolsService } from "../../../intelligence/application/services/manager-tools.service.js";
+import { WhatsAppRoleResolverService } from "../../../intelligence/application/services/whatsapp-role-resolver.service.js";
+import { BarberAssistantAgentUseCase } from "../../../intelligence/application/use-cases/barber-assistant-agent.use-case.js";
+import { ManagerCopilotAgentUseCase } from "../../../intelligence/application/use-cases/manager-copilot-agent.use-case.js";
+import { ProactiveOwnerAlertsUseCase } from "../../../intelligence/application/use-cases/proactive-owner-alerts.use-case.js";
+import { GeminiIntelligenceAdapter } from "../../../intelligence/infra/ai/gemini-intelligence.adapter.js";
+import { DrizzleIntelligenceDataRepository } from "../../../intelligence/infra/database/repositories/drizzle-intelligence-data.repository.js";
+import { DrizzleOwnerWhatsAppRepository } from "../../../intelligence/infra/database/repositories/drizzle-owner-whatsapp.repository.js";
+import { DrizzlePendingCopilotActionsRepository } from "../../../intelligence/infra/database/repositories/drizzle-pending-copilot-actions.repository.js";
 
 const datafyPatchSchema = z.object({
   enabled: z.boolean().optional(),
@@ -283,6 +292,29 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     logger: app.log,
   });
   const proactiveInsightsWriter = new DrizzleProactiveInsightsWriter();
+  const ownerWhatsAppRepository = new DrizzleOwnerWhatsAppRepository();
+  const pendingActionsRepository = new DrizzlePendingCopilotActionsRepository();
+  const intelligenceDataRepository = new DrizzleIntelligenceDataRepository();
+  const managerTools = new ManagerToolsService(
+    pendingActionsRepository,
+    intelligenceDataRepository,
+    hybridGatewayRouter,
+    planQuotaGuard,
+  );
+  const proactiveOwnerAlertsUseCase = new ProactiveOwnerAlertsUseCase(
+    ownerWhatsAppRepository,
+    managerTools,
+    hybridGatewayRouter,
+    new GeminiIntelligenceAdapter(),
+    planQuotaGuard,
+  );
+  const roleResolver = new WhatsAppRoleResolverService(ownerWhatsAppRepository);
+  const managerCopilotAgent = new ManagerCopilotAgentUseCase(
+    managerTools,
+    planQuotaGuard,
+  );
+  const barberAssistantAgent = new BarberAssistantAgentUseCase();
+
   const postVisitNpsRepository = new DrizzlePostVisitNpsRepository();
   const processPostVisitNpsUseCase = new ProcessPostVisitNpsUseCase(
     postVisitNpsRepository,
@@ -291,6 +323,7 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     hybridGatewayRouter,
     planQuotaGuard,
     proactiveInsightsWriter,
+    proactiveOwnerAlertsUseCase,
   );
 
   app.addHook("onClose", async () => {
@@ -301,6 +334,7 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
   const postVisitSurveyUseCase = new PostVisitSurveyUseCase(
     operationsRepository,
     new WhatsAppOperationsNotificationAdapter(hybridGatewayRouter),
+    proactiveOwnerAlertsUseCase,
   );
 
   const deterministicReceptionist = new DeterministicReceptionistService();
@@ -380,6 +414,11 @@ export async function whatsappRoutes(app: FastifyInstance): Promise<void> {
     channelsRepository: tenantChannelsRepository,
     evolutionAdapter: hybridEvolutionAdapter,
     processInboundUseCase,
+    proactiveRoleRouter: {
+      roleResolver,
+      managerAgent: managerCopilotAgent,
+      barberAgent: barberAssistantAgent,
+    },
   });
 
   // =========================================================================

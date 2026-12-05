@@ -1,5 +1,6 @@
 import { and, desc, eq, gte, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
+import { isPlausibleContactPhone } from "../../../../../shared/utils/phone-e164.js";
 import { AppointmentTable } from "../../../../appointments/infra/database/schema/appointments-schema.js";
 import { AiProactiveInsightsTable } from "../../../../billing/infra/database/schema/ai-proactive-insights-schema.js";
 import { ClientTable } from "../../../../clients/infra/database/schema/clients-schema.js";
@@ -224,6 +225,9 @@ export class DrizzleIntelligenceDataRepository
     const candidates: InactiveClientCandidate[] = [];
 
     for (const client of clients) {
+      if (!isPlausibleContactPhone(client.phone)) {
+        continue;
+      }
       const phoneKey = normalizePhoneDigits(client.phone);
       if (
         !phoneKey ||
@@ -531,8 +535,13 @@ export class DrizzleIntelligenceDataRepository
     const in48h = new Date(now.getTime() + 48 * 60 * 60 * 1000);
     const ninetyDaysAgo = new Date(now.getTime() - 90 * DAY_MS);
 
-    const [collaborators, schedules, upcomingAppointments, recentCompleted] =
-      await Promise.all([
+    const [
+      collaborators,
+      schedules,
+      upcomingAppointments,
+      recentCompleted,
+      recentLowRatings,
+    ] = await Promise.all([
         db
           .select({
             id: CollaboratorTable.id,
@@ -573,9 +582,12 @@ export class DrizzleIntelligenceDataRepository
           ),
         db
           .select({
+            id: AppointmentTable.id,
             collaboratorId: AppointmentTable.collaboratorId,
             clientName: AppointmentTable.clientName,
             clientPhone: AppointmentTable.clientPhone,
+            serviceName: AppointmentTable.serviceNameSnapshot,
+            startsAt: AppointmentTable.startsAt,
           })
           .from(AppointmentTable)
           .where(
@@ -587,7 +599,32 @@ export class DrizzleIntelligenceDataRepository
           )
           .orderBy(desc(AppointmentTable.startsAt))
           .limit(300),
+        db
+          .select({
+            appointmentId: CollaboratorReviewTable.appointmentId,
+            clientName: CollaboratorReviewTable.clientName,
+            rating: CollaboratorReviewTable.rating,
+          })
+          .from(CollaboratorReviewTable)
+          .where(
+            and(
+              eq(CollaboratorReviewTable.companyId, tenantId),
+              lte(CollaboratorReviewTable.rating, 3),
+            ),
+          )
+          .orderBy(desc(CollaboratorReviewTable.createdAt))
+          .limit(500),
       ]);
+
+    // Exclui clientes que deram nota <= 3 de campanhas automáticas de preenchimento de agenda.
+    const lowRatingApptIds = new Set(
+      recentLowRatings
+        .map((r) => r.appointmentId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    const lowRatingNames = new Set(
+      recentLowRatings.map((r) => r.clientName.trim().toLowerCase()),
+    );
 
     const todayDow = now.getUTCDay();
     const tomorrowDow = new Date(now.getTime() + DAY_MS).getUTCDay();
@@ -639,16 +676,37 @@ export class DrizzleIntelligenceDataRepository
       );
 
       const seenPhones = new Set<string>();
-      const habitualClients: Array<{ clientName: string; clientPhone: string }> =
-        [];
+      const habitualClients: Array<{
+        clientName: string;
+        clientPhone: string;
+        reason?: string | null;
+      }> = [];
       for (const appt of recentCompleted) {
         if (appt.collaboratorId !== collab.id) continue;
+        if (!isPlausibleContactPhone(appt.clientPhone)) continue;
+        if (
+          lowRatingApptIds.has(appt.id) ||
+          lowRatingNames.has(appt.clientName.trim().toLowerCase())
+        ) {
+          continue;
+        }
         const phoneKey = normalizePhoneDigits(appt.clientPhone);
         if (!phoneKey || seenPhones.has(phoneKey)) continue;
         seenPhones.add(phoneKey);
+        const daysSince = Math.max(
+          0,
+          Math.floor((now.getTime() - appt.startsAt.getTime()) / DAY_MS),
+        );
+        const daysLabel =
+          daysSince === 0
+            ? "Última visita hoje"
+            : `Última visita há ${daysSince} dias`;
         habitualClients.push({
           clientName: appt.clientName,
           clientPhone: appt.clientPhone,
+          reason: appt.serviceName
+            ? `${daysLabel} · ${appt.serviceName}`
+            : daysLabel,
         });
         if (habitualClients.length >= 5) break;
       }

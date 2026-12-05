@@ -10,6 +10,11 @@ import type {
   ProactiveInsightsRepository,
 } from "../../domain/repositories/proactive-insights.repository.js";
 import type { IntelligenceAiPort } from "../ports/intelligence-ai.port.js";
+import {
+  classifyProactiveInsightScope,
+  interpolateClientMessage,
+  personalizeBatchMessageForRecipient,
+} from "../services/insight-enrichment.service.js";
 
 export class ProactiveInsightNotFoundError extends Error {
   public readonly statusCode = 404;
@@ -52,12 +57,63 @@ export class ProactiveIntelligenceUseCase {
     private readonly whatsappGateway: WhatsAppGatewayPort,
     private readonly planQuotaGuard: PlanQuotaGuardUseCase,
     private readonly logger?: { warn: (msg: string) => void },
+    private readonly enrichInsights?: (
+      tenantId: string,
+      insights: ProactiveInsightRecord[],
+      now?: Date,
+    ) => Promise<ProactiveInsightRecord[]>,
   ) {}
 
   public async listInsights(
     params: ListProactiveInsightsParams,
   ): Promise<ListProactiveInsightsResult> {
-    return this.insightsRepository.listByTenant(params);
+    const raw = await this.insightsRepository.listByTenant(params);
+    // Garante exclusão de FORGOTTEN_APPOINTMENT mesmo em repositórios em memória.
+    const withoutForgotten = raw.insights.filter(
+      (item) => item.type !== "FORGOTTEN_APPOINTMENT",
+    );
+
+    const enriched = this.enrichInsights
+      ? await this.enrichInsights(params.tenantId, withoutForgotten)
+      : withoutForgotten;
+
+    const scope = params.scope ?? "ALL";
+    if (scope === "ACTIONABLE") {
+      // Remove duplicatas visuais por (type, title normalizado), preservando o card mais recente.
+      const seenKeys = new Set<string>();
+      const actionable = enriched.filter((item) => {
+        if (classifyProactiveInsightScope(item) !== "ACTIONABLE") {
+          return false;
+        }
+        const dedupeKey = `${item.type}::${item.title.trim().toLowerCase()}`;
+        if (seenKeys.has(dedupeKey)) {
+          return false;
+        }
+        seenKeys.add(dedupeKey);
+        return true;
+      });
+      return {
+        insights: actionable,
+        pendingCount: actionable.filter((item) => item.status === "PENDING")
+          .length,
+      };
+    }
+
+    if (scope === "PASSIVE") {
+      const passive = enriched.filter(
+        (item) => classifyProactiveInsightScope(item) === "PASSIVE",
+      );
+      return {
+        insights: passive,
+        pendingCount: passive.filter((item) => item.status === "PENDING")
+          .length,
+      };
+    }
+
+    return {
+      insights: enriched,
+      pendingCount: raw.pendingCount,
+    };
   }
 
   public async refreshForTenant(
@@ -87,13 +143,19 @@ export class ProactiveIntelligenceUseCase {
     let skippedDuplicateCount = 0;
 
     for (const candidate of aiResult.insights) {
-      const alreadyPendingToday =
-        await this.insightsRepository.existsPendingTodayByType(
+      const [alreadyPendingToday, existingByTitle] = await Promise.all([
+        this.insightsRepository.existsPendingTodayByType(
           tenantId,
           candidate.type,
           now,
-        );
-      if (alreadyPendingToday) {
+        ),
+        this.insightsRepository.findPendingByTypeAndTitle(
+          tenantId,
+          candidate.type,
+          candidate.title,
+        ),
+      ]);
+      if (alreadyPendingToday || existingByTitle) {
         skippedDuplicateCount += 1;
         continue;
       }
@@ -125,13 +187,17 @@ export class ProactiveIntelligenceUseCase {
     now: Date = new Date(),
     options?: { overrideMessage?: string | undefined },
   ): Promise<ExecuteProactiveInsightResult> {
-    const insight = await this.insightsRepository.findByIdForTenant(
+    const rawInsight = await this.insightsRepository.findByIdForTenant(
       tenantId,
       insightId,
     );
-    if (!insight) {
+    if (!rawInsight) {
       throw new ProactiveInsightNotFoundError();
     }
+
+    const [insight = rawInsight] = this.enrichInsights
+      ? await this.enrichInsights(tenantId, [rawInsight], now)
+      : [rawInsight];
 
     if (insight.status === "EXECUTED") {
       return {
@@ -149,17 +215,39 @@ export class ProactiveIntelligenceUseCase {
       const actionType =
         typeof payload.actionType === "string" ? payload.actionType : null;
 
-      if (
-        actionType === "SEND_APOLOGY_WHATSAPP" &&
+      const isSingleClientMessage =
+        (actionType === "SEND_APOLOGY_WHATSAPP" ||
+          actionType === "SEND_WHATSAPP_MESSAGE" ||
+          insight.type === "UNHAPPY_CLIENT_RESCUE" ||
+          insight.type === "NEGATIVE_NPS_ALERT" ||
+          insight.type === "NEGATIVE_REVIEW_RESCUE" ||
+          insight.type === "DETRACTOR_RATING_ALERT" ||
+          insight.type === "VIP_RISK_ALERT" ||
+          insight.type === "BIRTHDAY_GREETING" ||
+          insight.type === "PIX_REMINDER") &&
         typeof payload.clientPhone === "string" &&
         (typeof options?.overrideMessage === "string" ||
-          typeof payload.draftMessage === "string")
-      ) {
-        const messageToSend =
-          options?.overrideMessage?.trim() ||
-          (typeof payload.draftMessage === "string"
-            ? payload.draftMessage.trim()
-            : "");
+          typeof payload.draftMessage === "string" ||
+          typeof payload.suggestedMessage === "string" ||
+          typeof payload.message === "string");
+
+      if (isSingleClientMessage && typeof payload.clientPhone === "string") {
+        const fallbackDraft =
+          typeof payload.draftMessage === "string"
+            ? payload.draftMessage
+            : typeof payload.suggestedMessage === "string"
+              ? payload.suggestedMessage
+              : typeof payload.message === "string"
+                ? payload.message
+                : "";
+        const rawMessageToSend =
+          options?.overrideMessage?.trim() || fallbackDraft.trim();
+        const clientName =
+          typeof payload.clientName === "string" ? payload.clientName : null;
+        const messageToSend = interpolateClientMessage(
+          rawMessageToSend,
+          clientName,
+        );
         if (messageToSend) {
           const quota = await this.planQuotaGuard.checkCanSendOutbound(
             tenantId,
@@ -188,7 +276,7 @@ export class ProactiveIntelligenceUseCase {
             incrementOutbound: true,
             metadata: {
               insightId: insight.id,
-              actionType,
+              actionType: actionType ?? insight.type,
               editedByOwner: Boolean(options?.overrideMessage?.trim()),
             },
             now,
@@ -196,10 +284,20 @@ export class ProactiveIntelligenceUseCase {
           dispatchedMessagesCount = 1;
         }
       } else if (
-        actionType === "WHATSAPP_BROADCAST" &&
+        (actionType === "WHATSAPP_BROADCAST" ||
+          Array.isArray(payload.recipients)) &&
         Array.isArray(payload.recipients) &&
-        typeof payload.messageTemplate === "string"
+        (typeof options?.overrideMessage === "string" ||
+          typeof payload.messageTemplate === "string" ||
+          typeof payload.draftMessage === "string")
       ) {
+        const activeTemplate =
+          options?.overrideMessage?.trim() ||
+          (typeof payload.messageTemplate === "string"
+            ? payload.messageTemplate
+            : typeof payload.draftMessage === "string"
+              ? payload.draftMessage
+              : "");
         for (const rawRecipient of payload.recipients) {
           if (
             !rawRecipient ||
@@ -236,9 +334,9 @@ export class ProactiveIntelligenceUseCase {
             continue;
           }
 
-          const text = payload.messageTemplate.replace(
-            /\{\{name\}\}/g,
-            recipient.clientName?.trim() || "cliente",
+          const text = personalizeBatchMessageForRecipient(
+            activeTemplate,
+            recipient.clientName,
           );
 
           // Isola falhas por destinatário (incluindo InvalidWhatsAppPhoneError para telefone fixo)

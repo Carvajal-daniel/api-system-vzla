@@ -25,6 +25,7 @@ import { orderRoutes } from "../../modules/finance/infra/http/routes/order.route
 import { outflowRoutes } from "../../modules/finance/infra/http/routes/outflow.routes.js";
 import { inventoryRoutes } from "../../modules/inventory/infra/http/inventory.routes.js";
 import { intelligenceRoutes } from "../../modules/intelligence/infra/http/intelligence.routes.js";
+import { ownerWhatsAppSettingsRoutes } from "../../modules/intelligence/infra/http/owner-whatsapp-settings.routes.js";
 import { loyaltyRoutes } from "../../modules/loyalty/infra/http/loyalty.routes.js";
 import { notificationsRoutes } from "../../modules/notifications/infra/http/notifications.routes.js";
 import { operationsRoutes } from "../../modules/operations/infra/http/operations.routes.js";
@@ -125,6 +126,7 @@ app.register(billingRoutes);
 app.register(loyaltyRoutes);
 app.register(notificationsRoutes);
 app.register(intelligenceRoutes);
+app.register(ownerWhatsAppSettingsRoutes);
 app.register(operationsRoutes);
 app.register(publicPortalRoutes);
 app.register(adminRoutes);

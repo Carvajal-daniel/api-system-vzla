@@ -11,6 +11,7 @@ import {
 import { CollectionsError, PAYMENT_METHODS } from "../../../domain/collections.js";
 import { ORDER_ITEM_TYPES, ORDER_STATUSES } from "../../../domain/orders.js";
 import { DrizzleOrdersRepository } from "../../database/repositories/drizzle-orders.repository.js";
+import { ProactiveOwnerAlertsUseCase } from "../../../../intelligence/application/use-cases/proactive-owner-alerts.use-case.js";
 import { PostVisitSurveyUseCase } from "../../../../operations/application/post-visit-survey.use-case.js";
 import { DrizzleOperationsRepository } from "../../../../operations/infra/database/repositories/drizzle-operations.repository.js";
 import { WhatsAppOperationsNotificationAdapter } from "../../../../operations/infra/notifications/whatsapp-operations-notification.adapter.js";
@@ -96,10 +97,19 @@ export async function orderRoutes(app: FastifyInstance) {
     new DrizzleOperationsRepository(),
     new WhatsAppOperationsNotificationAdapter(),
   );
-  const createOrder = new CreateFinanceOrder(repository, postVisitSurveyHook);
+  const lowStockAlertHook = new ProactiveOwnerAlertsUseCase();
+  const createOrder = new CreateFinanceOrder(
+    repository,
+    postVisitSurveyHook,
+    lowStockAlertHook,
+  );
   const listOrders = new ListFinanceOrders(repository);
   const getOrder = new GetFinanceOrder(repository);
-  const updateOrder = new UpdateFinanceOrder(repository, postVisitSurveyHook);
+  const updateOrder = new UpdateFinanceOrder(
+    repository,
+    postVisitSurveyHook,
+    lowStockAlertHook,
+  );
   const reopenOrder = new ReopenFinanceOrder(repository);
 
   const policy = {

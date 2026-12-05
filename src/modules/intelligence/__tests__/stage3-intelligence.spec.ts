@@ -187,6 +187,23 @@ class InMemoryProactiveInsightsRepository
     );
   }
 
+  public async findPendingByTypeAndTitle(
+    tenantId: string,
+    type: string,
+    title: string,
+  ): Promise<ProactiveInsightRecord | null> {
+    const normalized = title.trim().toLowerCase();
+    return (
+      this.records.find(
+        (r) =>
+          r.tenantId === tenantId &&
+          r.type === type &&
+          r.status === "PENDING" &&
+          r.title.trim().toLowerCase() === normalized,
+      ) ?? null
+    );
+  }
+
   public async create(
     input: CreateProactiveInsightRecordInput,
   ): Promise<ProactiveInsightRecord> {

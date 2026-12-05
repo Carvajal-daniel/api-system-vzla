@@ -18,6 +18,7 @@ import { AppointmentTable } from "../../../appointments/infra/database/schema/ap
 import { CollaboratorReviewTable } from "../../../Collaborators/infra/database/schema/collaborator-reviews-schema.js";
 import { CompanyPaymentConfigTable } from "../../../payments/infra/database/schema/payments-schema.js";
 import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
+import { ProactiveOwnerAlertsUseCase } from "../../../intelligence/application/use-cases/proactive-owner-alerts.use-case.js";
 import { appearanceSchema, ClientProfileFieldsTable, CompanySettingsTable, defaults, publicClientFields, selectedClientFields, settingsPatchSchema, settingsSchema, SurveyTable, type Settings } from "../database/schema/company-settings-schema.js";
 
 async function readSettingsSnapshot(companyId: string) {
@@ -374,7 +375,12 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       .set({ status: "CANCELED", cancellationReason: "Cancelado pelo cliente", updatedAt: new Date() })
       .where(and(match, inArray(AppointmentTable.status, ["PENDING", "CONFIRMED"]),
         gt(AppointmentTable.startsAt, new Date(Date.now() + effectiveCancelLeadTime * 60_000))))
-      .returning({ id: AppointmentTable.id, startsAt: AppointmentTable.startsAt });
+      .returning({
+        id: AppointmentTable.id,
+        startsAt: AppointmentTable.startsAt,
+        collaboratorId: AppointmentTable.collaboratorId,
+        serviceName: AppointmentTable.serviceNameSnapshot,
+      });
     if (!updated) return rejection(409, "PUBLIC_CANCEL_CONFLICT", "Esta reserva não pode mais ser cancelada por este link.");
 
     // Aplica política anti-falta/reembolso para sinais pagos neste agendamento cancelado pelo cliente.
@@ -387,6 +393,19 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       });
     } catch {
       // Isola falhas no processamento do sinal para não reverter o cancelamento já confirmado.
+    }
+
+    // Dispara alerta proativo para o dono se o cancelamento liberou vaga hoje/amanhã.
+    try {
+      await new ProactiveOwnerAlertsUseCase().onAppointmentCanceledForSoon({
+        companyId,
+        appointmentId: updated.id,
+        collaboratorId: updated.collaboratorId,
+        serviceName: updated.serviceName,
+        startsAt: updated.startsAt,
+      });
+    } catch {
+      // Isola falhas no alerta proativo para não afetar o cancelamento público.
     }
 
     return reply.code(204).send();
@@ -428,26 +447,50 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       const [updated] = await tx.update(SurveyTable).set({ submittedAt: now })
         .where(and(eq(SurveyTable.token, token), isNull(SurveyTable.submittedAt)))
         .returning({ appointmentId: SurveyTable.appointmentId });
-      if (!updated) return false;
+      if (!updated) return null;
       const [appointment] = await tx.select({
-        collaboratorId: AppointmentTable.collaboratorId, clientName: AppointmentTable.clientName,
+        collaboratorId: AppointmentTable.collaboratorId,
+        clientName: AppointmentTable.clientName,
+        clientPhone: AppointmentTable.clientPhone,
         serviceName: AppointmentTable.serviceNameSnapshot,
       }).from(AppointmentTable).where(and(eq(AppointmentTable.id, updated.appointmentId), eq(AppointmentTable.companyId, row.companyId)));
-      if (!appointment) return false;
+      if (!appointment) return null;
       const [existing] = await tx.select({ id: CollaboratorReviewTable.id }).from(CollaboratorReviewTable)
         .where(and(eq(CollaboratorReviewTable.companyId, row.companyId), eq(CollaboratorReviewTable.appointmentId, updated.appointmentId))).limit(1);
-      if (existing) return false;
+      if (existing) return null;
       await tx.insert(CollaboratorReviewTable).values({
-        ...appointment,
+        collaboratorId: appointment.collaboratorId,
+        clientName: appointment.clientName,
+        serviceName: appointment.serviceName,
         companyId: row.companyId,
         appointmentId: updated.appointmentId,
         rating: review.stars,
         comment: review.comment ?? null,
         createdAt: now,
       });
-      return true;
+      return {
+        appointmentId: updated.appointmentId,
+        clientName: appointment.clientName,
+        clientPhone: appointment.clientPhone,
+        serviceName: appointment.serviceName,
+      };
     });
     if (!submitted) return reply.code(409).send({ message: "Este atendimento já foi avaliado." });
+    if (review.stars <= 3) {
+      try {
+        await new ProactiveOwnerAlertsUseCase().onDetractorRatingSubmitted({
+          companyId: row.companyId,
+          appointmentId: submitted.appointmentId,
+          clientName: submitted.clientName,
+          clientPhone: submitted.clientPhone,
+          serviceName: submitted.serviceName,
+          rating: review.stars,
+          comment: review.comment ?? null,
+        });
+      } catch {
+        // Isola falhas no alerta proativo para nunca falhar o envio da avaliação.
+      }
+    }
     return reply.code(204).send();
   });
 

@@ -27,10 +27,20 @@ export interface OnOrderClosedSurveyHook {
   }): Promise<unknown>;
 }
 
+export interface OnOrderClosedLowStockHook {
+  onLowStockAfterOrderClosed(input: {
+    companyId: string;
+    orderCode?: string | null | undefined;
+    productIds: string[];
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 export class CreateFinanceOrder {
   constructor(
     private readonly repository: OrdersRepository,
     private readonly surveyHook?: OnOrderClosedSurveyHook,
+    private readonly lowStockHook?: OnOrderClosedLowStockHook,
   ) {}
 
   async execute(actor: ActorContext, input: CreateOrderInput): Promise<FinanceOrderRecord> {
@@ -47,6 +57,22 @@ export class CreateFinanceOrder {
         });
       } catch {
         // Isola falha no agendamento da pesquisa pós-atendimento para não abortar o fechamento da comanda.
+      }
+    }
+    if (created.status === "CLOSED" && this.lowStockHook) {
+      const productIds = created.items
+        .filter((i) => i.itemType === "PRODUCT" && i.referenceId)
+        .map((i) => i.referenceId!);
+      if (productIds.length > 0) {
+        try {
+          await this.lowStockHook.onLowStockAfterOrderClosed({
+            companyId: actor.companyId,
+            orderCode: created.code,
+            productIds,
+          });
+        } catch {
+          // Isola falha no alerta proativo de estoque mínimo para não abortar o fechamento da comanda.
+        }
       }
     }
     return created;
@@ -82,6 +108,7 @@ export class UpdateFinanceOrder {
   constructor(
     private readonly repository: OrdersRepository,
     private readonly surveyHook?: OnOrderClosedSurveyHook,
+    private readonly lowStockHook?: OnOrderClosedLowStockHook,
   ) {}
 
   async execute(
@@ -110,6 +137,22 @@ export class UpdateFinanceOrder {
         });
       } catch {
         // Isola falha no agendamento da pesquisa pós-atendimento para não abortar o fechamento da comanda.
+      }
+    }
+    if (updated.status === "CLOSED" && this.lowStockHook) {
+      const productIds = updated.items
+        .filter((i) => i.itemType === "PRODUCT" && i.referenceId)
+        .map((i) => i.referenceId!);
+      if (productIds.length > 0) {
+        try {
+          await this.lowStockHook.onLowStockAfterOrderClosed({
+            companyId: actor.companyId,
+            orderCode: updated.code,
+            productIds,
+          });
+        } catch {
+          // Isola falha no alerta proativo de estoque mínimo para não abortar o fechamento da comanda.
+        }
       }
     }
     return updated;

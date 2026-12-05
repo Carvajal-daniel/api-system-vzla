@@ -51,6 +51,17 @@ export interface OnAppointmentDepositPolicyHook {
   }): Promise<unknown>;
 }
 
+export interface OnOwnerAppointmentCanceledHook {
+  onAppointmentCanceledForSoon(input: {
+    companyId: string;
+    appointmentId: string;
+    collaboratorId: string;
+    serviceName?: string | null | undefined;
+    startsAt: Date;
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 export class UpdateAppointmentStatusUseCase {
   constructor(
     private readonly appointmentsRepository: AppointmentsRepository,
@@ -58,6 +69,7 @@ export class UpdateAppointmentStatusUseCase {
     private readonly loyaltyReleaseHook?: OnAppointmentLoyaltyReleaseHook,
     private readonly completedSurveyHook?: OnAppointmentCompletedSurveyHook,
     private readonly depositPolicyHook?: OnAppointmentDepositPolicyHook,
+    private readonly ownerCancellationAlertHook?: OnOwnerAppointmentCanceledHook,
   ) {}
 
   async execute(
@@ -96,16 +108,33 @@ export class UpdateAppointmentStatusUseCase {
     await this.appointmentsRepository.save(appointment, { startsAt, status, collaboratorId }, ai ? now : undefined);
 
     // Gatilho automático da Fila de Espera Inteligente ao liberar um horário futuro por cancelamento.
-    if (input.status === "CANCELED" && this.waitlistHook && startsAt > now) {
-      try {
-        await this.waitlistHook.notifyNextCompatibleForCanceledAppointment({
-          companyId: actor.companyId,
-          collaboratorId,
-          startsAt,
-          now,
-        });
-      } catch {
-        // Isola falhas na fila de espera para nunca reverter o cancelamento já confirmado.
+    if (input.status === "CANCELED" && startsAt > now) {
+      if (this.waitlistHook) {
+        try {
+          await this.waitlistHook.notifyNextCompatibleForCanceledAppointment({
+            companyId: actor.companyId,
+            collaboratorId,
+            startsAt,
+            now,
+          });
+        } catch {
+          // Isola falhas na fila de espera para nunca reverter o cancelamento já confirmado.
+        }
+      }
+
+      if (this.ownerCancellationAlertHook) {
+        try {
+          await this.ownerCancellationAlertHook.onAppointmentCanceledForSoon({
+            companyId: actor.companyId,
+            appointmentId: appointment.id,
+            collaboratorId,
+            serviceName: appointment.serviceNameSnapshot,
+            startsAt,
+            now,
+          });
+        } catch {
+          // Isola falhas no alerta proativo para nunca reverter o cancelamento já confirmado.
+        }
       }
     }
 

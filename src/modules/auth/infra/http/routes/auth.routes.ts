@@ -49,8 +49,19 @@ export async function authRoutes(
       preHandler: [authenticate],
       schema: {
         tags: ["Authentication"],
-        summary: "Update authenticated user's profile (name, companyName for owner, and avatarUrl)",
+        summary: "Update authenticated user's profile (name, companyName, phone, avatarUrl, and operating schedule)",
         security: [{ bearerAuth: [] }],
+        body: {
+          type: "object",
+          properties: {
+            name: { type: "string", minLength: 2, maxLength: 80 },
+            companyName: { type: "string", minLength: 3, maxLength: 100 },
+            phone: { type: "string", pattern: "^\\+[1-9]\\d{9,14}$" },
+            avatarUrl: { type: "string", nullable: true },
+            operatingDays: { type: "string", nullable: true },
+            operatingSchedule: { type: "array", nullable: true },
+          },
+        },
       },
     },
     authController.updateProfile.bind(authController),

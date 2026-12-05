@@ -42,6 +42,21 @@ export function parseNpsRatingFromMessage(content: string): {
   return { rating, comment };
 }
 
+export interface OnDetractorRatingHook {
+  onDetractorRatingSubmitted(input: {
+    companyId: string;
+    appointmentId?: string | null | undefined;
+    clientId?: string | null | undefined;
+    clientName: string;
+    clientPhone?: string | null | undefined;
+    serviceName: string;
+    collaboratorName?: string | null | undefined;
+    rating: number;
+    comment?: string | null | undefined;
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 // Gerencia o ciclo pós-atendimento automatizado (NPS 1 a 5):
 // 1) Dispara pesquisa ~1h após a conclusão do atendimento.
 // 2) Filtra a nota recebida: 5 -> link Google Maps; 4 -> agradecimento; 1-3 -> acolhimento + pausa 2h + alerta urgente.
@@ -53,6 +68,7 @@ export class ProcessPostVisitNpsUseCase implements InboundNpsReplyHandlerPort {
     private readonly whatsappGateway: WhatsAppGatewayPort,
     private readonly planQuotaGuard: PlanQuotaGuardUseCase,
     private readonly proactiveInsightsWriter: ProactiveInsightsWriterPort,
+    private readonly onDetractorRating?: OnDetractorRatingHook,
   ) {}
 
   public async dispatchPendingSurveys(
@@ -243,13 +259,45 @@ export class ProcessPostVisitNpsUseCase implements InboundNpsReplyHandlerPort {
           : `${pending.clientName} avaliou ${pending.serviceName} (${pending.collaboratorName}) com nota ${parsed.rating}/5. A IA foi pausada por 2h para atendimento humano.`,
         impactLabel: `Nota ${parsed.rating}/5`,
         actionPayload: {
+          actionType: "SEND_APOLOGY_WHATSAPP",
           appointmentId: pending.appointmentId,
           conversationId: currentConversation.id,
           collaboratorId: pending.collaboratorId,
+          clientId: input.conversation.clientId,
+          clientName: pending.clientName,
+          clientPhone: input.phone,
+          serviceName: pending.serviceName,
           rating: parsed.rating,
           comment: parsed.comment,
+          recipients: [
+            {
+              ...(input.conversation.clientId
+                ? { clientId: input.conversation.clientId }
+                : {}),
+              clientName: pending.clientName,
+              clientPhone: input.phone,
+              reason: `Nota ${parsed.rating}/5 hoje · ${pending.serviceName}`,
+            },
+          ],
         },
       });
+
+      if (this.onDetractorRating) {
+        await this.onDetractorRating
+          .onDetractorRatingSubmitted({
+            companyId: input.companyId,
+            appointmentId: pending.appointmentId,
+            clientId: input.conversation.clientId,
+            clientName: pending.clientName,
+            clientPhone: input.phone,
+            serviceName: pending.serviceName,
+            collaboratorName: pending.collaboratorName,
+            rating: parsed.rating,
+            comment: parsed.comment,
+            now: input.now,
+          })
+          .catch(() => undefined);
+      }
     }
 
     let externalReferenceId: string | null = null;
