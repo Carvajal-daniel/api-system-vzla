@@ -5,6 +5,7 @@ import { AppointmentCompletionTooEarlyError } from "../../../appointments/domain
 import { getLocalDateTimeParts } from "../../../appointments/domain/services/timezone-utils.js";
 import { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
 import { DrizzleTenantUsageRepository } from "../../../billing/infra/database/repositories/drizzle-tenant-usage.repository.js";
+import { reserveCompanyDailyUsage } from "../../../billing/infra/database/repositories/company-daily-usage.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import type { PaymentMethod } from "../../../finance/domain/collections.js";
 import { fetchGeminiGenerateContentWithFallback } from "../../../whatsapp/infra/ai/gemini-request-with-fallback.js";
@@ -13,7 +14,11 @@ import type { CopilotActionChannel } from "../../infra/database/schema/pending-c
 import {
   ManagerToolsError,
   ManagerToolsService,
+  normalizeExpenseCategory,
+  normalizeExpensePaymentMethod,
 } from "../services/manager-tools.service.js";
+import { expenseCategoryLabel, humanizeCopilotText, paymentLabel, type CopilotLanguage } from "../services/copilot-language.js";
+import { campaignChannelGuidance, requestsUnsegmentedCampaign } from "../services/copilot-campaign-policy.js";
 
 export interface CopilotMultimodalAudio {
   base64: string;
@@ -29,6 +34,7 @@ export interface ManagerCopilotInput {
   externalMessageId?: string | null | undefined;
   currentModule?: string | undefined;
   history?: Array<{ role: "user" | "assistant"; content: string }> | undefined;
+  language?: CopilotLanguage | undefined;
   now?: Date | undefined;
 }
 
@@ -77,6 +83,35 @@ const NEGATIVE_PATTERNS =
   /^(?:n[aã]o|nao|n|cancela|cancelar|abortar|aborta|esquece|deixa\s+pra\s+l[aá]|no)[.!?\s]*$/i;
 
 const MANAGER_TOOL_DECLARATIONS = [
+  {
+    name: "registerStockPurchaseBatch",
+    description: "Prepara uma compra de fornecedor com entrada de vários itens no estoque e uma despesa consolidada. Só chame após saber itens e quantidades, valor total ou todos os custos unitários, e situação do pagamento (incluindo o meio se pago).",
+    parameters: {
+      type: "OBJECT",
+      required: ["items", "paymentStatus"],
+      properties: {
+        items: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            required: ["name", "quantity"],
+            properties: {
+              name: { type: "STRING", description: "Nome do produto, sem quantidade ou expressão de embalagem." },
+              quantity: { type: "INTEGER" },
+              unit: { type: "STRING", enum: ["BOX"], description: "Use somente quando o usuário disser caixas (ou cajas). A quantidade e o preço se referem a caixas." },
+              unitCost: { type: "NUMBER", description: "Preço por unidade ou caixa, na moeda da empresa, só se informado." },
+            },
+          },
+        },
+        totalAmount: { type: "NUMBER", description: "Total declarado na moeda da empresa. Omita se não informado." },
+        paymentStatus: { type: "STRING", enum: ["PAID", "PENDING"] },
+        paymentMethod: { type: "STRING", enum: ["PIX", "CREDIT_CARD", "DEBIT_CARD", "CARD", "CASH", "TRANSFER"] },
+        dueDate: { type: "STRING", description: "Vencimento informado, no formato AAAA-MM-DD." },
+        supplierName: { type: "STRING" },
+        language: { type: "STRING", enum: ["pt", "es"], description: "Idioma do dono inferido de texto ou áudio." },
+      },
+    },
+  },
   {
     name: "getDailySummary",
     description:
@@ -250,7 +285,8 @@ const MANAGER_TOOL_DECLARATIONS = [
         },
         targetGroup: {
           type: "STRING",
-          description: "Grupo alvo: 'WAITLIST', 'INACTIVE_CLIENTS' ou 'VIP_RISK'.",
+          enum: ["WAITLIST", "INACTIVE_CLIENTS", "WAITLIST_AND_INACTIVE", "VIP_RISK", "RESTOCK"],
+          description: "Segmento elegível obtido pelas consultas. Para reposição só use clientes identificados pelo dono que aguardavam o item. Nunca use a base inteira.",
         },
         customMessage: {
           type: "STRING",
@@ -422,8 +458,18 @@ function formatBrl(cents: number): string {
 function formatExecutionSummary(
   toolName: string,
   result: Record<string, unknown>,
+  language: CopilotLanguage,
 ): string {
   switch (toolName) {
+    case "registerStockPurchaseBatch": {
+      const es = result["language"] === "es";
+      const amount = new Intl.NumberFormat(es ? "es" : "pt-BR", {
+        style: "currency", currency: String(result["currency"] ?? "BRL"),
+      }).format(Number(result["amountCents"]) / 100);
+      return es
+        ? `Inventario actualizado y gasto de ${amount} registrado. ${String(result["payment"])}.`
+        : `Estoque atualizado e despesa de ${amount} registrada. ${String(result["payment"])}.`;
+    }
     case "blockTimeSlot":
       return `Bloqueio de agenda confirmado! (${String(result["affectedAppointmentsCount"] ?? 0)} agendamento(s) impactado(s) no intervalo).`;
     case "sendApprovedWhatsAppMessage":
@@ -431,9 +477,9 @@ function formatExecutionSummary(
     case "triggerRecoveryBatch":
       return `Disparo de recuperação concluído: ${String(result["dispatchedCount"] ?? 0)} enviado(s), ${String(result["skippedQuotaCount"] ?? 0)} pulado(s) por cota.`;
     case "resolvePendingAppointment":
-      return `Agendamento atualizado para ${String(result["status"] ?? "concluído")}${result["receiptRecorded"] ? " com recebimento registrado" : ""}.`;
+      return humanizeCopilotText(`Agendamento atualizado para ${String(result["status"] ?? "concluído")}${result["receiptRecorded"] ? " com recebimento registrado" : ""}.`, language);
     case "createQuickExpense":
-      return `Despesa "${String(result["description"] ?? "")}" de ${formatBrl(Number(result["amountCents"] ?? 0))} registrada (${String(result["status"] ?? "PENDING")})!`;
+      return `${language === "es" ? "Gasto" : "Despesa"} "${String(result["description"] ?? "")}" de ${formatBrl(Number(result["amountCents"] ?? 0))} ${language === "es" ? "registrado" : "registrada"}. ${paymentLabel(normalizeExpensePaymentMethod(typeof result["paymentMethod"] === "string" ? result["paymentMethod"] : null), language)}.`;
     case "adjustProductStock":
       return `Estoque de "${String(result["productName"] ?? "produto")}" ajustado de ${String(result["previousStock"] ?? 0)} para ${String(result["newStock"] ?? 0)} unidade(s).`;
     case "updateServicePrice":
@@ -461,6 +507,7 @@ export class ManagerCopilotAgentUseCase {
     ),
     private readonly geminiCaller: GeminiGenerateContentCaller = fetchGeminiGenerateContentWithFallback,
     private readonly aiEnvProvider = getAiEnv,
+    private readonly reserveDailyUsage = reserveCompanyDailyUsage,
   ) {}
 
   private rememberWhatsAppTurn(
@@ -512,6 +559,16 @@ export class ManagerCopilotAgentUseCase {
 
     const cleanText = input.text?.trim() ?? "";
     const memoryKey = `${input.companyId}:${input.channel}:${input.actorId}`;
+    const language = input.language ?? (/\b(?:todos los|toda la|compra de inventario|pagu[eé]|gastos|cu[aá]l|s[ií])\b/i.test(cleanText) &&
+      !/\b(?:sim|paguei|estoque|despesas)\b/i.test(cleanText) ? "es" : "pt");
+    const localReply = (replyText: string): ManagerCopilotOutput => ({
+      replyText,
+      pendingAction: null,
+      executedAction: null,
+      canceledAction: null,
+      usage: { model: "local-guard", promptTokens: 0, completionTokens: 0 },
+    });
+    if (requestsUnsegmentedCampaign(cleanText)) return localReply(campaignChannelGuidance(language));
 
     // 1. Checa confirmação/cancelamento determinístico por texto quando houver ação pendente.
     const latestPending = await this.managerTools.findLatestPendingForActor({
@@ -530,10 +587,11 @@ export class ManagerCopilotAgentUseCase {
             approvedByUserId: input.actorId,
             now,
           });
-          const replyText = formatExecutionSummary(
+          const replyText = humanizeCopilotText(formatExecutionSummary(
             executed.action.toolName,
             executed.result,
-          );
+            language,
+          ), language);
           if (input.channel === "WHATSAPP") {
             this.rememberWhatsAppTurn(memoryKey, cleanText, replyText, now);
           }
@@ -581,6 +639,13 @@ export class ManagerCopilotAgentUseCase {
       }
     }
 
+    const aiEnv = this.aiEnvProvider();
+    if (aiEnv.geminiApiKey && !await this.reserveDailyUsage(input.companyId, "COPILOT", now)) {
+      return localReply(language === "es"
+        ? "La empresa alcanzó el límite de consultas al asistente de hoy. Puedes volver a consultar mañana."
+        : "A empresa atingiu o limite de consultas ao Assistente de hoje. Você pode consultar novamente amanhã.");
+    }
+
     // 2. Carrega contexto real da empresa e colaboradores para o System Prompt executivo.
     const [companyRow] = await db
       .select({
@@ -606,7 +671,6 @@ export class ManagerCopilotAgentUseCase {
         ? (this.whatsappMemory.get(memoryKey)?.messages ?? [])
         : []);
 
-    const aiEnv = this.aiEnvProvider();
     if (!aiEnv.geminiApiKey) {
       const fallback = await this.runDeterministicFallback({
         companyId: input.companyId,
@@ -643,6 +707,11 @@ export class ManagerCopilotAgentUseCase {
       "1. Nunca invente números, nomes, faturamento, estoque, comissões, assinantes ou horários: sempre consulte as tools de leitura (Agenda, Financeiro/Comissões, Estoque, Clube VIP, Serviços e Equipe) antes de responder.",
       "2. Para QUALQUER ação de escrita ou envio (bloqueios de agenda, WhatsApp para cliente ou profissional, lançamento de despesa, ajuste de estoque, alteração de preço de serviço ou resolução de agendamento), SEMPRE use as tools de ação — elas salvam um rascunho pendente e retornam PENDING_CONFIRMATION para você pedir confirmação ao gestor.",
       "3. Seja direto, executivo e objetivo (ideal para leitura rápida no WhatsApp e no painel).",
+      `4. Responda no idioma do dono (português do Brasil ou espanhol). Idioma da interface quando disponível: ${input.language ?? "inferir pela conversa ou áudio"}. Nas respostas e cartões use nomes e rótulos naturais, nunca IDs, nomes de ferramentas, enums ou códigos do banco.`,
+      "5. Comandas são exclusivamente vendas ao cliente final e dão baixa automática de venda no estoque. Compras de fornecedor são entradas pelo fluxo registerStockPurchaseBatch, que gera uma única despesa. Nunca use createQuickExpense ou adjustProductStock no lugar desse fluxo.",
+      "6. Para compra em lote (texto ou áudio), estruture cada item e quantidade. Antes de propor qualquer ação, confirme os itens/quantidades, o total informado ou o preço unitário de todos os itens, e se foi pago (com o meio) ou ficou pendente. Pergunte apenas os dados que faltam. Não invente ou rateie custos, quantidade, data ou fornecedor. Se faltar algo em um áudio, inclua na pergunta um resumo curto dos itens e dos dados que já ouviu para retomar no turno seguinte.",
+      "7. 'Não paguei ainda', 'a prazo', 'fiado', 'pendente' e boleto sem declaração de quitação significam pagamento pendente; omita o meio e use vencimento somente se informado. 'Já paguei' requer identificar como (Pix, cartão, dinheiro ou transferência). Se disser só 'cartão', use CARD; não invente crédito ou débito. Use somente uma proposta de compra por turno.",
+      "8. Bloqueie promoções gerais e pedidos para toda a base por WhatsApp, inclusive por áudio. Indique Instagram para promoções abertas. Para WhatsApp, ofereça somente microcampanhas segmentadas de fila de espera, retorno de clientes sumidos ou reposição. Nunca contorne a regra usando várias mensagens individuais.",
     ].join("\n\n");
 
     const contents: GeminiContent[] = history.slice(-8).map((item) => ({
@@ -661,7 +730,7 @@ export class ManagerCopilotAgentUseCase {
       userParts.push({
         text:
           cleanText ||
-          "Interprete o áudio do proprietário em português/espanhol e responda ou execute a tool adequada imediatamente.",
+          "Interprete o áudio do proprietário em português ou espanhol e siga as regras de confirmação.",
       });
     } else {
       userParts.push({ text: cleanText });
@@ -715,13 +784,20 @@ export class ManagerCopilotAgentUseCase {
           .filter((fc): fc is GeminiFunctionCall => Boolean(fc));
 
         if (functionCalls.length === 0) {
-          const replyText =
+          const generatedText =
             parts
               .filter((p) => !p.thought)
               .map((p) => p.text ?? "")
               .join("")
               .trim() ||
             "Processado. Como posso ajudar agora?";
+          const replyText = humanizeCopilotText(
+            executedAction ? formatExecutionSummary(executedAction.toolName, executedAction.executionResult ?? {}, language)
+              : pendingAction?.toolName === "registerStockPurchaseBatch"
+                ? this.stockPurchaseConfirmation(pendingAction)
+                : generatedText,
+            language,
+          );
 
           await this.planQuotaGuard
             .recordAiUsage({
@@ -761,6 +837,7 @@ export class ManagerCopilotAgentUseCase {
 
         const functionResponses: GeminiPart[] = [];
         for (const call of functionCalls) {
+          if (pendingAction?.toolName === "registerStockPurchaseBatch") break;
           const args = call.args ?? {};
           let responseObj: Record<string, unknown>;
 
@@ -895,7 +972,9 @@ export class ManagerCopilotAgentUseCase {
                   typeof args["opportunityId"] === "string"
                     ? args["opportunityId"]
                     : undefined;
-                const previewText = `Enviar WhatsApp para o cliente (${clientId}): "${message.slice(0, 120)}"`;
+                const previewText = language === "es"
+                  ? `Enviar por WhatsApp: "${message.slice(0, 120)}"`
+                  : `Enviar pelo WhatsApp: "${message.slice(0, 120)}"`;
                 pendingAction = await this.managerTools.proposeAction({
                   companyId: input.companyId,
                   channel: input.channel,
@@ -907,6 +986,7 @@ export class ManagerCopilotAgentUseCase {
                     ...(opportunityId ? { opportunityId } : {}),
                   },
                   previewText,
+                  language,
                   now,
                 });
                 responseObj = {
@@ -931,7 +1011,9 @@ export class ManagerCopilotAgentUseCase {
                   typeof args["slotId"] === "string"
                     ? args["slotId"]
                     : undefined;
-                const previewText = `Disparar convite em lote (${targetGroup}) para ${clientIds.length} cliente(s).`;
+                const previewText = language === "es"
+                  ? `Enviar una invitación por WhatsApp a ${clientIds.length} cliente(s) del segmento seleccionado.`
+                  : `Enviar convite por WhatsApp para ${clientIds.length} cliente(s) do segmento selecionado.`;
                 pendingAction = await this.managerTools.proposeAction({
                   companyId: input.companyId,
                   channel: input.channel,
@@ -944,6 +1026,7 @@ export class ManagerCopilotAgentUseCase {
                     clientIds,
                   },
                   previewText,
+                  language,
                   now,
                 });
                 responseObj = {
@@ -966,8 +1049,10 @@ export class ManagerCopilotAgentUseCase {
                     : undefined;
                 const previewText =
                   action === "COMPLETE"
-                    ? `Concluir atendimento (${appointmentId})${paymentMethod ? ` via ${paymentMethod}` : ""}.`
-                    : `Marcar Falta (No-Show) no atendimento (${appointmentId}).`;
+                    ? language === "es"
+                      ? `Completar la cita.${paymentMethod ? ` ${paymentLabel(paymentMethod, language)}.` : ""}`
+                      : `Concluir o atendimento.${paymentMethod ? ` ${paymentLabel(paymentMethod, language)}.` : ""}`
+                    : language === "es" ? "Registrar la ausencia en la cita." : "Marcar falta no atendimento.";
                 pendingAction = await this.managerTools.proposeAction({
                   companyId: input.companyId,
                   channel: input.channel,
@@ -989,6 +1074,27 @@ export class ManagerCopilotAgentUseCase {
                 };
                 break;
               }
+              case "registerStockPurchaseBatch": {
+                if (pendingAction) {
+                  responseObj = { ok: false, error: "Já existe uma proposta neste turno. Peça a confirmação." };
+                  break;
+                }
+                pendingAction = await this.managerTools.registerStockPurchaseBatch({
+                  companyId: input.companyId,
+                  channel: input.channel,
+                  actorPhoneOrUserId: input.actorId,
+                  items: args["items"],
+                  totalAmount: args["totalAmount"],
+                  paymentStatus: args["paymentStatus"],
+                  paymentMethod: args["paymentMethod"],
+                  dueDate: args["dueDate"],
+                  supplierName: args["supplierName"],
+                  language: input.language ?? (args["language"] === "es" ? "es" : language),
+                  now,
+                });
+                responseObj = { status: "PENDING_CONFIRMATION", previewText: pendingAction.previewText };
+                break;
+              }
               case "createQuickExpense": {
                 const description = String(args["description"] ?? "").trim();
                 const amount = Number(args["amount"] ?? 0);
@@ -1006,7 +1112,11 @@ export class ManagerCopilotAgentUseCase {
                     ? args["date"].trim()
                     : localClock.dateString;
                 const amountCents = Math.round(amount * 100);
-                const previewText = `Lançar despesa "${description}" de ${formatBrl(amountCents)} (${category}${paymentMethod ? ` · pago via ${paymentMethod}` : " · pendente"}) em ${date}.`;
+                const categoryLabel = expenseCategoryLabel(normalizeExpenseCategory(category), language);
+                const statusLabel = paymentLabel(normalizeExpensePaymentMethod(paymentMethod), language);
+                const previewText = language === "es"
+                  ? `Registrar gasto "${description}" por ${formatBrl(amountCents)} · ${categoryLabel} · ${statusLabel} · ${date}.`
+                  : `Lançar despesa "${description}" de ${formatBrl(amountCents)} · ${categoryLabel} · ${statusLabel} · ${date}.`;
                 pendingAction = await this.managerTools.proposeAction({
                   companyId: input.companyId,
                   channel: input.channel,
@@ -1021,6 +1131,7 @@ export class ManagerCopilotAgentUseCase {
                     date,
                   },
                   previewText,
+                  language,
                   now,
                 });
                 responseObj = {
@@ -1125,10 +1236,10 @@ export class ManagerCopilotAgentUseCase {
                   args["actionId"].trim()
                     ? args["actionId"].trim()
                     : latestPending?.id;
-                if (!targetId) {
+                if (!targetId || targetId !== latestPending?.id || pendingAction || input.channel !== "WHATSAPP" || !input.audio) {
                   responseObj = {
                     ok: false,
-                    error: "Nenhuma ação pendente encontrada.",
+                    error: "Use o botão de confirmação no painel ou responda com uma confirmação explícita a uma proposta anterior no WhatsApp.",
                   };
                   break;
                 }
@@ -1141,7 +1252,7 @@ export class ManagerCopilotAgentUseCase {
                 executedAction = executed.action;
                 responseObj = {
                   ok: true,
-                  executed: executed.result,
+                  summary: formatExecutionSummary(executed.action.toolName, executed.result, language),
                 };
                 break;
               }
@@ -1151,7 +1262,7 @@ export class ManagerCopilotAgentUseCase {
                   args["actionId"].trim()
                     ? args["actionId"].trim()
                     : latestPending?.id;
-                if (!targetId) {
+                if (!targetId || targetId !== latestPending?.id || pendingAction || input.channel !== "WHATSAPP" || !input.audio) {
                   responseObj = {
                     ok: false,
                     error: "Nenhuma ação pendente encontrada.",
@@ -1172,7 +1283,8 @@ export class ManagerCopilotAgentUseCase {
           } catch (err) {
             responseObj = {
               ok: false,
-              error: err instanceof Error ? err.message : String(err),
+              error: err instanceof ManagerToolsError ? humanizeCopilotText(err.message, language)
+                : language === "es" ? "No pude completar la consulta ahora." : "Não consegui concluir a consulta agora.",
             };
           }
 
@@ -1184,10 +1296,25 @@ export class ManagerCopilotAgentUseCase {
           });
         }
 
+        if (pendingAction?.toolName === "registerStockPurchaseBatch") break;
         contents.push({ role: "user", parts: functionResponses });
       }
     } catch {
       // Cai para fallback determinístico caso haja falha na API Gemini.
+    }
+
+    if (pendingAction?.toolName === "registerStockPurchaseBatch") {
+      const replyText = this.stockPurchaseConfirmation(pendingAction);
+      if (input.channel === "WHATSAPP") this.rememberWhatsAppTurn(memoryKey, cleanText || "[Áudio]", replyText, now);
+      await this.planQuotaGuard.recordAiUsage({
+        tenantId: input.companyId, feature: "COPILOT", model: usedModel, promptTokens, completionTokens,
+        incrementOutbound: false, metadata: { channel: input.channel }, now,
+      }).catch(() => undefined);
+      return {
+        ...localReply(replyText),
+        pendingAction,
+        usage: { model: usedModel, promptTokens, completionTokens },
+      };
     }
 
     const fallback = await this.runDeterministicFallback({
@@ -1211,6 +1338,16 @@ export class ManagerCopilotAgentUseCase {
       );
     }
     return fallback;
+  }
+
+  private stockPurchaseConfirmation(action: PendingCopilotActionRecord) {
+    const purchase = action.payloadJson["purchase"] as { language?: CopilotLanguage };
+    const es = purchase.language === "es";
+    if (action.channel === "WEB") {
+      return es ? "Revisa la compra y confirma para actualizar el inventario y registrar el gasto."
+        : "Confira a compra e confirme para atualizar o estoque e lançar a despesa.";
+    }
+    return `${action.previewText}\n\n${es ? "Responde Sí para confirmar." : "Responda Sim para confirmar."}`;
   }
 
   private async runDeterministicFallback(params: {

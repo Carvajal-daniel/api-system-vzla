@@ -44,7 +44,7 @@ import {
   CommissionDeductionTable,
   ExpenseTable,
 } from "../../../finance/infra/database/schema/outflows-schema.js";
-import type { ExpenseCategory } from "../../../finance/domain/outflows.js";
+import { COPILOT_STOCK_PURCHASE_SOURCE, type ExpenseCategory } from "../../../finance/domain/outflows.js";
 import { DrizzleInventoryRepository } from "../../../inventory/infra/database/drizzle-inventory.repository.js";
 import {
   InventoryItemTable,
@@ -77,6 +77,10 @@ import type {
 import { DrizzleIntelligenceDataRepository } from "../../infra/database/repositories/drizzle-intelligence-data.repository.js";
 import { DrizzlePendingCopilotActionsRepository } from "../../infra/database/repositories/drizzle-pending-copilot-actions.repository.js";
 import type { CopilotActionChannel } from "../../infra/database/schema/pending-copilot-actions-schema.js";
+import { PendingCopilotActionTable } from "../../infra/database/schema/pending-copilot-actions-schema.js";
+import { expenseCategoryLabel, humanizeCopilotText, paymentLabel, type CopilotLanguage } from "./copilot-language.js";
+import { campaignChannelGuidance, isSegmentedRecoveryCampaign, requestsUnsegmentedCampaign } from "./copilot-campaign-policy.js";
+import { DailyCampaignLimitError, MAX_DAILY_CAMPAIGN_RECIPIENTS } from "../../../billing/infra/database/repositories/company-daily-usage.js";
 import {
   classifyProactiveInsightScope,
   personalizeBatchMessageForRecipient,
@@ -84,7 +88,7 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PENDING_ACTION_TTL_MS = 30 * 60 * 1000;
-const MAX_RECOVERY_BATCH_SIZE = 20;
+const MAX_DATABASE_INTEGER = 2_147_483_647;
 
 export class ManagerToolsError extends DomainError {
   constructor(
@@ -395,13 +399,14 @@ function normalizeTextKey(value: string): string {
     .toLowerCase();
 }
 
-function normalizeExpenseCategory(raw?: string | null): ExpenseCategory {
+export function normalizeExpenseCategory(raw?: string | null): ExpenseCategory {
   const key = normalizeTextKey(raw ?? "");
-  if (key === "rent" || key.includes("alug")) return "RENT";
+  if (key === "rent" || key.includes("alug") || key.includes("alquiler")) return "RENT";
   if (
     key === "utilities" ||
     key.includes("luz") ||
     key.includes("energia") ||
+    key.includes("electricidad") ||
     key.includes("agua") ||
     key.includes("internet") ||
     key.includes("conta")
@@ -411,12 +416,13 @@ function normalizeExpenseCategory(raw?: string | null): ExpenseCategory {
   if (key === "marketing" || key.includes("anuncio") || key.includes("trafego")) {
     return "MARKETING";
   }
-  if (key === "maintenance" || key.includes("manutenc") || key.includes("reparo")) {
+  if (key === "maintenance" || key.includes("manutenc") || key.includes("mantenimiento") || key.includes("reparo") || key.includes("reparacion")) {
     return "MAINTENANCE";
   }
   if (
     key === "stock_purchase" ||
     key.includes("estoque") ||
+    key.includes("inventario") ||
     key.includes("produto") ||
     key.includes("insumo") ||
     key.includes("compra")
@@ -426,17 +432,17 @@ function normalizeExpenseCategory(raw?: string | null): ExpenseCategory {
   return "OTHER";
 }
 
-function normalizeExpensePaymentMethod(
+export function normalizeExpensePaymentMethod(
   raw?: string | null,
 ): PaymentMethod | null {
   if (!raw || !raw.trim()) return null;
   const key = normalizeTextKey(raw);
   if (key === "pix") return "PIX";
-  if (key === "cash" || key.includes("dinheiro") || key.includes("especie")) {
+  if (key === "cash" || key.includes("dinheiro") || key.includes("especie") || key.includes("efectivo")) {
     return "CASH";
   }
   if (key === "debit_card" || key.includes("debito")) return "DEBIT_CARD";
-  if (key === "credit_card" || key.includes("credito") || key.includes("cartao")) {
+  if (key === "credit_card" || key.includes("credito") || key.includes("cartao") || key.includes("tarjeta")) {
     return "CREDIT_CARD";
   }
   if (key === "transfer" || key.includes("transf") || key.includes("ted") || key.includes("boleto")) {
@@ -460,6 +466,59 @@ function parseMoneyToCents(raw: unknown): number {
     }
   }
   return Number.NaN;
+}
+
+type PurchaseLine = {
+  itemId: string | null;
+  name: string;
+  quantity: number;
+  unitCostCents: number | null;
+  category: typeof InventoryItemTable.$inferSelect.category;
+  unit: typeof InventoryItemTable.$inferSelect.unit;
+};
+
+type StockPurchase = {
+  items: PurchaseLine[];
+  amountCents: number;
+  currency: typeof CompanyTable.$inferSelect.currency;
+  paymentMethod: PaymentMethod | null;
+  genericCard: boolean;
+  dueDate: string | null;
+  supplierName: string | null;
+  language: CopilotLanguage;
+};
+
+function purchaseItemKey(name: string) {
+  return normalizeTextKey(name).replace(/\s+/g, " ").replace(/\b([a-z]{4,})s\b/g, "$1");
+}
+
+function purchaseItemCategory(name: string): PurchaseLine["category"] {
+  return /\b(?:laminas?|navajas?|golas?|talcos?|descartaveis|descartavel|desechables?|luvas?|guantes?|toalhas?|toallas?)\b/.test(normalizeTextKey(name))
+    ? "INTERNAL_SUPPLY"
+    : "RESALE_PRODUCT";
+}
+
+function purchasePreview(purchase: StockPurchase) {
+  const es = purchase.language === "es";
+  const labels = {
+    RESALE_PRODUCT: es ? "Reventa" : "Revenda",
+    INTERNAL_SUPPLY: "Insumo",
+  } as const;
+  const groups = (["RESALE_PRODUCT", "INTERNAL_SUPPLY"] as const).flatMap((category) => {
+    const items = purchase.items.filter((item) => item.category === category);
+    if (!items.length) return [];
+    return [`${labels[category]}: ${items.map((item) => `${item.quantity} × ${item.name}${item.unit === "BOX" ? (es ? " (cajas)" : " (caixas)") : ""}`).join(", ")}`];
+  });
+  const amount = new Intl.NumberFormat(es ? "es" : "pt-BR", {
+    style: "currency", currency: purchase.currency,
+  }).format(purchase.amountCents / 100);
+  return humanizeCopilotText([
+    es ? "Compra de inventario" : "Compra de Estoque",
+    ...groups,
+    `Total: ${amount} · ${paymentLabel(purchase.paymentMethod, purchase.language, purchase.genericCard)}`,
+    ...(purchase.dueDate ? [`${es ? "Vence el" : "Vencimento em"} ${purchase.dueDate.split("-").reverse().join("/")}`] : []),
+    ...(purchase.supplierName ? [`${es ? "Proveedor" : "Fornecedor"}: ${purchase.supplierName}`] : []),
+  ].join("\n"), purchase.language);
 }
 
 // Serviço centralizado (Cérebro Único) de Tools de Leitura, Diagnósticos e Ações Human-in-the-Loop.
@@ -2152,8 +2211,20 @@ export class ManagerToolsService {
     toolName: PendingCopilotToolName;
     payloadJson: Record<string, unknown>;
     previewText: string;
+    language?: CopilotLanguage | undefined;
     now?: Date | undefined;
   }): Promise<PendingCopilotActionRecord> {
+    if (input.toolName === "triggerRecoveryBatch") {
+      this.validateRecoveryCampaign(
+        String(input.payloadJson["targetGroup"] ?? ""),
+        Array.isArray(input.payloadJson["clientIds"]) ? new Set(input.payloadJson["clientIds"]).size : 0,
+        String(input.payloadJson["customMessage"] ?? ""),
+        input.language,
+      );
+    }
+    if (input.toolName === "sendApprovedWhatsAppMessage" && requestsUnsegmentedCampaign(String(input.payloadJson["message"] ?? ""))) {
+      throw new ManagerToolsError(campaignChannelGuidance(input.language ?? "pt"), "VALIDATION", "CAMPAIGN_AUDIENCE");
+    }
     const now = input.now ?? new Date();
     const expiresAt = new Date(now.getTime() + PENDING_ACTION_TTL_MS);
 
@@ -2163,9 +2234,231 @@ export class ManagerToolsService {
       actorPhoneOrUserId: input.actorPhoneOrUserId,
       toolName: input.toolName,
       payloadJson: input.payloadJson,
-      previewText: input.previewText,
+      previewText: humanizeCopilotText(input.previewText, input.language ?? "pt"),
       expiresAt,
       now,
+    });
+  }
+
+  public async registerStockPurchaseBatch(input: {
+    companyId: string;
+    channel: CopilotActionChannel;
+    actorPhoneOrUserId: string;
+    items: unknown;
+    totalAmount?: unknown;
+    paymentStatus?: unknown;
+    paymentMethod?: unknown;
+    dueDate?: unknown;
+    supplierName?: unknown;
+    language?: CopilotLanguage | undefined;
+    now?: Date | undefined;
+  }): Promise<PendingCopilotActionRecord> {
+    const language = input.language ?? "pt";
+    const es = language === "es";
+    const invalid = (pt: string, spanish: string) => new ManagerToolsError(
+      es ? spanish : pt, "VALIDATION", "INVALID_STOCK_PURCHASE",
+    );
+    if (!Array.isArray(input.items) || input.items.length === 0 || input.items.length > 100) {
+      throw invalid("Informe os itens e as quantidades (até 100 itens por compra).", "Indica los artículos y sus cantidades (hasta 100 artículos por compra).");
+    }
+    const rawItems = input.items.map((raw) => {
+      const { name, quantity, unitCost, unit } = (raw ?? {}) as Record<string, unknown>;
+      const cleanName = typeof name === "string" ? name.trim() : "";
+      if (!cleanName || typeof quantity !== "number" || !Number.isInteger(quantity) ||
+        quantity < 1 || quantity > MAX_DATABASE_INTEGER) {
+        throw invalid("Informe o nome e a quantidade inteira de cada item.", "Indica el nombre y la cantidad entera de cada artículo.");
+      }
+      const unitCostCents = unitCost == null ? null : parseMoneyToCents(unitCost);
+      if (unitCostCents !== null && (!Number.isInteger(unitCostCents) || unitCostCents < 0 ||
+        unitCostCents * quantity > MAX_DATABASE_INTEGER)) {
+        throw invalid("Confirme o preço unitário de cada item informado.", "Confirma el precio unitario de cada artículo indicado.");
+      }
+      return { name: cleanName, quantity, unitCostCents, unit: unit === "BOX" ? "BOX" as const : undefined };
+    });
+    const allCostsKnown = rawItems.every((item) => item.unitCostCents !== null);
+    const itemTotal = rawItems.reduce((sum, item) => sum + item.quantity * (item.unitCostCents ?? 0), 0);
+    const amountCents = input.totalAmount == null ? (allCostsKnown ? itemTotal : NaN) : parseMoneyToCents(input.totalAmount);
+    const status = input.paymentStatus;
+    const rawMethod = typeof input.paymentMethod === "string" ? input.paymentMethod : undefined;
+    const genericCard = status === "PAID" && /^(?:card|cartao|tarjeta)$/.test(normalizeTextKey(rawMethod ?? ""));
+    const method = genericCard ? "OTHER" : normalizeExpensePaymentMethod(rawMethod);
+    const missingPayment = status !== "PENDING" &&
+      (status !== "PAID" || !method || (method === "OTHER" && !genericCard));
+    if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_DATABASE_INTEGER || missingPayment) {
+      const questions: string[] = [];
+      if (!Number.isInteger(amountCents) || amountCents <= 0 || amountCents > MAX_DATABASE_INTEGER) {
+        questions.push(es ? "¿Cuál fue el total de la compra?" : "Qual foi o valor total da compra?");
+      }
+      if (missingPayment) {
+        questions.push(status === "PAID"
+          ? es ? "¿Con qué medio pagaste?" : "Qual foi a forma de pagamento?"
+          : es ? "¿Ya pagaste? Si fue así, ¿con qué medio? También puedes dejarla pendiente."
+            : "Você já pagou? Se sim, qual foi a forma de pagamento? Também pode deixar como pendente.");
+      }
+      throw invalid(questions.join(" "), questions.join(" "));
+    }
+    if ((allCostsKnown && itemTotal !== amountCents) || itemTotal > amountCents) {
+      throw invalid("Os preços informados e o total da compra não conferem. Pode confirmar os valores?", "Los precios indicados y el total de la compra no coinciden. ¿Puedes confirmar los importes?");
+    }
+    const dueDate = typeof input.dueDate === "string" ? input.dueDate.trim() : null;
+    if (dueDate !== null) {
+      const date = new Date(dueDate + "T00:00:00Z");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || !Number.isFinite(date.getTime()) ||
+        date.toISOString().slice(0, 10) !== dueDate || dueDate.startsWith("0000-")) {
+        throw invalid("Qual é a data de vencimento da compra?", "¿Cuál es la fecha de vencimiento de la compra?");
+      }
+    }
+
+    const [[company], catalog] = await Promise.all([
+      db.select({ currency: CompanyTable.currency }).from(CompanyTable)
+        .where(eq(CompanyTable.id, input.companyId)).limit(1),
+      db.select().from(InventoryItemTable).where(and(
+        eq(InventoryItemTable.companyId, input.companyId), eq(InventoryItemTable.isActive, true),
+      )),
+    ]);
+    if (!company) throw invalid("Empresa não encontrada.", "Empresa no encontrada.");
+
+    const items: PurchaseLine[] = rawItems.map((item) => {
+      const namedMatches = catalog.filter((row) => purchaseItemKey(row.name) === purchaseItemKey(item.name));
+      const matches = namedMatches.filter((row) => !item.unit || row.unit === item.unit);
+      if (matches.length > 1) {
+        throw invalid(`Há mais de um cadastro para “${item.name}”. Qual item devo usar?`, `Hay más de un registro para “${item.name}”. ¿Cuál debo usar?`);
+      }
+      const match = matches[0];
+      return {
+        ...item,
+        itemId: match?.id ?? null,
+        name: match?.name ?? item.name,
+        category: match?.category ?? purchaseItemCategory(item.name),
+        unit: match?.unit ?? item.unit ?? "UN",
+      };
+    });
+    const purchase: StockPurchase = {
+      items,
+      amountCents,
+      currency: company.currency,
+      paymentMethod: status === "PAID" ? method : null,
+      genericCard,
+      dueDate,
+      supplierName: typeof input.supplierName === "string" ? input.supplierName.trim() || null : null,
+      language,
+    };
+    return this.proposeAction({
+      companyId: input.companyId,
+      channel: input.channel,
+      actorPhoneOrUserId: input.actorPhoneOrUserId,
+      toolName: "registerStockPurchaseBatch",
+      payloadJson: {
+        purchase,
+        stockPurchaseSummary: {
+          items: items.map(({ name, quantity, category, unit }) => ({
+            name: humanizeCopilotText(name, language), quantity, category, unit,
+          })),
+          amountCents,
+          currency: purchase.currency,
+          payment: paymentLabel(purchase.paymentMethod, language, purchase.genericCard),
+          dueDate,
+          supplierName: purchase.supplierName && humanizeCopilotText(purchase.supplierName, language),
+        },
+      },
+      previewText: purchasePreview(purchase),
+      language,
+      now: input.now,
+    });
+  }
+
+  private async executeStockPurchase(companyId: string, actionId: string, now: Date) {
+    return db.transaction(async (tx) => {
+      const scope = and(eq(PendingCopilotActionTable.companyId, companyId), eq(PendingCopilotActionTable.id, actionId));
+      const [locked] = await tx.select().from(PendingCopilotActionTable).where(scope).for("update");
+      if (locked?.status === "EXECUTED") {
+        return { action: { ...locked, toolName: "registerStockPurchaseBatch" as const }, result: locked.executionResult ?? {} };
+      }
+      if (locked?.status !== "PENDING") {
+        throw new ManagerToolsError("Esta ação já foi encerrada.", "CONFLICT", "PENDING_ACTION_NOT_PENDING");
+      }
+      const purchase = locked.payloadJson["purchase"] as StockPurchase;
+      const [company] = await tx.select({ timezone: CompanyTable.timezone }).from(CompanyTable)
+        .where(eq(CompanyTable.id, companyId)).for("no key update");
+      const localDate = getLocalDateTimeParts(now, company?.timezone || "America/Sao_Paulo").dateString;
+      const es = purchase.language === "es";
+      const [expense] = await tx.insert(ExpenseTable).values({
+        companyId,
+        description: `${expenseCategoryLabel("STOCK_PURCHASE", purchase.language)}: ${purchase.items.map((item) =>
+          `${item.quantity} × ${item.name}${item.unit === "BOX" ? (es ? " (cajas)" : " (caixas)") : ""}`).join(", ")}`,
+        category: "STOCK_PURCHASE",
+        expenseType: "VARIABLE",
+        amountCents: purchase.amountCents,
+        dueDate: purchase.dueDate ?? localDate,
+        status: purchase.paymentMethod ? "PAID" : "PENDING",
+        paidAt: purchase.paymentMethod ? now : null,
+        paymentMethod: purchase.paymentMethod,
+        notes: [
+          purchase.supplierName,
+          purchase.genericCard ? paymentLabel(purchase.paymentMethod, purchase.language, true) : null,
+        ].filter(Boolean).join("\n") || null,
+        externalSourceType: COPILOT_STOCK_PURCHASE_SOURCE,
+        externalSourceId: actionId,
+        createdAt: now,
+      }).returning({ id: ExpenseTable.id });
+
+      const catalog = await tx.select().from(InventoryItemTable).where(and(
+        eq(InventoryItemTable.companyId, companyId), eq(InventoryItemTable.isActive, true),
+      ));
+      for (const line of purchase.items) {
+        const match = line.itemId
+          ? catalog.find((row) => row.id === line.itemId && row.unit === line.unit && row.category === line.category)
+          : catalog.find((row) => row.unit === line.unit && purchaseItemKey(row.name) === purchaseItemKey(line.name));
+        let itemId = match?.id;
+        if (itemId) {
+          const [updated] = await tx.update(InventoryItemTable)
+            .set({
+              currentStock: sql`${InventoryItemTable.currentStock} + ${line.quantity}`,
+              ...(line.unitCostCents === null ? {} : { costPriceCents: line.unitCostCents }),
+              updatedAt: now,
+            })
+            .where(and(
+              eq(InventoryItemTable.companyId, companyId),
+              eq(InventoryItemTable.id, itemId),
+              eq(InventoryItemTable.isActive, true),
+              eq(InventoryItemTable.unit, line.unit),
+              eq(InventoryItemTable.category, line.category),
+              lte(InventoryItemTable.currentStock, MAX_DATABASE_INTEGER - line.quantity),
+            )).returning({ id: InventoryItemTable.id });
+          if (!updated) {
+            throw new ManagerToolsError("O cadastro ou saldo de um item mudou. Peça uma nova confirmação.", "CONFLICT", "STOCK_PURCHASE_ITEM_CHANGED");
+          }
+        } else {
+          if (line.itemId) {
+            throw new ManagerToolsError("O cadastro de um item mudou. Peça uma nova confirmação.", "CONFLICT", "STOCK_PURCHASE_ITEM_CHANGED");
+          }
+          const [created] = await tx.insert(InventoryItemTable).values({
+            companyId, name: line.name, category: line.category, unit: line.unit,
+            currentStock: line.quantity, costPriceCents: line.unitCostCents ?? 0,
+            createdAt: now, updatedAt: now,
+          }).returning();
+          catalog.push(created!);
+          itemId = created!.id;
+        }
+        await tx.insert(InventoryMovementTable).values({
+          companyId, itemId, movementType: "PURCHASE_IN", quantity: line.quantity,
+          stockDelta: line.quantity, unitCostCents: line.unitCostCents ?? 0,
+          totalAmountCents: line.quantity * (line.unitCostCents ?? 0),
+          financeReferenceType: "EXPENSE", financeReferenceId: expense!.id,
+          occurredAt: now, createdAt: now,
+        });
+      }
+      const result = {
+        expenseId: expense!.id,
+        amountCents: purchase.amountCents,
+        currency: purchase.currency,
+        payment: paymentLabel(purchase.paymentMethod, purchase.language, purchase.genericCard),
+        language: purchase.language,
+      };
+      const [action] = await tx.update(PendingCopilotActionTable).set({
+        status: "EXECUTED", executedAt: now, executionResult: result, updatedAt: now,
+      }).where(scope).returning();
+      return { action: { ...action!, toolName: "registerStockPurchaseBatch" as const }, result };
     });
   }
 
@@ -2242,7 +2535,7 @@ export class ManagerToolsService {
 
     if (action.status !== "PENDING") {
       throw new ManagerToolsError(
-        `Esta ação já foi encerrada com status ${action.status}.`,
+        "Esta ação já foi encerrada.",
         "CONFLICT",
         "PENDING_ACTION_NOT_PENDING",
       );
@@ -2259,6 +2552,10 @@ export class ManagerToolsService {
         "UNPROCESSABLE_ENTITY",
         "PENDING_ACTION_EXPIRED",
       );
+    }
+
+    if (action.toolName === "registerStockPurchaseBatch") {
+      return this.executeStockPurchase(params.companyId, action.id, now);
     }
 
     const p = action.payloadJson;
@@ -2392,7 +2689,7 @@ export class ManagerToolsService {
 
       default:
         throw new ManagerToolsError(
-          `Tool desconhecida na ação pendente: ${action.toolName}`,
+          "Esta ação pendente não é reconhecida.",
           "VALIDATION",
           "UNKNOWN_TOOL",
         );
@@ -2619,16 +2916,14 @@ export class ManagerToolsService {
     now?: Date | undefined;
   }): Promise<Record<string, unknown>> {
     const now = input.now ?? new Date();
-    const limitedIds = [...new Set(input.clientIds)].slice(
-      0,
-      MAX_RECOVERY_BATCH_SIZE,
-    );
-    if (limitedIds.length === 0) {
-      throw new ManagerToolsError(
-        "Nenhum cliente selecionado para o disparo.",
-        "VALIDATION",
-        "NO_RECIPIENTS",
-      );
+    const limitedIds = [...new Set(input.clientIds)];
+    this.validateRecoveryCampaign(input.targetGroup, limitedIds.length, input.customMessage);
+    if (limitedIds.some((id) => !UUID_REGEX.test(id))) {
+      throw new ManagerToolsError("Selecione clientes cadastrados na empresa.", "VALIDATION", "INVALID_CAMPAIGN_RECIPIENT");
+    }
+    const eligibleIds = await this.findRecoveryAudience(input.companyId, input.targetGroup, limitedIds, now);
+    if (!eligibleIds.length) {
+      throw new ManagerToolsError("Os clientes selecionados já não fazem parte desse grupo.", "VALIDATION", "NO_ELIGIBLE_RECIPIENTS");
     }
 
     const clients = await db
@@ -2641,7 +2936,7 @@ export class ManagerToolsService {
       .where(
         and(
           eq(ClientTable.companyId, input.companyId),
-          inArray(ClientTable.id, limitedIds),
+          inArray(ClientTable.id, eligibleIds),
         ),
       );
 
@@ -2649,7 +2944,8 @@ export class ManagerToolsService {
     const gateway = this.getGateway();
     let dispatchedCount = 0;
     let skippedQuotaCount = 0;
-    let failedCount = 0;
+    let failedCount = limitedIds.length - clients.length;
+    const seenPhones = new Set<string>();
 
     for (const client of clients) {
       const quota = await quotaGuard.checkCanSendOutbound(input.companyId, now);
@@ -2664,10 +2960,11 @@ export class ManagerToolsService {
       }
 
       const normalizedPhone = normalizePhoneE164(client.phone);
-      if (!normalizedPhone) {
+      if (!normalizedPhone || seenPhones.has(normalizedPhone)) {
         failedCount += 1;
         continue;
       }
+      seenPhones.add(normalizedPhone);
 
       const personalized = personalizeBatchMessageForRecipient(
         input.customMessage,
@@ -2679,7 +2976,7 @@ export class ManagerToolsService {
           tenantId: input.companyId,
           to: normalizedPhone,
           text: personalized,
-          purpose: "RECEPTION",
+          purpose: "CAMPAIGN",
         });
 
         await quotaGuard.recordAiUsage({
@@ -2698,8 +2995,9 @@ export class ManagerToolsService {
         });
 
         dispatchedCount += 1;
-      } catch {
-        failedCount += 1;
+      } catch (error) {
+        if (error instanceof DailyCampaignLimitError) skippedQuotaCount += 1;
+        else failedCount += 1;
       }
     }
 
@@ -2722,6 +3020,47 @@ export class ManagerToolsService {
       skippedQuotaCount,
       failedCount,
     };
+  }
+
+  private validateRecoveryCampaign(targetGroup: string, count: number, message: string, language: CopilotLanguage = "pt") {
+    if (count > MAX_DAILY_CAMPAIGN_RECIPIENTS) {
+      throw new ManagerToolsError(
+        language === "es" ? "Cada empresa puede enviar campañas por WhatsApp a hasta 25 destinatarios por día."
+          : "Cada empresa pode enviar campanhas no WhatsApp para até 25 destinatários por dia.",
+        "VALIDATION", "DAILY_CAMPAIGN_LIMIT",
+      );
+    }
+    if (!isSegmentedRecoveryCampaign(targetGroup, count) || !message.trim() || requestsUnsegmentedCampaign(message)) {
+      throw new ManagerToolsError(
+        campaignChannelGuidance(language), "VALIDATION", "CAMPAIGN_AUDIENCE",
+      );
+    }
+  }
+
+  private async findRecoveryAudience(companyId: string, targetGroup: string, clientIds: string[], now: Date) {
+    // Para reposições, o dono escolhe individualmente os clientes que pediram um aviso.
+    if (targetGroup === "RESTOCK") return clientIds;
+    if (targetGroup === "VIP_RISK") {
+      const { vipAtRisk } = await this.getTopClientsAndRisk(companyId, "30d", now);
+      const eligible = new Set(vipAtRisk.map((client) => client.clientId));
+      return clientIds.filter((id) => eligible.has(id));
+    }
+    const [waitlist, inactive] = await Promise.all([
+      targetGroup !== "INACTIVE_CLIENTS" ? db.select({ clientId: WaitlistEntryTable.clientId })
+        .from(WaitlistEntryTable)
+        .where(and(
+          eq(WaitlistEntryTable.companyId, companyId),
+          eq(WaitlistEntryTable.status, "WAITING"),
+          inArray(WaitlistEntryTable.clientId, clientIds),
+        )) : [],
+      targetGroup !== "WAITLIST" ? this.intelligenceDataRepository.findInactiveClientsForRetention(companyId, now) : [],
+    ]);
+    const eligible = new Set([
+      ...waitlist.map((client) => client.clientId),
+      ...inactive.filter((client) => client.lastReviewRating === null || client.lastReviewRating > 3)
+        .map((client) => client.clientId),
+    ]);
+    return clientIds.filter((id) => eligible.has(id));
   }
 
   public async resolveAppointmentDirect(input: {

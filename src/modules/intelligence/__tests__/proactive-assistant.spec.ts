@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { db } from "../../../shared/database/database.js";
+import { MAX_DAILY_CAMPAIGN_RECIPIENTS, reserveCompanyDailyUsage } from "../../billing/infra/database/repositories/company-daily-usage.js";
+import { CompanyTable } from "../../Company/infra/database/schema/companies-schema.js";
+import { ExpenseTable } from "../../finance/infra/database/schema/outflows-schema.js";
+import { InventoryItemTable, InventoryMovementTable } from "../../inventory/infra/database/schema/inventory-schema.js";
+import { WhatsAppGatewayRouter } from "../../whatsapp/infra/adapters/whatsapp/whatsapp-gateway.router.js";
+import { PendingCopilotActionTable } from "../infra/database/schema/pending-copilot-actions-schema.js";
 import { registerErrorHandler } from "../../../shared/http/error-handler.js";
 import type {
   ChannelStatus,
@@ -333,6 +341,196 @@ class SpyWhatsAppGateway implements WhatsAppGatewayPort {
 describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    { status: "PAID", method: "PIX", total: undefined, costs: [10, 5], expectLabel: "Pago via Pix" },
+    { status: "PENDING", method: "boleto", total: 100, costs: [undefined, undefined], expectLabel: "Pendente (A pagar)" },
+  ])("confirma compra em lote $status com uma despesa vinculada a todas as entradas", async (scenario) => {
+    const repository = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repository);
+    const companyId = randomUUID();
+    const now = new Date("2026-12-05T13:00:00Z");
+    const existing = {
+      id: randomUUID(), name: "Shampoo", category: "RESALE_PRODUCT", unit: "UN", costPriceCents: 900,
+    };
+    vi.spyOn(db, "select").mockReturnValue({
+      from: (table: unknown) => ({
+        where: () => Object.assign(Promise.resolve([existing]), {
+          limit: async () => {
+            expect(table).toBe(CompanyTable);
+            return [{ currency: "BRL" }];
+          },
+        }),
+      }),
+    } as never);
+    const expenseId = randomUUID();
+    const newItemId = randomUUID();
+    const insertExpense = vi.fn(() => ({ returning: async () => [{ id: expenseId }] }));
+    const insertItem = vi.fn(() => ({ returning: async () => [{ id: newItemId }] }));
+    const insertMovement = vi.fn(async () => undefined);
+    const updateInventory = vi.fn((_changes: Record<string, unknown>) => ({
+      where: () => ({ returning: async () => [{ id: existing.id }] }),
+    }));
+    let committed: PendingCopilotActionRecord | undefined;
+    const updatePending = vi.fn((changes: Partial<PendingCopilotActionRecord>) => ({
+      where: () => ({ returning: async () => [committed = { ...repository.actions[0]!, ...changes }] }),
+    }));
+    const tx = {
+      select: () => ({
+        from: (table: unknown) => ({
+          where: () => table === InventoryItemTable ? Promise.resolve([existing]) : ({
+            for: async () => table === CompanyTable
+              ? [{ timezone: "America/Sao_Paulo" }]
+              : [committed ?? repository.actions[0]],
+          }),
+        }),
+      }),
+      insert: (table: unknown) => ({
+        values: table === ExpenseTable ? insertExpense : table === InventoryItemTable ? insertItem : insertMovement,
+      }),
+      update: (table: unknown) => ({
+        set: table === PendingCopilotActionTable ? updatePending : updateInventory,
+      }),
+    };
+    const transaction = vi.spyOn(db, "transaction").mockImplementation(async (run) => run(tx as never));
+    const action = await tools.registerStockPurchaseBatch({
+      companyId, channel: "WEB", actorPhoneOrUserId: "owner",
+      items: [
+        { name: "Shampoos", quantity: 5, unitCost: scenario.costs[0] },
+        { name: "Lâminas", quantity: 10, unit: "BOX", unitCost: scenario.costs[1] },
+      ],
+      totalAmount: scenario.total, paymentStatus: scenario.status, paymentMethod: scenario.method,
+      dueDate: scenario.status === "PENDING" ? "2026-12-12" : undefined, now,
+    });
+    expect(action.status).toBe("PENDING");
+    expect(action.previewText).toContain("Revenda: 5 × Shampoo");
+    expect(action.previewText).toContain("Insumo: 10 × Lâminas (caixas)");
+    expect(action.previewText).toContain(scenario.expectLabel);
+    expect(action.previewText).not.toMatch(/STOCK_PURCHASE|\bPAID\b|\bPENDING\b|PURCHASE_IN/);
+    expect(transaction).not.toHaveBeenCalled();
+
+    const approve = () => tools.executePendingAction({ companyId, actionId: action.id, now });
+    const executed = await approve();
+    expect(executed.action.status).toBe("EXECUTED");
+    expect(await approve()).toEqual(executed);
+    expect(insertExpense).toHaveBeenCalledTimes(1);
+    expect(insertExpense).toHaveBeenCalledWith(expect.objectContaining({
+      companyId,
+      description: "Compra de Estoque: 5 × Shampoo, 10 × Lâminas (caixas)",
+      category: "STOCK_PURCHASE",
+      amountCents: 10_000,
+      status: scenario.status,
+      paidAt: scenario.status === "PAID" ? now : null,
+      paymentMethod: scenario.status === "PAID" ? "PIX" : null,
+      dueDate: scenario.status === "PAID" ? "2026-12-05" : "2026-12-12",
+    }));
+    expect(insertItem).toHaveBeenCalledWith(expect.objectContaining({
+      name: "Lâminas", category: "INTERNAL_SUPPLY", unit: "BOX", currentStock: 10,
+      costPriceCents: scenario.status === "PAID" ? 500 : 0,
+    }));
+    if (scenario.status === "PAID") {
+      expect(updateInventory).toHaveBeenCalledWith(expect.objectContaining({ costPriceCents: 1000 }));
+    } else {
+      expect(updateInventory.mock.calls[0]?.[0]).not.toHaveProperty("costPriceCents");
+    }
+    expect(insertMovement).toHaveBeenCalledTimes(2);
+    for (const [index, itemId] of [existing.id, newItemId].entries()) {
+      expect(insertMovement).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({
+        itemId, financeReferenceId: expenseId, financeReferenceType: "EXPENSE", movementType: "PURCHASE_IN",
+      }));
+    }
+    expect(updatePending).toHaveBeenCalledTimes(1);
+  });
+
+  it("pergunta os dados faltantes sem gravar proposta de compra", async () => {
+    const repo = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repo);
+    await expect(tools.registerStockPurchaseBatch({
+      companyId: randomUUID(), channel: "WHATSAPP", actorPhoneOrUserId: "owner",
+      items: [{ name: "Pomada", quantity: 10 }],
+    })).rejects.toThrow("Qual foi o valor total da compra? Você já pagou?");
+    expect(repo.actions).toHaveLength(0);
+  });
+
+  it("bloqueia promoções para a base inteira antes de consultar IA ou gerar ação", async () => {
+    const repository = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repository);
+    const caller = vi.fn();
+    const agent = new ManagerCopilotAgentUseCase(tools, undefined, caller);
+    const companyId = randomUUID();
+    const response = await agent.handleTurn({
+      companyId, actorId: "owner", channel: "WEB", text: "Mande esta promoção pelo WhatsApp para todos os clientes",
+    });
+    expect(response.replyText).toContain("Instagram");
+    expect(response.pendingAction).toBeNull();
+    expect(caller).not.toHaveBeenCalled();
+    await expect(tools.proposeAction({
+      companyId, channel: "WEB", actorPhoneOrUserId: "owner",
+      toolName: "triggerRecoveryBatch", previewText: "Promoção",
+      payloadJson: { targetGroup: "ALL_CUSTOMERS", clientIds: [randomUUID()], customMessage: "Promoção da semana" },
+    })).rejects.toThrow("Instagram");
+    expect(repository.actions).toHaveLength(0);
+  });
+
+  it("reserva o limite diário com incremento atômico condicionado no banco", async () => {
+    const returning = vi.fn().mockResolvedValueOnce([{ count: 25 }]).mockResolvedValueOnce([]);
+    const conflict = vi.fn((_config: Parameters<ReturnType<ReturnType<typeof db.insert>["values"]>["onConflictDoUpdate"]>[0]) => ({ returning }));
+    const values = vi.fn(() => ({ onConflictDoUpdate: conflict }));
+    vi.spyOn(db, "insert").mockReturnValue({ values } as never);
+    const companyId = randomUUID();
+    const now = new Date("2026-12-05T03:00:00Z");
+    await expect(reserveCompanyDailyUsage(companyId, "WHATSAPP_CAMPAIGN", now)).resolves.toBe(true);
+    await expect(reserveCompanyDailyUsage(companyId, "WHATSAPP_CAMPAIGN", now)).resolves.toBe(false);
+    const [config] = conflict.mock.calls[0]!;
+    expect(config.target).toHaveLength(3);
+    expect(new PgDialect().sqlToQuery(config.setWhere!)).toMatchObject({
+      sql: '"company_daily_usage"."count" < $1',
+      params: [25],
+    });
+  });
+
+  it("aplica o teto de 25 destinatários em campanhas concorrentes e preserva outros tenants", async () => {
+    const repo = { listConnectedByTenant: async () => [] } as unknown as TenantWhatsAppChannelsRepository;
+    const outbound = new SpyWhatsAppGateway();
+    const counts = new Map<string, number>();
+    const router = new WhatsAppGatewayRouter(repo, outbound, {}, async (companyId) => {
+      const current = counts.get(companyId) ?? 0;
+      if (current >= MAX_DAILY_CAMPAIGN_RECIPIENTS) return false;
+      counts.set(companyId, current + 1);
+      return true;
+    });
+    const companyId = randomUUID();
+    const send = (tenantId: string, index: number) => router.sendText({
+      tenantId, to: `+551199900${String(index).padStart(4, "0")}`, text: "Quer agendar?", purpose: "CAMPAIGN",
+    });
+    const results = await Promise.allSettled(Array.from({ length: 30 }, (_, i) => send(companyId, i)));
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(25);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(5);
+    await expect(send(randomUUID(), 1)).resolves.toBeDefined();
+    await expect(router.sendText({ tenantId: companyId, to: "+5511999000088", text: "Oi", purpose: "RECEPTION" })).resolves.toBeDefined();
+  });
+
+  it("respeita a cota diária de IA nos dois canais antes de chamar o modelo", async () => {
+    const tools = new ManagerToolsService(new InMemoryPendingActionsRepository());
+    const caller = vi.fn();
+    const reserve = vi.fn().mockResolvedValue(false);
+    const agent = new ManagerCopilotAgentUseCase(tools, undefined, caller, () => ({
+      geminiApiKey: "test-key",
+      geminiModel: "gemini-test",
+      geminiFallbackModel: "gemini-test",
+      openAiModel: "openai-test",
+    }), reserve);
+    const companyId = randomUUID();
+    const now = new Date("2026-12-05T13:00:00Z");
+    for (const channel of ["WEB", "WHATSAPP"] as const) {
+      const reply = await agent.handleTurn({ companyId, channel, actorId: "owner", text: "Como está o estoque?", now });
+      expect(reply.replyText).toContain("limite de consultas");
+      expect(reply.pendingAction).toBeNull();
+    }
+    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(reserve).toHaveBeenCalledWith(companyId, "COPILOT", now);
+    expect(caller).not.toHaveBeenCalled();
   });
 
   it("Bloco 1: cadastra até 2 números de gestor, envia código de 6 dígitos (TTL 10 min), valida e preserva isolamento multi-tenant", async () => {
@@ -1166,6 +1364,13 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     );
 
     // 2. Agente em fallback determinístico responde aos 4 novos módulos com dados reais das tools
+    vi.spyOn(db, "select").mockReturnValue({
+      from: () => ({
+        where: () => ({
+          limit: async () => [{ companyName: "Estúdio", timezone: "America/Sao_Paulo" }],
+        }),
+      }),
+    } as never);
     const quotaGuard = {
       checkCanSendOutbound: vi.fn().mockResolvedValue({ allowed: true }),
       recordAiUsage: vi.fn().mockResolvedValue(undefined),

@@ -7,6 +7,7 @@ export type PendingCopilotToolName =
   | "blockTimeSlot"
   | "sendApprovedWhatsAppMessage"
   | "triggerRecoveryBatch"
+  | "registerStockPurchaseBatch"
   | "resolvePendingAppointment"
   | "createQuickExpense"
   | "adjustProductStock"

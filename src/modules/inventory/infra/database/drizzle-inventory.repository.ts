@@ -4,6 +4,7 @@ import { importOnce } from "../../../../shared/database/import-once.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CollectionsError } from "../../../finance/domain/collections.js";
+import { COPILOT_STOCK_PURCHASE_SOURCE } from "../../../finance/domain/outflows.js";
 import { paymentInstant, type FinanceTransaction } from "../../../finance/infra/database/repositories/outflow-projections.js";
 import { CommissionDeductionApplicationTable, CommissionDeductionTable, ExpenseTable } from "../../../finance/infra/database/schema/outflows-schema.js";
 import type { InventoryRepository } from "../../application/manage-inventory.js";
@@ -219,6 +220,13 @@ export class DrizzleInventoryRepository implements InventoryRepository {
       if (!product) throw missing();
       const currentStock = checkedStock(product.currentStock, -original.stockDelta);
       if (original.financeReferenceType === "EXPENSE") {
+        const [batchExpense] = await tx.select({ id: ExpenseTable.id }).from(ExpenseTable).where(and(
+          eq(ExpenseTable.companyId, companyId), eq(ExpenseTable.id, original.financeReferenceId!),
+          eq(ExpenseTable.externalSourceType, COPILOT_STOCK_PURCHASE_SOURCE),
+        ));
+        if (batchExpense) {
+          throw conflict("Esta entrada faz parte de uma compra em lote vinculada a uma despesa e não pode ser estornada individualmente.");
+        }
         await tx.delete(ExpenseTable).where(and(eq(ExpenseTable.companyId, companyId),
           eq(ExpenseTable.externalSourceType, inventorySource), eq(ExpenseTable.externalSourceId, original.id)));
       }

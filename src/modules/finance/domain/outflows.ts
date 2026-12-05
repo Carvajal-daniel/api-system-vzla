@@ -1,6 +1,7 @@
 import { CollectionsError, type PaymentMethod } from "./collections.js";
 
 export const EXPENSE_CATEGORIES = ["RENT", "UTILITIES", "MARKETING", "MAINTENANCE", "STOCK_PURCHASE", "OTHER"] as const;
+export const COPILOT_STOCK_PURCHASE_SOURCE = "COPILOT_STOCK_PURCHASE";
 export const COMMISSION_DEDUCTION_CATEGORIES = ["STOCK_PRODUCT", "ADVANCE", "OTHER"] as const;
 export type CommissionDeductionCategory = (typeof COMMISSION_DEDUCTION_CATEGORIES)[number];
 

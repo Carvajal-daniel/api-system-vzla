@@ -8,6 +8,7 @@ import type { CollaboratorCommissionDetail, CommissionDeductionInput, Commission
 import type { AppointmentStatusValue } from "../../../../appointments/domain/value-objects/appointment-status.vo.js";
 import { CollectionsError, getCommissionStatus } from "../../../domain/collections.js";
 import {
+  COPILOT_STOCK_PURCHASE_SOURCE,
   expensePayment, expenseStatus, priceExpense, type CommissionFilter, type ExpenseEdit, type ExpenseInput, type ExpensePayment,
   type PaidInput, type SettlementInput,
 } from "../../../domain/outflows.js";
@@ -123,7 +124,8 @@ export class DrizzleOutflowsRepository implements OutflowsRepository {
         ...merged,
         unitAmountCents: fields.amountCents !== undefined && fields.unitAmountCents === undefined ? null : merged.unitAmountCents,
       });
-      if (expense.externalSourceType === "INVENTORY_MOVEMENT" && (priced.amountCents !== expense.amountCents ||
+      if ((expense.externalSourceType === "INVENTORY_MOVEMENT" || expense.externalSourceType === COPILOT_STOCK_PURCHASE_SOURCE) &&
+        (priced.amountCents !== expense.amountCents ||
           priced.category !== expense.category || priced.quantity !== expense.quantity || priced.unitAmountCents !== expense.unitAmountCents)) {
         throw new CollectionsError("CONFLICT", "FINANCE_EXPENSE_INVENTORY_LINKED");
       }
@@ -182,7 +184,9 @@ export class DrizzleOutflowsRepository implements OutflowsRepository {
       const [row] = await tx.select({ source: ExpenseTable.externalSourceType })
         .from(ExpenseTable).where(scope);
       if (!row) throw notFound();
-      if (row.source === "INVENTORY_MOVEMENT") throw new CollectionsError("CONFLICT", "FINANCE_EXPENSE_INVENTORY_LINKED");
+      if (row.source === "INVENTORY_MOVEMENT" || row.source === COPILOT_STOCK_PURCHASE_SOURCE) {
+        throw new CollectionsError("CONFLICT", "FINANCE_EXPENSE_INVENTORY_LINKED");
+      }
       await tx.delete(ExpenseTable).where(scope);
     });
   }

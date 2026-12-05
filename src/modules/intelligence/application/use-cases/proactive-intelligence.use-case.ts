@@ -1,4 +1,5 @@
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
+import { DailyCampaignLimitError, MAX_DAILY_CAMPAIGN_RECIPIENTS } from "../../../billing/infra/database/repositories/company-daily-usage.js";
 import type { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
 import type { WhatsAppGatewayPort } from "../../../whatsapp/application/ports/whatsapp-gateway.port.js";
 import { InvalidWhatsAppPhoneError } from "../../../whatsapp/domain/errors/whatsapp-errors.js";
@@ -10,6 +11,7 @@ import type {
   ProactiveInsightsRepository,
 } from "../../domain/repositories/proactive-insights.repository.js";
 import type { IntelligenceAiPort } from "../ports/intelligence-ai.port.js";
+import { campaignChannelGuidance, requestsUnsegmentedCampaign } from "../services/copilot-campaign-policy.js";
 import {
   classifyProactiveInsightScope,
   interpolateClientMessage,
@@ -216,6 +218,7 @@ export class ProactiveIntelligenceUseCase {
         typeof payload.actionType === "string" ? payload.actionType : null;
 
       const isSingleClientMessage =
+        !Array.isArray(payload.recipients) &&
         (actionType === "SEND_APOLOGY_WHATSAPP" ||
           actionType === "SEND_WHATSAPP_MESSAGE" ||
           insight.type === "UNHAPPY_CLIENT_RESCUE" ||
@@ -298,6 +301,10 @@ export class ProactiveIntelligenceUseCase {
             : typeof payload.draftMessage === "string"
               ? payload.draftMessage
               : "");
+        if (requestsUnsegmentedCampaign(activeTemplate) || payload.recipients.length > MAX_DAILY_CAMPAIGN_RECIPIENTS) {
+          throw new ProactiveInsightQuotaExceededError(campaignChannelGuidance("pt"));
+        }
+        const seenPhones = new Set<string>();
         for (const rawRecipient of payload.recipients) {
           if (
             !rawRecipient ||
@@ -307,7 +314,6 @@ export class ProactiveIntelligenceUseCase {
           ) {
             continue;
           }
-
           const recipient = rawRecipient as {
             clientName?: string;
             clientPhone: string;
@@ -333,6 +339,8 @@ export class ProactiveIntelligenceUseCase {
             );
             continue;
           }
+          if (seenPhones.has(normalizedPhone)) continue;
+          seenPhones.add(normalizedPhone);
 
           const text = personalizeBatchMessageForRecipient(
             activeTemplate,
@@ -364,6 +372,10 @@ export class ProactiveIntelligenceUseCase {
             });
             dispatchedMessagesCount += 1;
           } catch (error) {
+            if (error instanceof DailyCampaignLimitError) {
+              skippedQuotaCount += 1;
+              continue;
+            }
             const reason =
               error instanceof InvalidWhatsAppPhoneError
                 ? `telefone inválido para WhatsApp (${error.message})`

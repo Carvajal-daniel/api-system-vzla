@@ -1,4 +1,5 @@
 import { isEvolutionApiConfigured } from "../../../../../shared/config/env.js";
+import { DailyCampaignLimitError, reserveCompanyDailyUsage } from "../../../../billing/infra/database/repositories/company-daily-usage.js";
 import type {
   ChannelStatus,
   MaskedChannelCredentials,
@@ -84,11 +85,15 @@ export class WhatsAppGatewayRouter implements WhatsAppGatewayPort {
     private readonly providerAdapters: Partial<
       Record<TenantWhatsAppChannelProvider, WhatsAppGatewayPort>
     > = {},
+    private readonly reserveDailyUsage = reserveCompanyDailyUsage,
   ) {}
 
   public async sendText(params: SendTextParams): Promise<SendMessageResult> {
     const purpose: WhatsAppSendPurpose = params.purpose ?? "RECEPTION";
     const adapter = await this.resolveAdapter(params.tenantId, purpose);
+    if (purpose === "CAMPAIGN" && !await this.reserveDailyUsage(params.tenantId, "WHATSAPP_CAMPAIGN")) {
+      throw new DailyCampaignLimitError();
+    }
     return adapter.sendText({ ...params, purpose });
   }
 
@@ -96,6 +101,9 @@ export class WhatsAppGatewayRouter implements WhatsAppGatewayPort {
     params: SendTemplateParams,
   ): Promise<SendMessageResult> {
     const adapter = await this.resolveAdapter(params.tenantId, "CAMPAIGN");
+    if (!await this.reserveDailyUsage(params.tenantId, "WHATSAPP_CAMPAIGN")) {
+      throw new DailyCampaignLimitError();
+    }
     return adapter.sendTemplate(params);
   }
 

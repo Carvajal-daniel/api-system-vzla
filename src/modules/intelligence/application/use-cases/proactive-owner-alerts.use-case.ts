@@ -7,7 +7,7 @@ import { DrizzleTenantUsageRepository } from "../../../billing/infra/database/re
 import { ClientTable } from "../../../clients/infra/database/schema/clients-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import { ExpenseTable } from "../../../finance/infra/database/schema/outflows-schema.js";
-import { InventoryItemTable } from "../../../inventory/infra/database/schema/inventory-schema.js";
+import { InventoryItemTable, InventoryMovementTable } from "../../../inventory/infra/database/schema/inventory-schema.js";
 import type { WhatsAppGatewayPort } from "../../../whatsapp/application/ports/whatsapp-gateway.port.js";
 import { WhatsAppGatewayRouter } from "../../../whatsapp/infra/adapters/whatsapp/whatsapp-gateway.router.js";
 import { DrizzleTenantWhatsAppChannelsRepository } from "../../../whatsapp/infra/database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
@@ -28,6 +28,16 @@ function addDays(dateKey: string, days: number): string {
   const dt = new Date(Date.UTC(y!, m! - 1, d! + days));
   return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
 }
+
+const STOCK_LOOKBACK_DAYS = 30;
+const STOCK_REPLENISHMENT_DAYS = 14;
+const STOCK_UNIT_LABELS = {
+  UN: ["un.", "un."],
+  BOX: ["cx.", "cajas"],
+  G: ["g", "g"],
+  ML: ["ml", "ml"],
+  OTHER: ["", ""],
+} as const;
 
 export interface DetractorRatingInput {
   companyId: string;
@@ -173,10 +183,7 @@ export class ProactiveOwnerAlertsUseCase {
           actorPhoneOrUserId: owner.phone,
           toolName: "triggerRecoveryBatch",
           payloadJson: {
-            targetGroup:
-              gaps.waitlistCandidates.length > 0
-                ? "WAITLIST"
-                : "INACTIVE_CLIENTS",
+            targetGroup: "WAITLIST_AND_INACTIVE",
             customMessage,
             clientIds: recoveryClients.map((c) => c.id),
           },
@@ -613,77 +620,108 @@ export class ProactiveOwnerAlertsUseCase {
       return { alertedOwnersCount: 0, lowStockItemsCount: 0 };
     }
 
-    const now = input.now ?? new Date();
+    return this.sendLowStockAlert(input.companyId, input.now ?? new Date(), uniqueIds);
+  }
+
+  public async sendDailyLowStockAlert(companyId: string, now = new Date()) {
+    return this.sendLowStockAlert(companyId, now);
+  }
+
+  private async sendLowStockAlert(
+    companyId: string, now: Date, productIds?: string[],
+  ): Promise<{ alertedOwnersCount: number; lowStockItemsCount: number }> {
+    const owners = await this.ownerWhatsAppRepository.findVerifiedByCompany(companyId);
+    const recipients = owners.filter((o) => o.realtimeAlertsEnabled);
+    if (recipients.length === 0) return { alertedOwnersCount: 0, lowStockItemsCount: 0 };
+
+    const from = new Date(now.getTime() - STOCK_LOOKBACK_DAYS * 86_400_000);
+    const item = InventoryItemTable;
+    const movement = InventoryMovementTable;
     const [companyRows, products] = await Promise.all([
       db
         .select({
           companyName: CompanyTable.companyName,
           name: CompanyTable.name,
+          timezone: CompanyTable.timezone,
+          currency: CompanyTable.currency,
         })
         .from(CompanyTable)
-        .where(eq(CompanyTable.id, input.companyId))
+        .where(eq(CompanyTable.id, companyId))
         .limit(1),
       db
         .select({
-          id: InventoryItemTable.id,
-          name: InventoryItemTable.name,
-          unit: InventoryItemTable.unit,
-          currentStock: InventoryItemTable.currentStock,
-          minStock: InventoryItemTable.minStock,
+          id: item.id,
+          name: item.name,
+          unit: item.unit,
+          currentStock: item.currentStock,
+          minStock: item.minStock,
+          outgoing30d: sql<number>`(
+            select coalesce(sum(-${movement.stockDelta}::bigint), 0)
+            from ${movement}
+            where ${movement.companyId} = ${item.companyId}
+              and ${movement.itemId} = ${item.id}
+              and ${movement.movementType} in ('SALE_OUT', 'COLLABORATOR_WITHDRAWAL', 'INTERNAL_CONSUMPTION')
+              and ${movement.occurredAt} >= ${from.toISOString()}::timestamptz
+              and ${movement.occurredAt} <= ${now.toISOString()}::timestamptz
+          )`.mapWith(Number),
         })
-        .from(InventoryItemTable)
+        .from(item)
         .where(
           and(
-            eq(InventoryItemTable.companyId, input.companyId),
-            eq(InventoryItemTable.isActive, true),
-            inArray(InventoryItemTable.id, uniqueIds),
+            eq(item.companyId, companyId),
+            eq(item.isActive, true),
+            lte(item.currentStock, item.minStock),
+            productIds ? inArray(item.id, productIds) : undefined,
           ),
-        ),
+        )
+        .orderBy(item.name),
     ]);
 
-    const critical = products.filter((p) => p.currentStock <= p.minStock);
-    if (critical.length === 0) {
+    if (products.length === 0) {
       return { alertedOwnersCount: 0, lowStockItemsCount: 0 };
     }
 
-    const owners = await this.ownerWhatsAppRepository.findVerifiedByCompany(
-      input.companyId,
-    );
-    const recipients = owners.filter((o) => o.realtimeAlertsEnabled);
-    if (recipients.length === 0) {
-      return { alertedOwnersCount: 0, lowStockItemsCount: critical.length };
-    }
-
+    const es = companyRows[0]?.timezone === "America/Caracas" || companyRows[0]?.currency === "VES";
     const companyName =
-      companyRows[0]?.companyName || companyRows[0]?.name || "sua empresa";
+      companyRows[0]?.companyName || companyRows[0]?.name || (es ? "tu negocio" : "sua empresa");
     const text = [
-      `📦 *Alerta de Estoque Mínimo — ${companyName}*${input.orderCode ? ` (Comanda ${input.orderCode})` : ""}`,
+      es ? `📦 *Inventario bajo · ${companyName}*` : `📦 *Estoque crítico · ${companyName}*`,
       "",
-      ...critical.map(
-        (p) =>
-          `• *${p.name}*: restam *${p.currentStock} ${p.unit}* (mínimo: ${p.minStock})`,
-      ),
+      ...products.map((product) => {
+        const average = Math.max(0, product.outgoing30d) / STOCK_LOOKBACK_DAYS;
+        const suggested = product.minStock - product.currentStock +
+          Math.max(1, Math.ceil(average * STOCK_REPLENISHMENT_DAYS));
+        const unit = STOCK_UNIT_LABELS[product.unit][es ? 1 : 0];
+        const stock = `${product.currentStock}${unit ? ` ${unit}` : ""}`;
+        const restock = `${suggested}${unit ? ` ${unit}` : ""}`;
+        const formattedAverage = average.toLocaleString(es ? "es" : "pt-BR", { maximumFractionDigits: 2 });
+        return es
+          ? `• *${product.name}*: quedan ${stock} (mínimo ${product.minStock}). Compra sugerida: ${restock}. Promedio diario de los últimos 30 días: ${formattedAverage}.`
+          : `• *${product.name}*: restam ${stock} (mínimo ${product.minStock}). Compra sugerida: ${restock}. Saída média diária nos últimos 30 dias: ${formattedAverage}.`;
+      }),
       "",
-      `Se quiser, me mande um áudio ou texto dizendo *"Dar entrada de X unidades em ${critical[0]?.name}"* para atualizar o estoque.`,
+      es
+        ? "Cuando hagas la compra, envíame un audio con los artículos, el total y si ya pagaste o quedó pendiente. Así actualizo el inventario y registro el gasto."
+        : "Quando comprar, me mande um áudio dizendo os itens, o valor total e se já pagou (ou se ficou pendente) que eu atualizo o estoque e lanço a despesa para você.",
     ].join("\n");
 
     let alertedOwnersCount = 0;
     for (const owner of recipients) {
       const quota = await this.planQuotaGuard.checkCanSendOutbound(
-        input.companyId,
+        companyId,
         now,
       );
       if (!quota.allowed) continue;
 
       try {
         await this.whatsappGateway.sendText({
-          tenantId: input.companyId,
+          tenantId: companyId,
           to: owner.phone,
           text,
           purpose: "RECEPTION",
         });
         await this.planQuotaGuard.recordAiUsage({
-          tenantId: input.companyId,
+          tenantId: companyId,
           feature: "INSIGHTS",
           model: "owner-low-stock-alert",
           promptTokens: 0,
@@ -691,7 +729,7 @@ export class ProactiveOwnerAlertsUseCase {
           incrementOutbound: true,
           metadata: {
             ownerPhoneId: owner.id,
-            productIds: critical.map((p) => p.id),
+            productIds: products.map((p) => p.id),
           },
           now,
         });
@@ -701,6 +739,6 @@ export class ProactiveOwnerAlertsUseCase {
       }
     }
 
-    return { alertedOwnersCount, lowStockItemsCount: critical.length };
+    return { alertedOwnersCount, lowStockItemsCount: products.length };
   }
 }

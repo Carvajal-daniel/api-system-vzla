@@ -188,6 +188,14 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
       const tz = company.timezone || SCHEDULER_TIMEZONE;
       const local = getLocalDateTimeParts(now, tz);
 
+      const stockKey = `${company.id}:daily_low_stock`;
+      if (local.hour === 8 && lastRunDateByJob.get(stockKey) !== local.dateString) {
+        lastRunDateByJob.set(stockKey, local.dateString);
+        void runWithLock(stockKey, async () => {
+          await proactiveOwnerAlertsUseCase.sendDailyLowStockAlert(company.id, now);
+        });
+      }
+
       // 08:00 no fuso da empresa: Motor Proativo de Insights + Briefing Matinal do Dono.
       const morningKey = `${company.id}:morning_insights_and_briefing`;
       if (

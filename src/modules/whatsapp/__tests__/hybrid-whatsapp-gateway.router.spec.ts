@@ -165,7 +165,7 @@ describe("Hybrid WhatsAppGatewayRouter & MockWhatsAppAdapter", () => {
     const router = new WhatsAppGatewayRouter(repo, new MockWhatsAppAdapter({ info: vi.fn() }), {
       EVOLUTION: evolutionAdapter,
       META_OFFICIAL: metaAdapter,
-    });
+    }, async () => true);
 
     const reception = await router.sendText({
       tenantId: tenantA,

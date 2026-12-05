@@ -83,6 +83,7 @@ const moduleAnalyzeParamSchema = z.object({
 
 const copilotStreamBodySchema = z.object({
   message: z.string().trim().min(1).max(2000),
+  language: z.enum(["pt", "es"]).optional(),
   currentModule: z.enum(INTELLIGENCE_MODULES).optional(),
   history: z
     .array(
@@ -589,6 +590,7 @@ export async function intelligenceRoutes(
             channel: "WEB",
             actorId: getOwnerActorId(request.actor!),
             text: parsed.data.message,
+            language: parsed.data.language,
             currentModule: parsed.data.currentModule,
             history: parsed.data.history,
           });
