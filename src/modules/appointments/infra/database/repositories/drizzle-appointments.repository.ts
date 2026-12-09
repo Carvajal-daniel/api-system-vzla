@@ -56,6 +56,7 @@ function mapRowToEntity(
     cancellationReason: row.cancellationReason,
     notes: row.notes,
     isGuest: row.isGuest,
+    isFitIn: row.isFitIn,
     usesClubBenefit: row.usesClubBenefit,
     holdExpiresAt: row.holdExpiresAt ?? null,
     replacesAppointmentId: row.replacesAppointmentId ?? null,
@@ -319,7 +320,10 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
       }
 
       await acquireSlotLock(tx, appointment);
-      await assertSlotFree(tx, appointment);
+      // Agendamentos em modo encaixe ignoram conflito de horário sob autorização administrativa.
+      if (!appointment.isFitIn) {
+        await assertSlotFree(tx, appointment);
+      }
       const [saved] = await tx.insert(AppointmentTable).values({
         id: appointment.id,
         companyId: appointment.companyId,
@@ -330,6 +334,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         clientData: details?.clientData ?? null,
         cancellationDigest: details?.cancellationDigest ?? null,
         isGuest,
+        isFitIn: appointment.isFitIn,
         usesClubBenefit,
         clubFullPriceInCents: usesClubBenefit ? appointment.servicePriceInCentsSnapshot : null,
         startsAt: appointment.startsAt,

@@ -11,10 +11,12 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("Mercado Pago adapter", () => {
   it("creates an idempotent Pix payment and normalizes the QR and provider expiry", async () => {
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      id: 123, date_of_expiration: "2027-02-02T12:00:00.000-03:00",
-      point_of_interaction: { transaction_data: { qr_code: "pix-data", qr_code_base64: "encoded-qr" } },
-    }));
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        id: 123, date_of_expiration: "2027-02-02T12:00:00.000-03:00",
+        point_of_interaction: { transaction_data: { qr_code: "pix-data", qr_code_base64: "encoded-qr" } },
+      }),
+    );
     const adapter = new MercadoPagoPaymentAdapter("test-merchant-key", transport);
     const input = { txid, customer, amountCents: 1535, dueDate: "2027-02-01", expiresAt, shortExpiry: false, pixKey: null, merchantName: "Clube" };
     await expect(adapter.createDynamicPixCharge(input)).resolves.toEqual({
@@ -27,9 +29,32 @@ describe("Mercado Pago adapter", () => {
       payment_method_id: "pix", transaction_amount: 15.35, external_reference: txid,
       date_of_expiration: expiresAt.toISOString(), payer: { email: customer.email, identification: { type: "CPF", number: customer.document } },
     });
-    await expect(adapter.createDynamicPixCharge({ ...input, shortExpiry: true }))
-      .rejects.toMatchObject({ reasonCode: "MERCADO_PAGO_DEPOSIT_EXPIRY_UNSUPPORTED" });
-    expect(transport).toHaveBeenCalledTimes(1);
+    const shortExpiresAt = new Date(Date.now() + 15 * 60_000);
+    await expect(
+      adapter.createDynamicPixCharge({
+        ...input,
+        customer: { ...customer, email: null, document: undefined },
+        expiresAt: shortExpiresAt,
+        shortExpiry: true,
+      }),
+    ).resolves.toEqual({
+      txid,
+      externalId: "123",
+      method: "PIX_DYNAMIC",
+      pixCopyPaste: "pix-data",
+      pixQrCodeBase64: "encoded-qr",
+      expiresAt: shortExpiresAt,
+    });
+    expect(transport).toHaveBeenCalledTimes(2);
+    const [, secondOptions] = transport.mock.calls[1]!;
+    const secondBody = JSON.parse(String(secondOptions?.body)) as {
+      date_of_expiration: string;
+      payer: { email: string };
+    };
+    expect(secondBody.payer.email).toBe("cliente@atendimento.local");
+    expect(Date.parse(secondBody.date_of_expiration)).toBeGreaterThanOrEqual(
+      Date.now() + 30 * 60_000,
+    );
   });
 
   it("creates a monthly preapproval with a tokenized card or recovers an existing checkout", async () => {

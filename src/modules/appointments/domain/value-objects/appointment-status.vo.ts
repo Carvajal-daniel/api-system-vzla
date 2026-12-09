@@ -14,7 +14,9 @@ export const APPOINTMENT_STATUSES = [
 
 export type AppointmentStatusValue = (typeof APPOINTMENT_STATUSES)[number];
 
-export type InitialAppointmentStatusValue = "PENDING" | "PENDING_PAYMENT" | "CONFIRMED";
+export const INITIAL_APPOINTMENT_STATUSES = ["PENDING", "PENDING_PAYMENT"] as const;
+
+export type InitialAppointmentStatusValue = (typeof INITIAL_APPOINTMENT_STATUSES)[number];
 
 // Matriz explícita de transições permitidas no ciclo de vida do agendamento.
 const ALLOWED_TRANSITIONS: Record<

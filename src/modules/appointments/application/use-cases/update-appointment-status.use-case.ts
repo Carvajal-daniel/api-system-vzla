@@ -1,4 +1,5 @@
 import {
+  AppointmentCompletionRequiresConfirmationError,
   AppointmentCompletionTooEarlyError,
   AppointmentNotFoundError,
   UnauthorizedSchedulingActionError,
@@ -62,6 +63,20 @@ export interface OnOwnerAppointmentCanceledHook {
   }): Promise<unknown>;
 }
 
+export interface OnAppointmentDepositConfirmedHook {
+  notifyDepositConfirmed(input: {
+    companyId: string;
+    appointmentId: string;
+    clientName: string;
+    clientPhone: string;
+    serviceName: string;
+    servicePriceCents: number;
+    collaboratorId: string;
+    startsAt: Date;
+    paidAt: Date;
+  }): Promise<unknown>;
+}
+
 export class UpdateAppointmentStatusUseCase {
   constructor(
     private readonly appointmentsRepository: AppointmentsRepository,
@@ -70,6 +85,7 @@ export class UpdateAppointmentStatusUseCase {
     private readonly completedSurveyHook?: OnAppointmentCompletedSurveyHook,
     private readonly depositPolicyHook?: OnAppointmentDepositPolicyHook,
     private readonly ownerCancellationAlertHook?: OnOwnerAppointmentCanceledHook,
+    private readonly depositConfirmedHook?: OnAppointmentDepositConfirmedHook,
   ) {}
 
   async execute(
@@ -99,6 +115,13 @@ export class UpdateAppointmentStatusUseCase {
     const now = input.now ?? new Date();
     const ai = actorSource === "WHATSAPP_AI";
     if (ai) AppointmentPolicyService.assertAiCanChange(startsAt, now);
+    // Regra de negócio: o serviço só pode ser concluído após confirmação do agendamento/presença (CONFIRMED).
+    if (
+      input.status === "COMPLETED" &&
+      (status === "PENDING" || status === "PENDING_PAYMENT")
+    ) {
+      throw new AppointmentCompletionRequiresConfirmationError();
+    }
     // Regra operacional: concluir atendimento é permitido somente após o término do serviço (now >= endsAt).
     if (input.status === "COMPLETED" && appointment.endsAt > now) {
       throw new AppointmentCompletionTooEarlyError();
@@ -106,6 +129,26 @@ export class UpdateAppointmentStatusUseCase {
 
     appointment.transitionStatus(input.status, input.cancellationReason ?? null);
     await this.appointmentsRepository.save(appointment, { startsAt, status, collaboratorId }, ai ? now : undefined);
+
+    // Quando o pagamento do sinal Pix é confirmado manualmente (Aguardando Pix -> Confirmado),
+    // enfileira confirmação automática e idempotente no WhatsApp do cliente.
+    if (status === "PENDING_PAYMENT" && input.status === "CONFIRMED" && this.depositConfirmedHook) {
+      try {
+        await this.depositConfirmedHook.notifyDepositConfirmed({
+          companyId: actor.companyId,
+          appointmentId: appointment.id,
+          clientName: appointment.clientName,
+          clientPhone: appointment.clientPhone,
+          serviceName: appointment.serviceNameSnapshot,
+          servicePriceCents: appointment.servicePriceInCentsSnapshot,
+          collaboratorId: appointment.collaboratorId,
+          startsAt: appointment.startsAt,
+          paidAt: now,
+        });
+      } catch {
+        // Isola falhas de notificação para nunca reverter a confirmação já persistida.
+      }
+    }
 
     // Gatilho automático da Fila de Espera Inteligente ao liberar um horário futuro por cancelamento.
     if (input.status === "CANCELED" && startsAt > now) {

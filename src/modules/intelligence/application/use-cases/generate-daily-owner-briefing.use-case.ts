@@ -21,7 +21,7 @@ export function formatDailyOwnerBriefingMessage(
       : "• Horários vagos críticos (48h): nenhum alerta crítico";
 
   return [
-    `Bom dia! ☀️ Resumo diário — *${snapshot.companyName}* (${snapshot.referenceDate})`,
+    `Bom dia! ☀️ Resumo da Manhã — *${snapshot.companyName}* (${snapshot.referenceDate})`,
     "",
     `• Agendamentos hoje: *${snapshot.confirmedAppointmentsToday} confirmados* e *${snapshot.pendingAppointmentsToday} pendentes*`,
     `• Faturamento previsto do dia: *${formatBrl(snapshot.projectedRevenueTodayCents)}*`,

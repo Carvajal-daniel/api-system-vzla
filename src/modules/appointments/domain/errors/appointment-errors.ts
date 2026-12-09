@@ -56,6 +56,16 @@ export class AppointmentCompletionTooEarlyError extends DomainError {
   }
 }
 
+export class AppointmentCompletionRequiresConfirmationError extends DomainError {
+  constructor() {
+    super(
+      "O serviço só pode ser concluído após a confirmação do agendamento/presença do cliente.",
+      "VALIDATION",
+      "APPOINTMENT_CONFIRMATION_REQUIRED",
+    );
+  }
+}
+
 export class AppointmentStartedLockedError extends DomainError {
   constructor(
     message = "Não é possível alterar um atendimento que já iniciou. Apenas o administrador (OWNER) pode realizar override com motivo obrigatório.",
@@ -192,10 +202,8 @@ export class AppointmentRevertNotAllowedError extends DomainError {
 }
 
 export class InvalidOwnerAuthorizationError extends DomainError {
-  constructor(
-    message = "INVALID_OWNER_PASSWORD",
-  ) {
-    super(message, "UNAUTHORIZED");
+  constructor() {
+    super("INVALID_OWNER_PASSWORD", "FORBIDDEN", "INVALID_OWNER_PASSWORD");
   }
 }
 

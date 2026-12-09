@@ -546,6 +546,7 @@ export async function companySettingsRoutes(app: FastifyInstance) {
           properties: { hasPin: { type: "boolean" } },
         },
         401: { type: "object", properties: { message: { type: "string" } } },
+        403: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } },
         404: { type: "object", properties: { message: { type: "string" } } },
       },
     },
@@ -569,7 +570,7 @@ export async function companySettingsRoutes(app: FastifyInstance) {
 
     const passwordMatches = await bcrypt.compare(currentPassword, company.password);
     if (!passwordMatches) {
-      return reply.code(401).send({ message: "INVALID_CURRENT_PASSWORD" });
+      return reply.code(403).send({ code: "INVALID_CURRENT_PASSWORD", message: "INVALID_CURRENT_PASSWORD" });
     }
 
     const ownerPinHash = await bcrypt.hash(pin, 10);

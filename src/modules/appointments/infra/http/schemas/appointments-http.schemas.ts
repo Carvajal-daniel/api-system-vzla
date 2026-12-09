@@ -79,7 +79,7 @@ export const createPublicAppointmentBodySchema = z.object({
   clientData: clientDataSchema.optional(),
 });
 
-// Payload interno do OWNER permite escolher initialStatus (CONFIRMED por padrão), mas nunca endsAt.
+// Payload interno do OWNER nasce sempre como PENDING; enviar CONFIRMED na criação é proibido.
 export const createOwnerAppointmentBodySchema = z.object({
   serviceId: z.string().uuid("Invalid serviceId."),
   additionalServiceIds: z.array(z.string().uuid("Invalid additionalServiceId.")).max(10).optional(),
@@ -90,8 +90,20 @@ export const createOwnerAppointmentBodySchema = z.object({
   notes: z.string().trim().max(1000).optional(),
   dependentName: z.string().trim().min(2).max(120).optional(),
   isGuest: z.boolean().optional(),
+  isFitIn: z.boolean().optional(),
   payFullPrice: z.boolean().optional(),
-  initialStatus: z.enum(["PENDING", "CONFIRMED"]).optional(),
+  initialStatus: z
+    .enum(["PENDING"], {
+      message:
+        "Não é permitido criar um agendamento já como confirmado; a confirmação depende do cliente.",
+    })
+    .optional(),
+  status: z
+    .undefined({
+      message:
+        "Não é permitido criar um agendamento já como confirmado; a confirmação depende do cliente.",
+    })
+    .optional(),
 });
 
 export const listAppointmentsQuerySchema = z.object({
@@ -262,6 +274,7 @@ export const staffAppointmentOpenApiSchema = {
     notes: { type: "string", nullable: true },
     awaitingClosure: { type: "boolean" },
     isGuest: { type: "boolean" },
+    isFitIn: { type: "boolean" },
     usesClubBenefit: { type: "boolean" },
   },
 } as const;

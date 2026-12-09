@@ -110,12 +110,12 @@ describe("Schedule Blocks Use Cases", () => {
       clientName: "Maria Souza",
       clientPhone: "+5511988887777",
       startsAt: new Date("2026-11-25T14:15:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Corte",
       servicePriceInCentsSnapshot: 4000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 40,
     });
+    confirmedAppt.transitionStatus("CONFIRMED");
 
     const canceledAppt = Appointment.create({
       companyId: "company-a",
@@ -139,12 +139,12 @@ describe("Schedule Blocks Use Cases", () => {
       clientName: "Luis NoShow",
       clientPhone: "+584121234567",
       startsAt: new Date("2026-11-25T14:30:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Corte",
       servicePriceInCentsSnapshot: 4000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 40,
     });
+    noShowAppt.transitionStatus("CONFIRMED");
     noShowAppt.transitionStatus("NO_SHOW");
 
     appointmentsRepo.items.push(
@@ -180,12 +180,12 @@ describe("Schedule Blocks Use Cases", () => {
       clientName: "Cliente Próprio",
       clientPhone: "+584141234567",
       startsAt: new Date("2026-11-25T15:00:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Barba",
       servicePriceInCentsSnapshot: 2000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 35,
     });
+    ownActive.transitionStatus("CONFIRMED");
     const otherCollabActive = Appointment.create({
       companyId: "company-a",
       collaboratorId: "collab-a2",
@@ -193,12 +193,12 @@ describe("Schedule Blocks Use Cases", () => {
       clientName: "Cliente Outro",
       clientPhone: "+5511999997777",
       startsAt: new Date("2026-11-25T15:00:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Barba",
       servicePriceInCentsSnapshot: 2000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 35,
     });
+    otherCollabActive.transitionStatus("CONFIRMED");
     appointmentsRepo.items.push(ownActive, otherCollabActive);
 
     const created = await createBlock.execute({

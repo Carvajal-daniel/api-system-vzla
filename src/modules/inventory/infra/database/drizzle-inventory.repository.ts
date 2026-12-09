@@ -148,7 +148,7 @@ export class DrizzleInventoryRepository implements InventoryRepository {
       const [existing] = await tx.select().from(movement).where(and(eq(movement.companyId, companyId), eq(movement.requestKey, input.requestKey)));
       if (existing) {
         if (existing.fingerprint !== fingerprint) throw conflict("FINANCE_IDEMPOTENCY_CONFLICT");
-        return existing;
+        return { movement: existing, lowStock: false };
       }
       if (input.occurredOn > today) throw invalid("INVENTORY_INVALID_DATE");
       const itemScope = and(eq(item.companyId, companyId), eq(item.id, input.itemId));
@@ -203,7 +203,10 @@ export class DrizzleInventoryRepository implements InventoryRepository {
       if (financeReferenceType) await tx.update(movement).set({ financeReferenceType, financeReferenceId }).where(and(
         eq(movement.companyId, companyId), eq(movement.id, created!.id),
       ));
-      return { ...created!, financeReferenceType, financeReferenceId };
+      return {
+        movement: { ...created!, financeReferenceType, financeReferenceId },
+        lowStock: (sale || movementType === "INTERNAL_CONSUMPTION") && currentStock <= product.minStock,
+      };
     });
   }
 

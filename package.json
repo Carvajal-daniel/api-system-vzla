@@ -10,6 +10,7 @@
     "lint": "eslint src drizzle.config.ts vitest.config.ts",
     "seed:demo": "tsx src/shared/database/seeds/demo-seed.ts",
     "seed:correo": "tsx src/shared/database/seeds/seed-correo-demo.ts",
+    "seed:agenda": "tsx src/shared/database/seeds/seed-agenda-statuses.ts",
     "backfill:clients": "tsx src/shared/database/scripts/backfill-clients-from-appointments.ts"
   },
   "keywords": [],

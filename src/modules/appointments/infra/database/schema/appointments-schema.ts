@@ -35,6 +35,8 @@ export const AppointmentTable = pgTable(
       .references(() => ServiceTable.id, { onDelete: "restrict" }),
     clientName: text("client_name").notNull(),
     isGuest: boolean("is_guest").default(false).notNull(),
+    // Indica agendamento administrativo em modo encaixe (ignora bloqueios e conflitos de horário).
+    isFitIn: boolean("is_fit_in").default(false).notNull(),
     clubFullPriceInCents: integer("club_full_price_in_cents"),
     usesClubBenefit: boolean("uses_club_benefit").default(false).notNull(),
     clientPhone: text("client_phone").notNull(),

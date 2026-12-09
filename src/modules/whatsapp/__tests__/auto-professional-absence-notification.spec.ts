@@ -145,12 +145,12 @@ describe("Auto Professional Absence & Deactivation WhatsApp Notification (PRO en
         clientName: `Cliente ${index}`,
         clientPhone: "+5511999991111",
         startsAt: new Date("2026-12-10T14:00:00.000Z"),
-        initialStatus: "CONFIRMED",
         serviceNameSnapshot: "Corte Degradê",
         servicePriceInCentsSnapshot: 5000,
         serviceDurationMinutesSnapshot: 45,
         commissionPercentageSnapshot: 45,
       });
+      appt.transitionStatus("CONFIRMED");
       await appointmentsRepo.createWithLock(appt);
 
       const useCase = new CreateScheduleBlockUseCase(
@@ -226,12 +226,12 @@ describe("Auto Professional Absence & Deactivation WhatsApp Notification (PRO en
       clientName: "Lucas Mendes",
       clientPhone: "+5511988882222",
       startsAt: futureDate,
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Barba Completa",
       servicePriceInCentsSnapshot: 4000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 40,
     });
+    futureAppt.transitionStatus("CONFIRMED");
     await appointmentsRepo.createWithLock(futureAppt);
 
     const collaboratorsRepo = {

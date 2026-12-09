@@ -176,7 +176,7 @@ describe("Appointment Entity", () => {
 
     expect(appointment.clientName).toBe("João Silva");
     expect(appointment.clientPhone).toBe("+5511999998888");
-    expect(appointment.status).toBe("CONFIRMED");
+    expect(appointment.status).toBe("PENDING");
     expect(appointment.endsAt.toISOString()).toBe("2026-11-25T15:45:00.000Z");
     expect(appointment.servicePriceInCentsSnapshot).toBe(4500);
     expect(appointment.commissionPercentageSnapshot).toBe(40);
@@ -190,13 +190,13 @@ describe("Appointment Entity", () => {
       clientName: "María Pérez",
       clientPhone: "+58 414-123-4567",
       startsAt: new Date("2026-11-25T15:00:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Barba",
       servicePriceInCentsSnapshot: 2500,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 35,
     });
 
+    appointment.transitionStatus("CONFIRMED");
     appointment.transitionStatus("COMPLETED");
 
     expect(() =>

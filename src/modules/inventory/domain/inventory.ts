@@ -10,6 +10,7 @@ export type MovementType = (typeof movementTypes)[number];
 
 export interface ItemFields {
   name: string;
+  description?: string | null | undefined;
   sku: string | null;
   category: InventoryCategory;
   unit: InventoryUnit;

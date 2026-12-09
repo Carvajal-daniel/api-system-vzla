@@ -9,6 +9,7 @@ export const InventoryItemTable = pgTable("inventory_items", {
   id: uuid("id").primaryKey().defaultRandom(),
   companyId: uuid("company_id").notNull().references(() => CompanyTable.id),
   name: text("name").notNull(),
+  description: text("description"),
   sku: text("sku"),
   category: varchar("category", { length: 20, enum: inventoryCategories }).notNull(),
   unit: varchar("unit", { length: 8, enum: inventoryUnits }).notNull(),

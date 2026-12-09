@@ -346,12 +346,12 @@ describe("Phase 3 — Operação Inteligente de Balcão e Retenção Ativa", () 
       clientName: "Cliente Que Cancelou",
       clientPhone: "+5511966660000",
       startsAt: new Date("2026-11-28T17:00:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Corte",
       servicePriceInCentsSnapshot: 5000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 50,
     });
+    appt.transitionStatus("CONFIRMED");
     await appointmentsRepo.createWithLock(appt);
 
     const cancelNow = new Date("2026-11-28T12:00:00.000Z");

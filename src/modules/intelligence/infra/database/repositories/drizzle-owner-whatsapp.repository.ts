@@ -191,6 +191,8 @@ export class DrizzleOwnerWhatsAppRepository implements OwnerWhatsAppRepository {
     if (input.nightlySummaryEnabled !== undefined) {
       patch.nightlySummaryEnabled = input.nightlySummaryEnabled;
     }
+    if (input.dailyBriefingTime !== undefined) patch.dailyBriefingTime = input.dailyBriefingTime;
+    if (input.nightlySummaryTime !== undefined) patch.nightlySummaryTime = input.nightlySummaryTime;
     if (input.realtimeAlertsEnabled !== undefined) {
       patch.realtimeAlertsEnabled = input.realtimeAlertsEnabled;
     }

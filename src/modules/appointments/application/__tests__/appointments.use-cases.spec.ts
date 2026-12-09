@@ -151,7 +151,7 @@ describe("Appointments & Availability Use Cases", () => {
     expect(reassigned.servicePriceInCentsSnapshot).toBe(created.servicePriceInCentsSnapshot);
   });
 
-  it("creates public appointment as CONFIRMED by default with derived endsAt and immutable snapshots", async () => {
+  it("creates public appointment as PENDING by default with derived endsAt and immutable snapshots", async () => {
     const startsAt = localDateTimeToUtc(2026, 11, 25, 9, 0, tzBrazil);
 
     const created = await createAppointment.executePublic({
@@ -164,7 +164,7 @@ describe("Appointments & Availability Use Cases", () => {
       now,
     });
 
-    expect(created.status).toBe("CONFIRMED");
+    expect(created.status).toBe("PENDING");
     expect(created.clientPhone).toBe("+5511987654321");
     expect(created.endsAt).toBe(
       localDateTimeToUtc(2026, 11, 25, 9, 30, tzBrazil).toISOString(),
@@ -191,7 +191,7 @@ describe("Appointments & Availability Use Cases", () => {
     expect(listed[0]?.commissionPercentageSnapshot).toBe(40);
   });
 
-  it("allows OWNER to create appointment directly as CONFIRMED and blocks COLLABORATOR from creating appointments", async () => {
+  it("creates OWNER appointment as PENDING by default, rejects CONFIRMED on creation, and blocks COLLABORATOR", async () => {
     const startsAt = localDateTimeToUtc(2026, 11, 25, 9, 30, tzBrazil);
 
     const ownerCreated = await createAppointment.executeInternal({
@@ -201,12 +201,24 @@ describe("Appointments & Availability Use Cases", () => {
       startsAt,
       clientName: "Cliente VIP",
       clientPhone: "+58 414-123-4567",
-      initialStatus: "CONFIRMED",
       now,
     });
 
-    expect(ownerCreated.status).toBe("CONFIRMED");
+    expect(ownerCreated.status).toBe("PENDING");
     expect(ownerCreated.clientPhone).toBe("+584141234567");
+
+    await expect(
+      createAppointment.executeInternal({
+        actor: ownerA,
+        serviceId: "service-cut",
+        collaboratorId: "collab-a1",
+        startsAt: localDateTimeToUtc(2026, 11, 25, 10, 30, tzBrazil),
+        clientName: "Tentativa Confirmado",
+        clientPhone: "+5511999991111",
+        initialStatus: "CONFIRMED" as unknown as "PENDING",
+        now,
+      }),
+    ).rejects.toThrow("Não é permitido criar um agendamento já como confirmado; a confirmação depende do cliente.");
 
     await expect(
       createAppointment.executeInternal({
@@ -430,8 +442,15 @@ describe("Appointments & Availability Use Cases", () => {
       }),
     ).rejects.toThrow(UnauthorizedSchedulingActionError);
 
-    // Agendamento nasce CONFIRMED por padrão; valida transição para COMPLETED e bloqueio antes do início
-    expect(rescheduled.status).toBe("CONFIRMED");
+    // Agendamento nasce PENDING por padrão; confirma explicitamente antes de validar COMPLETED
+    expect(rescheduled.status).toBe("PENDING");
+    const confirmed = await updateStatus.execute({
+      actor: ownerA,
+      appointmentId: created.id,
+      status: "CONFIRMED",
+      now,
+    });
+    expect(confirmed.status).toBe("CONFIRMED");
 
     await expect(updateStatus.execute({
       actor: collabA1,
@@ -542,5 +561,184 @@ describe("Appointments & Availability Use Cases", () => {
     expect(canceledWithDeposit.depositResolution?.outcome).toBe("REFUNDED");
     expect(canceledWithDeposit.depositResolution?.amountCents).toBe(1500);
     expect(canceledWithDeposit.depositResolution?.refundedOnGateway).toBe(true);
+  });
+
+  it("permite encaixe administrativo (isFitIn) em horário bloqueado, ocupado e fora do expediente, e retorna isFitIn na listagem", async () => {
+    const blockedStart = localDateTimeToUtc(2026, 11, 25, 9, 0, tzBrazil);
+    const blockedEnd = localDateTimeToUtc(2026, 11, 25, 10, 0, tzBrazil);
+    await blocksRepo.create(
+      ScheduleBlock.create({
+        companyId: "company-a",
+        collaboratorId: "collab-a1",
+        startsAt: blockedStart,
+        endsAt: blockedEnd,
+        reason: "Folga parcial",
+      }),
+    );
+
+    // Agendamento normal no horário bloqueado deve falhar
+    await expect(
+      createAppointment.executeInternal({
+        actor: ownerA,
+        serviceId: "service-cut",
+        collaboratorId: "collab-a1",
+        startsAt: blockedStart,
+        clientName: "Cliente Bloqueado",
+        clientPhone: "+5511988880001",
+        now,
+      }),
+    ).rejects.toThrow(AppointmentBlockedError);
+
+    // Encaixe administrativo no horário bloqueado deve passar e persistir isFitIn: true
+    const fitInOnBlock = await createAppointment.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt: blockedStart,
+      clientName: "Cliente Encaixe Bloqueio",
+      clientPhone: "+5511988880002",
+      isFitIn: true,
+      now,
+    });
+    expect(fitInOnBlock.isFitIn).toBe(true);
+    expect(fitInOnBlock.status).toBe("PENDING");
+
+    // Ocupa um horário normal (10:00)
+    const occupiedStart = localDateTimeToUtc(2026, 11, 25, 10, 0, tzBrazil);
+    const normalBooking = await createAppointment.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt: occupiedStart,
+      clientName: "Cliente Normal",
+      clientPhone: "+5511988880003",
+      now,
+    });
+    expect(normalBooking.isFitIn).toBe(false);
+
+    // Outro agendamento normal no mesmo horário deve dar conflito
+    await expect(
+      createAppointment.executeInternal({
+        actor: ownerA,
+        serviceId: "service-cut",
+        collaboratorId: "collab-a1",
+        startsAt: occupiedStart,
+        clientName: "Cliente Conflito",
+        clientPhone: "+5511988880004",
+        now,
+      }),
+    ).rejects.toThrow(AppointmentTimeConflictError);
+
+    // Encaixe no mesmo horário ocupado deve passar
+    const fitInOnOccupied = await createAppointment.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt: occupiedStart,
+      clientName: "Cliente Encaixe Ocupado",
+      clientPhone: "+5511988880005",
+      isFitIn: true,
+      now,
+    });
+    expect(fitInOnOccupied.isFitIn).toBe(true);
+    expect(fitInOnOccupied.status).toBe("PENDING");
+
+    // Encaixe fora do expediente (13:15 — fora do expediente 09:00-12:00 e fora da grade de 30 min)
+    const offHoursStart = localDateTimeToUtc(2026, 11, 25, 13, 15, tzBrazil);
+    const fitInOffHours = await createAppointment.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt: offHoursStart,
+      clientName: "Cliente Encaixe Fora Grade",
+      clientPhone: "+5511988880006",
+      isFitIn: true,
+      now,
+    });
+    expect(fitInOffHours.isFitIn).toBe(true);
+    expect(fitInOffHours.status).toBe("PENDING");
+
+    // Encaixe em horário passado (> 2 min antes de now) deve ser bloqueado com mensagem clara
+    const pastStart = localDateTimeToUtc(2026, 11, 25, 7, 50, tzBrazil);
+    await expect(
+      createAppointment.executeInternal({
+        actor: ownerA,
+        serviceId: "service-cut",
+        collaboratorId: "collab-a1",
+        startsAt: pastStart,
+        clientName: "Cliente Passado",
+        clientPhone: "+5511988880008",
+        isFitIn: true,
+        now,
+      }),
+    ).rejects.toThrow("Não é possível agendar um encaixe em um horário que já passou.");
+
+    // Colaborador continua proibido de criar encaixe
+    await expect(
+      createAppointment.executeInternal({
+        actor: collabA1,
+        serviceId: "service-cut",
+        collaboratorId: "collab-a1",
+        startsAt: occupiedStart,
+        clientName: "Cliente Proibido",
+        clientPhone: "+5511988880007",
+        isFitIn: true,
+        now,
+      }),
+    ).rejects.toThrow(UnauthorizedSchedulingActionError);
+
+    // Listagem da Agenda retorna o campo isFitIn corretamente
+    const listed = await listAppointments.execute({ actor: ownerA });
+    const byId = new Map(listed.map((row) => [row.id, row]));
+    expect(byId.get(normalBooking.id)?.isFitIn).toBe(false);
+    expect(byId.get(fitInOnBlock.id)?.isFitIn).toBe(true);
+    expect(byId.get(fitInOnOccupied.id)?.isFitIn).toBe(true);
+    expect(byId.get(fitInOffHours.id)?.isFitIn).toBe(true);
+  });
+
+  it("impede concluir (COMPLETED) um agendamento que ainda não foi confirmado (PENDING / PENDING_PAYMENT) e permite após confirmar", async () => {
+    const start = localDateTimeToUtc(2026, 11, 25, 9, 0, tzBrazil);
+    const afterEnd = localDateTimeToUtc(2026, 11, 25, 9, 45, tzBrazil);
+
+    const pendingAppointment = await createAppointment.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt: start,
+      clientName: "Cliente Pendente",
+      clientPhone: "+5511977770001",
+      initialStatus: "PENDING",
+      now,
+    });
+    expect(pendingAppointment.status).toBe("PENDING");
+
+    // Mesmo após o término do horário, concluir sem confirmar antes deve falhar com mensagem clara
+    await expect(
+      updateStatus.execute({
+        actor: ownerA,
+        appointmentId: pendingAppointment.id,
+        status: "COMPLETED",
+        now: afterEnd,
+      }),
+    ).rejects.toThrow(
+      "O serviço só pode ser concluído após a confirmação do agendamento/presença do cliente.",
+    );
+
+    // Após confirmar (CONFIRMED), concluir o atendimento passa normalmente
+    const confirmed = await updateStatus.execute({
+      actor: ownerA,
+      appointmentId: pendingAppointment.id,
+      status: "CONFIRMED",
+      now,
+    });
+    expect(confirmed.status).toBe("CONFIRMED");
+
+    const completed = await updateStatus.execute({
+      actor: ownerA,
+      appointmentId: pendingAppointment.id,
+      status: "COMPLETED",
+      now: afterEnd,
+    });
+    expect(completed.status).toBe("COMPLETED");
   });
 });

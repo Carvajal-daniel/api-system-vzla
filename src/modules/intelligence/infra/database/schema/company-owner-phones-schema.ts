@@ -32,6 +32,8 @@ export const CompanyOwnerPhoneTable = pgTable(
     nightlySummaryEnabled: boolean("nightly_summary_enabled")
       .default(true)
       .notNull(),
+    dailyBriefingTime: text("daily_briefing_time").default("08:00").notNull(),
+    nightlySummaryTime: text("nightly_summary_time").default("20:30").notNull(),
     realtimeAlertsEnabled: boolean("realtime_alerts_enabled")
       .default(true)
       .notNull(),

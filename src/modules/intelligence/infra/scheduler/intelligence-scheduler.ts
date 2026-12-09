@@ -140,8 +140,9 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
     hybridGateway,
     planQuotaGuard,
   );
+  const ownerRepository = new DrizzleOwnerWhatsAppRepository();
   const proactiveOwnerAlertsUseCase = new ProactiveOwnerAlertsUseCase(
-    new DrizzleOwnerWhatsAppRepository(),
+    ownerRepository,
     managerTools,
     hybridGateway,
     aiAdapter,
@@ -196,8 +197,7 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
         });
       }
 
-      // 08:00 no fuso da empresa: Motor Proativo de Insights + Briefing Matinal do Dono.
-      const morningKey = `${company.id}:morning_insights_and_briefing`;
+      const morningKey = `${company.id}:morning_insights`;
       if (
         local.hour === 8 &&
         local.minute >= 0 &&
@@ -206,13 +206,6 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
         lastRunDateByJob.set(morningKey, local.dateString);
         void runWithLock(morningKey, async () => {
           await proactiveIntelligenceUseCase.refreshForTenant(company.id);
-          const ownerResult =
-            await proactiveOwnerAlertsUseCase.sendMorningBriefingForCompany(
-              company.id,
-            );
-          if (ownerResult.sentCount === 0) {
-            await dailyBriefingUseCase.executeForTenant(company.id);
-          }
         });
       }
 
@@ -229,20 +222,42 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
         });
       }
 
-      // 20:30 no fuso da empresa: Fechamento Noturno consolidado no WhatsApp do Dono.
-      const nightlyKey = `${company.id}:nightly_owner_summary`;
-      if (
-        (local.hour > 20 || (local.hour === 20 && local.minute >= 30)) &&
-        local.hour < 23 &&
-        lastRunDateByJob.get(nightlyKey) !== local.dateString
-      ) {
-        lastRunDateByJob.set(nightlyKey, local.dateString);
-        void runWithLock(nightlyKey, async () => {
-          await proactiveOwnerAlertsUseCase.sendNightlySummaryForCompany(
-            company.id,
-          );
-        });
-      }
+      const localTime = `${String(local.hour).padStart(2, "0")}:${String(local.minute).padStart(2, "0")}`;
+      void runWithLock(`${company.id}:owner_summaries`, async () => {
+        const owners = await ownerRepository.findVerifiedByCompany(company.id);
+        if (owners.length === 0 && local.hour === 8) {
+          const legacyKey = `${company.id}:legacy_morning_summary`;
+          if (lastRunDateByJob.get(legacyKey) !== local.dateString) {
+            lastRunDateByJob.set(legacyKey, local.dateString);
+            await dailyBriefingUseCase.executeForTenant(company.id, now);
+          }
+          return;
+        }
+
+        const reports = [
+          {
+            name: "morning",
+            isDue: (owner: (typeof owners)[number]) => owner.dailyBriefingEnabled && owner.dailyBriefingTime === localTime,
+            send: (ids: string[]) => proactiveOwnerAlertsUseCase.sendMorningBriefingForCompany(company.id, now, ids),
+          },
+          {
+            name: "nightly",
+            isDue: (owner: (typeof owners)[number]) => owner.nightlySummaryEnabled && owner.nightlySummaryTime === localTime,
+            send: (ids: string[]) => proactiveOwnerAlertsUseCase.sendNightlySummaryForCompany(company.id, now, ids),
+          },
+        ];
+        await Promise.all(reports.map(async (report) => {
+          const due = owners.filter((owner) => {
+            const key = `${owner.id}:${report.name}`;
+            return report.isDue(owner) && lastRunDateByJob.get(key) !== local.dateString;
+          });
+          if (due.length === 0) return;
+          await runWithLock(`${company.id}:${report.name}_summary`, async () => {
+            await report.send(due.map((owner) => owner.id));
+            for (const owner of due) lastRunDateByJob.set(`${owner.id}:${report.name}`, local.dateString);
+          });
+        }));
+      });
     }
   };
 
@@ -256,12 +271,12 @@ export function registerIntelligenceScheduler(app: FastifyInstance): void {
     interval15m.unref();
 
     intervalDailyTick = setInterval(() => {
-      void checkDailyJobs();
+      void runWithLock("daily_jobs_tick", checkDailyJobs);
     }, ONE_MINUTE_MS);
     intervalDailyTick.unref();
 
     app.log.info(
-      "[Scheduler] Agendador interno de Inteligência e WhatsApp ativo (America/Sao_Paulo: 08:00 insights+briefing, 10:00 retenção, 15m lembretes+NPS).",
+      "[Scheduler] Agendador de Inteligência e WhatsApp ativo no fuso de cada empresa.",
     );
   });
 

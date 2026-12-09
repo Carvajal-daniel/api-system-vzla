@@ -1,7 +1,9 @@
 import { Appointment } from "../../domain/entities/appointment.entity.js";
 import {
+  AppointmentInPastError,
   ClientBlockedForBookingError,
   CollaboratorNotEnabledForServiceError,
+  InvalidAppointmentStatusError,
   InvalidBookingClientDataError,
   InvalidLocalDateError,
   SchedulingCompanyNotFoundError,
@@ -36,6 +38,11 @@ export class CreateAppointmentUseCase {
   async executePublic(
     input: CreatePublicAppointmentInputDTO,
   ): Promise<AppointmentOutputDTO> {
+    if ((input.initialStatus as string | undefined) === "CONFIRMED") {
+      throw new InvalidAppointmentStatusError(
+        "Não é permitido criar um agendamento já como confirmado; a confirmação depende do cliente.",
+      );
+    }
     return this.createValidatedAppointment({
       companyId: input.companyId,
       serviceId: input.serviceId,
@@ -44,7 +51,7 @@ export class CreateAppointmentUseCase {
       clientName: input.clientName,
       clientPhone: input.clientPhone,
       dependentName: input.dependentName,
-      initialStatus: input.initialStatus ?? "CONFIRMED",
+      initialStatus: input.initialStatus ?? "PENDING",
       publicBooking: true,
       payFullPrice: input.payFullPrice ?? true,
       publicDetails: input.publicDetails,
@@ -63,6 +70,12 @@ export class CreateAppointmentUseCase {
       );
     }
 
+    if ((input.initialStatus as string | undefined) === "CONFIRMED") {
+      throw new InvalidAppointmentStatusError(
+        "Não é permitido criar um agendamento já como confirmado; a confirmação depende do cliente.",
+      );
+    }
+
     return this.createValidatedAppointment({
       companyId: input.actor.companyId,
       serviceId: input.serviceId,
@@ -74,10 +87,12 @@ export class CreateAppointmentUseCase {
       notes: input.notes,
       dependentName: input.dependentName,
       isGuest: input.isGuest,
+      // Encaixe administrativo é exclusivo de usuário autenticado do estabelecimento (OWNER), nunca público.
+      isFitIn: input.actor.role === "OWNER" ? Boolean(input.isFitIn) : false,
       payFullPrice: input.payFullPrice,
       confirmReplace: input.confirmReplace,
       ai: input.actorSource === "WHATSAPP_AI",
-      initialStatus: input.initialStatus ?? "CONFIRMED",
+      initialStatus: input.initialStatus ?? "PENDING",
       holdExpiresAt: input.holdExpiresAt,
       replacesAppointmentId: input.replacesAppointmentId,
       depositPaidCents: input.depositPaidCents,
@@ -102,6 +117,7 @@ export class CreateAppointmentUseCase {
     publicBooking?: boolean;
     ai?: boolean;
     isGuest?: boolean | undefined;
+    isFitIn?: boolean | undefined;
     payFullPrice?: boolean | undefined;
     confirmReplace?: boolean | undefined;
     publicDetails?: PublicBookingDetails | undefined;
@@ -190,31 +206,42 @@ export class CreateAppointmentUseCase {
       throw new InvalidLocalDateError("O horário está fora do período disponível para agendamento.");
     }
 
-    const [workSchedule, blocks] = await Promise.all([
-      this.lookupRepository.findWorkScheduleForDay(
-        params.companyId,
-        params.collaboratorId,
-        localStart.dayOfWeek,
-      ),
-      this.scheduleBlocksRepository.findOverlappingForCollaborator(
-        params.companyId,
-        params.collaboratorId,
-        params.startsAt,
-        derivedEndsAt,
-      ),
-    ]);
+    // Em modo Encaixe administrativo, ignora expediente, intervalo de grade, descanso e bloqueios de agenda,
+    // mas nunca permite criar agendamento em horário passado (tolerância máxima de 2 min de relógio).
+    if (params.isFitIn) {
+      const FIT_IN_PAST_TOLERANCE_MS = 2 * 60_000;
+      if (params.startsAt.getTime() < params.now.getTime() - FIT_IN_PAST_TOLERANCE_MS) {
+        throw new AppointmentInPastError(
+          "Não é possível agendar um encaixe em um horário que já passou.",
+        );
+      }
+    } else {
+      const [workSchedule, blocks] = await Promise.all([
+        this.lookupRepository.findWorkScheduleForDay(
+          params.companyId,
+          params.collaboratorId,
+          localStart.dayOfWeek,
+        ),
+        this.scheduleBlocksRepository.findOverlappingForCollaborator(
+          params.companyId,
+          params.collaboratorId,
+          params.startsAt,
+          derivedEndsAt,
+        ),
+      ]);
 
-    // Validação integral no domínio (futuro, expediente, descanso e bloqueios) sem assumir consulta prévia a /availability.
-    AvailabilityCalculator.validateSlotAvailability({
-      startsAt: params.startsAt,
-      serviceDurationMinutes: totalDurationMinutes,
-      timezone: company.timezone,
-      now: new Date(params.now.getTime() + (params.publicBooking ? company.leadTime ?? 0 : 0) * 60_000),
-      step: companySlotStep(company, params.publicBooking),
-      workSchedule,
-      companyOperatingHours: getCompanyHours(company, localStart.dayOfWeek),
-      blocks: blocks.map((b) => b.toTimeRange()),
-    });
+      // Validação integral no domínio (futuro, expediente, descanso e bloqueios) sem assumir consulta prévia a /availability.
+      AvailabilityCalculator.validateSlotAvailability({
+        startsAt: params.startsAt,
+        serviceDurationMinutes: totalDurationMinutes,
+        timezone: company.timezone,
+        now: new Date(params.now.getTime() + (params.publicBooking ? company.leadTime ?? 0 : 0) * 60_000),
+        step: companySlotStep(company, params.publicBooking),
+        workSchedule,
+        companyOperatingHours: getCompanyHours(company, localStart.dayOfWeek),
+        blocks: blocks.map((b) => b.toTimeRange()),
+      });
+    }
 
     // Calcula os limites do dia local do agendamento para a regra anti-duplicidade.
     const localDayStart = localDateTimeToUtc(
@@ -254,6 +281,7 @@ export class CreateAppointmentUseCase {
       clientPhone: params.clientPhone,
       startsAt: params.startsAt,
       initialStatus: params.initialStatus,
+      isFitIn: Boolean(params.isFitIn),
       holdExpiresAt: params.holdExpiresAt,
       replacesAppointmentId: params.replacesAppointmentId,
       depositPaidCents: params.depositPaidCents,

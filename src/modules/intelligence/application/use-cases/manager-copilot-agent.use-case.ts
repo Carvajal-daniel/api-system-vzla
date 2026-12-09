@@ -81,11 +81,14 @@ const AFFIRMATIVE_PATTERNS =
   /^(?:sim|s|ok|okay|beleza|pode\s+mandar|pode\s+enviar|confirmo|confirma|aprovo|aprovar|manda|enviar|executa|executar|fechado|combinado|sí|si|adelante)[.!?\s]*$/i;
 const NEGATIVE_PATTERNS =
   /^(?:n[aã]o|nao|n|cancela|cancelar|abortar|aborta|esquece|deixa\s+pra\s+l[aá]|no)[.!?\s]*$/i;
+// Expressões explícitas do proprietário indicando que a compra ficou pendente/a pagar.
+const EXPLICIT_PENDING_PAYMENT_PATTERN =
+  /\b(?:pendente|pendiente|a\s+pagar|a\s+prazo|a\s+plazo|fiado|boleto|n[aã]o\s+paguei|ainda\s+n[aã]o\s+paguei|no\s+pagu[eé]|todav[ií]a\s+no\s+pagu[eé]|vou\s+pagar|voy\s+a\s+pagar|depois\s+pago|deixa\s+pendente|dejar(?:la)?\s+pendiente|em\s+aberto|faturado|vencimento|vencimiento)\b/i;
 
 const MANAGER_TOOL_DECLARATIONS = [
   {
     name: "registerStockPurchaseBatch",
-    description: "Prepara uma compra de fornecedor com entrada de vários itens no estoque e uma despesa consolidada. Só chame após saber itens e quantidades, valor total ou todos os custos unitários, e situação do pagamento (incluindo o meio se pago).",
+    description: "Prepara uma compra de fornecedor com entradas no estoque e uma despesa consolidada. Consulte getInventoryStatus antes. Só chame após saber: (1) itens e quantidades, (2) valor total ou custos unitários, (3) se já foi paga (e o meio) ou se o dono disse explicitamente que ficou pendente — PROIBIDO assumir PENDING por padrão, e (4) para cada produto novo fora do catálogo, se é revenda (com preço de venda) ou insumo interno.",
     parameters: {
       type: "OBJECT",
       required: ["items", "paymentStatus"],
@@ -96,15 +99,19 @@ const MANAGER_TOOL_DECLARATIONS = [
             type: "OBJECT",
             required: ["name", "quantity"],
             properties: {
-              name: { type: "STRING", description: "Nome do produto, sem quantidade ou expressão de embalagem." },
+              name: { type: "STRING", description: "Nome informado pelo dono, com os qualificadores e a medida do produto. Preserve o nome original ou o nome que o dono confirmar para resolver uma ambiguidade." },
+              itemId: { type: "STRING", description: "UUID de catalogItems quando a descrição ou a escolha do dono identificar um único produto. Omita para item novo." },
+              sku: { type: "STRING", description: "SKU somente se informado ou confirmado pelo dono." },
+              category: { type: "STRING", enum: ["RESALE_PRODUCT", "INTERNAL_SUPPLY"], description: "OBRIGATÓRIO para produto novo (sem itemId): RESALE_PRODUCT (revenda ao cliente) ou INTERNAL_SUPPLY (insumo/uso interno). Não adivinhe — se o dono não informou, pergunte antes." },
               quantity: { type: "INTEGER" },
               unit: { type: "STRING", enum: ["BOX"], description: "Use somente quando o usuário disser caixas (ou cajas). A quantidade e o preço se referem a caixas." },
-              unitCost: { type: "NUMBER", description: "Preço por unidade ou caixa, na moeda da empresa, só se informado." },
+              unitCost: { type: "NUMBER", description: "Custo pago ao fornecedor por unidade ou caixa, na moeda da empresa, só se informado." },
+              salePrice: { type: "NUMBER", description: "Preço de revenda ao cliente por unidade ou caixa, na moeda da empresa. Obrigatório para produto novo de revenda (RESALE_PRODUCT); para item existente, informe só se o dono pedir para definir ou atualizar." },
             },
           },
         },
         totalAmount: { type: "NUMBER", description: "Total declarado na moeda da empresa. Omita se não informado." },
-        paymentStatus: { type: "STRING", enum: ["PAID", "PENDING"] },
+        paymentStatus: { type: "STRING", enum: ["PAID", "PENDING", "UNKNOWN"], description: "Use PAID somente se o dono disse que já pagou, PENDING somente se o dono disse explicitamente que ficou pendente/a prazo/a pagar, ou UNKNOWN se o dono não informou (nunca assuma PENDING por padrão)." },
         paymentMethod: { type: "STRING", enum: ["PIX", "CREDIT_CARD", "DEBIT_CARD", "CARD", "CASH", "TRANSFER"] },
         dueDate: { type: "STRING", description: "Vencimento informado, no formato AAAA-MM-DD." },
         supplierName: { type: "STRING" },
@@ -189,7 +196,7 @@ const MANAGER_TOOL_DECLARATIONS = [
   {
     name: "getInventoryStatus",
     description:
-      "Lista produtos com estoque baixo ou zerado e o ranking de produtos mais vendidos nos últimos 30 dias.",
+      "Retorna o catálogo completo de produtos ativos (catalogItems com ID, nome, SKU e unidade), os produtos com estoque baixo ou zerado e os mais vendidos em 30 dias.",
     parameters: {
       type: "OBJECT",
       properties: {},
@@ -640,10 +647,24 @@ export class ManagerCopilotAgentUseCase {
     }
 
     const aiEnv = this.aiEnvProvider();
-    if (aiEnv.geminiApiKey && !await this.reserveDailyUsage(input.companyId, "COPILOT", now)) {
-      return localReply(language === "es"
-        ? "La empresa alcanzó el límite de consultas al asistente de hoy. Puedes volver a consultar mañana."
-        : "A empresa atingiu o limite de consultas ao Assistente de hoje. Você pode consultar novamente amanhã.");
+    if (aiEnv.geminiApiKey) {
+      let allowed = true;
+      try {
+        allowed = await this.reserveDailyUsage(input.companyId, "COPILOT", now);
+      } catch (error) {
+        const cause = error instanceof Error ? (error.cause ?? error) : error;
+        const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+        console.warn("[Copiloto] Falha ao registrar a cota diária. Atendimento mantido.", {
+          companyId: input.companyId,
+          channel: input.channel,
+          code,
+        });
+      }
+      if (!allowed) {
+        return localReply(language === "es"
+          ? "La empresa alcanzó el límite de consultas al asistente de hoy. Puedes volver a consultar mañana."
+          : "A empresa atingiu o limite de consultas ao Assistente de hoje. Você pode consultar novamente amanhã.");
+      }
     }
 
     // 2. Carrega contexto real da empresa e colaboradores para o System Prompt executivo.
@@ -709,8 +730,10 @@ export class ManagerCopilotAgentUseCase {
       "3. Seja direto, executivo e objetivo (ideal para leitura rápida no WhatsApp e no painel).",
       `4. Responda no idioma do dono (português do Brasil ou espanhol). Idioma da interface quando disponível: ${input.language ?? "inferir pela conversa ou áudio"}. Nas respostas e cartões use nomes e rótulos naturais, nunca IDs, nomes de ferramentas, enums ou códigos do banco.`,
       "5. Comandas são exclusivamente vendas ao cliente final e dão baixa automática de venda no estoque. Compras de fornecedor são entradas pelo fluxo registerStockPurchaseBatch, que gera uma única despesa. Nunca use createQuickExpense ou adjustProductStock no lugar desse fluxo.",
-      "6. Para compra em lote (texto ou áudio), estruture cada item e quantidade. Antes de propor qualquer ação, confirme os itens/quantidades, o total informado ou o preço unitário de todos os itens, e se foi pago (com o meio) ou ficou pendente. Pergunte apenas os dados que faltam. Não invente ou rateie custos, quantidade, data ou fornecedor. Se faltar algo em um áudio, inclua na pergunta um resumo curto dos itens e dos dados que já ouviu para retomar no turno seguinte.",
-      "7. 'Não paguei ainda', 'a prazo', 'fiado', 'pendente' e boleto sem declaração de quitação significam pagamento pendente; omita o meio e use vencimento somente se informado. 'Já paguei' requer identificar como (Pix, cartão, dinheiro ou transferência). Se disser só 'cartão', use CARD; não invente crédito ou débito. Use somente uma proposta de compra por turno.",
+      "6. Para compra em lote (texto ou áudio), estruture cada item e quantidade. Antes de propor qualquer ação ou card de confirmação, confirme: (a) os itens e quantidades, (b) o total informado ou o custo unitário de todos os itens, (c) se já foi paga (com o meio: Pix, dinheiro, cartão ou transferência) ou se ficou pendente — É PROIBIDO ASSUMIR 'pendente' (PENDING) por padrão quando o dono não informou; pergunte objetivamente: 'Essa compra já foi paga (Pix, dinheiro ou cartão) ou ficou pendente?', e (d) para qualquer PRODUTO NOVO que não deu match com catalogItems, pergunte se é para revenda (e qual será o preço de venda ao cliente) ou insumo interno (ex.: 'O produto X é para revenda ou uso interno? Se for revenda, por quanto vai vender?'). Pergunte apenas os dados que faltam. Não invente ou rateie custos, categoria, preço de venda, quantidade, data ou fornecedor. Se faltar algo em um áudio, inclua na pergunta um resumo curto dos itens e dos dados que já ouviu para retomar no turno seguinte.",
+      "Para identificar os itens de uma compra, consulte getInventoryStatus e use catalogItems, inclusive para produtos com estoque normal. Envie o ID do produto existente quando o nome, variação, medida ou SKU identificar um único cadastro. Preserve os nomes, as variações e as medidas ditos pelo dono em name. Se houver várias opções compatíveis, pergunte qual foi comprada, citando os nomes e, se necessário, o SKU, e aguarde a resposta. Só proponha um produto novo quando não houver cadastro correspondente E após saber category (RESALE_PRODUCT ou INTERNAL_SUPPLY) e salePrice (se RESALE_PRODUCT).",
+      "Em compras por texto ou áudio, separe unitCost (custo unitário do fornecedor) de salePrice (preço unitário de revenda ao cliente). Para 'paguei R$ 21 cada e quero vender por R$ 45', envie unitCost: 21 e salePrice: 45 no mesmo item. O total da compra só considera o custo. Para produto novo de revenda, salePrice é obrigatório; para item existente, inclua salePrice somente se o dono quiser definir ou atualizar a revenda. Mostre os preços informados e a reposição ou novo cadastro no resumo da confirmação.",
+      "7. Somente marque paymentStatus como PENDING se o dono disser EXPLICITAMENTE 'não paguei ainda', 'a prazo', 'fiado', 'pendente', 'a pagar' ou informar boleto/vencimento sem declaração de quitação; omita o meio e use vencimento somente se informado. Se o dono não mencionou se pagou nem se ficou pendente, NÃO assuma PENDING: pergunte antes de gerar o card de confirmação. 'Já paguei' requer identificar como (Pix, cartão, dinheiro ou transferência). Se disser só 'cartão', use CARD; não invente crédito ou débito. Use somente uma proposta de compra por turno.",
       "8. Bloqueie promoções gerais e pedidos para toda a base por WhatsApp, inclusive por áudio. Indique Instagram para promoções abertas. Para WhatsApp, ofereça somente microcampanhas segmentadas de fila de espera, retorno de clientes sumidos ou reposição. Nunca contorne a regra usando várias mensagens individuais.",
     ].join("\n\n");
 
@@ -740,6 +763,8 @@ export class ManagerCopilotAgentUseCase {
     let pendingAction: PendingCopilotActionRecord | null = null;
     let executedAction: PendingCopilotActionRecord | null = null;
     let canceledAction: PendingCopilotActionRecord | null = null;
+    let inventoryStatus: Awaited<ReturnType<ManagerToolsService["getInventoryStatus"]>> | undefined;
+    let stockPurchaseQuestion: string | undefined;
     let promptTokens = 0;
     let completionTokens = 0;
     let usedModel = aiEnv.geminiModel || "gemini-3.5-flash-lite";
@@ -837,7 +862,7 @@ export class ManagerCopilotAgentUseCase {
 
         const functionResponses: GeminiPart[] = [];
         for (const call of functionCalls) {
-          if (pendingAction?.toolName === "registerStockPurchaseBatch") break;
+          if (pendingAction?.toolName === "registerStockPurchaseBatch" || stockPurchaseQuestion) break;
           const args = call.args ?? {};
           let responseObj: Record<string, unknown>;
 
@@ -899,11 +924,11 @@ export class ManagerCopilotAgentUseCase {
                 break;
               }
               case "getInventoryStatus": {
-                const res = await this.managerTools.getInventoryStatus(
+                inventoryStatus ??= await this.managerTools.getInventoryStatus(
                   input.companyId,
                   now,
                 );
-                responseObj = { ok: true, inventory: res };
+                responseObj = { ok: true, inventory: inventoryStatus };
                 break;
               }
               case "getClubSubscriptionsSummary": {
@@ -1079,17 +1104,39 @@ export class ManagerCopilotAgentUseCase {
                   responseObj = { ok: false, error: "Já existe uma proposta neste turno. Peça a confirmação." };
                   break;
                 }
+                if (!inventoryStatus) {
+                  inventoryStatus = await this.managerTools.getInventoryStatus(input.companyId, now);
+                  responseObj = {
+                    status: "CATALOG_LOADED",
+                    catalogItems: inventoryStatus.catalogItems,
+                    instructions: "Use o catálogo para resolver os itens. Se houver mais de uma opção compatível, pergunte ao dono. Se houver produto novo sem categoria (revenda vs insumo) ou produto novo de revenda sem preço de venda, pergunte antes de chamar registerStockPurchaseBatch. Nunca assuma paymentStatus=PENDING sem o dono ter dito explicitamente. Caso tudo esteja claro, repita a chamada com os IDs/categorias e preserve os dados da compra.",
+                  };
+                  break;
+                }
+                // Trava determinística em turnos de texto: impede o modelo de assumir PENDING
+                // por padrão quando o proprietário nunca mencionou pagamento pendente/a prazo/vencimento.
+                const effectiveLanguage = input.language ?? (args["language"] === "es" ? "es" : language);
+                let paymentStatusArg = args["paymentStatus"];
+                if (!input.audio && paymentStatusArg === "PENDING" && !args["dueDate"]) {
+                  const ownerConversationText = [
+                    ...history.filter((m) => m.role === "user").map((m) => m.content),
+                    cleanText,
+                  ].join(" ");
+                  if (!EXPLICIT_PENDING_PAYMENT_PATTERN.test(ownerConversationText)) {
+                    paymentStatusArg = "UNKNOWN";
+                  }
+                }
                 pendingAction = await this.managerTools.registerStockPurchaseBatch({
                   companyId: input.companyId,
                   channel: input.channel,
                   actorPhoneOrUserId: input.actorId,
                   items: args["items"],
                   totalAmount: args["totalAmount"],
-                  paymentStatus: args["paymentStatus"],
+                  paymentStatus: paymentStatusArg,
                   paymentMethod: args["paymentMethod"],
                   dueDate: args["dueDate"],
                   supplierName: args["supplierName"],
-                  language: input.language ?? (args["language"] === "es" ? "es" : language),
+                  language: effectiveLanguage,
                   now,
                 });
                 responseObj = { status: "PENDING_CONFIRMATION", previewText: pendingAction.previewText };
@@ -1281,6 +1328,17 @@ export class ManagerCopilotAgentUseCase {
                 responseObj = { ok: false, error: "Tool desconhecida." };
             }
           } catch (err) {
+            if (
+              call.name === "registerStockPurchaseBatch" &&
+              err instanceof ManagerToolsError &&
+              (
+                err.reasonCode === "STOCK_PURCHASE_ITEM_AMBIGUOUS" ||
+                err.reasonCode === "STOCK_PURCHASE_PAYMENT_REQUIRED" ||
+                err.reasonCode === "STOCK_PURCHASE_NEW_ITEM_DETAILS_REQUIRED"
+              )
+            ) {
+              stockPurchaseQuestion = humanizeCopilotText(err.message, language);
+            }
             responseObj = {
               ok: false,
               error: err instanceof ManagerToolsError ? humanizeCopilotText(err.message, language)
@@ -1296,22 +1354,24 @@ export class ManagerCopilotAgentUseCase {
           });
         }
 
-        if (pendingAction?.toolName === "registerStockPurchaseBatch") break;
+        if (pendingAction?.toolName === "registerStockPurchaseBatch" || stockPurchaseQuestion) break;
         contents.push({ role: "user", parts: functionResponses });
       }
     } catch {
       // Cai para fallback determinístico caso haja falha na API Gemini.
     }
 
-    if (pendingAction?.toolName === "registerStockPurchaseBatch") {
-      const replyText = this.stockPurchaseConfirmation(pendingAction);
-      if (input.channel === "WHATSAPP") this.rememberWhatsAppTurn(memoryKey, cleanText || "[Áudio]", replyText, now);
+    const stockPurchaseReply = stockPurchaseQuestion ?? (pendingAction?.toolName === "registerStockPurchaseBatch"
+      ? this.stockPurchaseConfirmation(pendingAction)
+      : undefined);
+    if (stockPurchaseReply) {
+      if (input.channel === "WHATSAPP") this.rememberWhatsAppTurn(memoryKey, cleanText || "[Áudio]", stockPurchaseReply, now);
       await this.planQuotaGuard.recordAiUsage({
         tenantId: input.companyId, feature: "COPILOT", model: usedModel, promptTokens, completionTokens,
         incrementOutbound: false, metadata: { channel: input.channel }, now,
       }).catch(() => undefined);
       return {
-        ...localReply(replyText),
+        ...localReply(stockPurchaseReply),
         pendingAction,
         usage: { model: usedModel, promptTokens, completionTokens },
       };

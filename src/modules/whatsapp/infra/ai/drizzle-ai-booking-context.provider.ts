@@ -37,6 +37,7 @@ import { flushWhatsAppOutboxNow } from "../scheduler/whatsapp-outbox-scheduler.j
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
+import { InventoryItemTable } from "../../../inventory/infra/database/schema/inventory-schema.js";
 import { CompanySettingsTable } from "../../../Company/infra/database/schema/company-settings-schema.js";
 import {
   evaluateDepositCancellationOutcome,
@@ -1170,6 +1171,7 @@ export class DrizzleAiBookingContextProvider
         companyName: CompanyTable.companyName,
         slug: CompanyTable.slug,
         timezone: CompanyTable.timezone,
+        currency: CompanyTable.currency,
         isActive: CompanyTable.isActive,
       })
       .from(CompanyTable)
@@ -1188,7 +1190,8 @@ export class DrizzleAiBookingContextProvider
       : `${frontendBase}/book/${companyRow.id}`;
 
     const now = new Date();
-    const [catalog, operationalRules, depositPolicy, settingsPrefRow] = await Promise.all([
+    const product = InventoryItemTable;
+    const [catalog, operationalRules, depositPolicy, settingsPrefRow, products] = await Promise.all([
       this.loadCatalog(companyId),
       this.loadOperationalRules(companyId),
       loadTenantDepositPolicy(companyId),
@@ -1198,6 +1201,14 @@ export class DrizzleAiBookingContextProvider
         .where(eq(CompanySettingsTable.companyId, companyId))
         .limit(1)
         .then((rows) => rows[0] ?? null),
+      db.select({
+        name: product.name,
+        description: product.description,
+        salePriceCents: product.salePriceCents,
+        available: sql<boolean>`${product.currentStock} > 0`,
+      }).from(product)
+        .where(and(eq(product.companyId, companyId), eq(product.isActive, true), eq(product.category, "RESALE_PRODUCT")))
+        .orderBy(asc(product.name)),
     ]);
     const configuredLeadTime = settingsPrefRow?.preferences?.leadTime;
     const leadTimeMinutes =
@@ -1872,7 +1883,7 @@ export class DrizzleAiBookingContextProvider
             payFullPrice,
             confirmReplace,
             notes: notes?.trim() || "Agendado via WhatsApp IA",
-            initialStatus: requiresDeposit ? "PENDING_PAYMENT" : "CONFIRMED",
+            initialStatus: requiresDeposit ? "PENDING_PAYMENT" : "PENDING",
             holdExpiresAt: requiresDeposit ? new Date(bookingNow.getTime() + 15 * 60_000) : null,
             now: bookingNow,
           });
@@ -2333,6 +2344,8 @@ export class DrizzleAiBookingContextProvider
         aiSystemPrompt,
         services: catalog.services,
         collaborators: catalog.collaborators,
+        products,
+        currency: companyRow.currency,
         subscriptionPlans: catalog.subscriptionPlans,
         operationalRules,
         depositPolicy: {

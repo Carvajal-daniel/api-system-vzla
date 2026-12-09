@@ -113,7 +113,9 @@ export async function paymentRoutes(
         new DrizzleWhatsAppConversationsRepository(),
         new DrizzleWhatsAppMessagesRepository(),
       );
-  const repository = options?.repository ?? new PaymentsRepository(fetch, clubWelcomeAdapter);
+  const repository =
+    options?.repository ??
+    new PaymentsRepository(fetch, clubWelcomeAdapter, () => flushWhatsAppOutboxNow(20));
   const uploadPlanCoverUseCase = new UploadPlanCoverUseCase(repository);
   const drizzleWebhookRepo = options?.webhookRepository ? null : new DrizzlePaymentWebhookRepository();
   const webhookRepo: PaymentWebhookSettlementRepositoryPort =

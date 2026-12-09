@@ -93,17 +93,19 @@ export class InMemoryAppointmentsRepository implements AppointmentsRepository {
           }
         }
 
-        const candidateRange = appointment.toTimeRange();
-        const hasConflict = this.items.some(
-          (existing) =>
-            existing.companyId === appointment.companyId &&
-            existing.collaboratorId === appointment.collaboratorId &&
-            existing.blocksAvailability() &&
-            existing.toTimeRange().overlaps(candidateRange),
-        );
+        if (!appointment.isFitIn) {
+          const candidateRange = appointment.toTimeRange();
+          const hasConflict = this.items.some(
+            (existing) =>
+              existing.companyId === appointment.companyId &&
+              existing.collaboratorId === appointment.collaboratorId &&
+              existing.blocksAvailability() &&
+              existing.toTimeRange().overlaps(candidateRange),
+          );
 
-        if (hasConflict) {
-          throw new AppointmentTimeConflictError();
+          if (hasConflict) {
+            throw new AppointmentTimeConflictError();
+          }
         }
 
         this.items.push(appointment);

@@ -288,7 +288,7 @@ describe("Finance Orders (Comandas) domain & use cases", () => {
     ).rejects.toSatisfy(
       (err: unknown) =>
         err instanceof CollectionsError &&
-        err.code === "UNAUTHORIZED" &&
+        err.code === "FORBIDDEN" &&
         err.message === "OWNER_PIN_INVALID",
     );
 

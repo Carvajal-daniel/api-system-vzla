@@ -1414,4 +1414,77 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
     );
     expect(directPix.secondBubbleText).toBe("000201PIXFREQUENT");
   });
+
+  it("gera código Pix do sinal na reserva via Recepcionista IA sem cair em fallback de erro ou transbordo humano", async () => {
+    const { SandboxPaymentAdapter } = await import(
+      "../../payments/infra/gateways/sandbox-payment.adapter.js"
+    );
+    const sandboxGateway = new SandboxPaymentAdapter();
+    const company = makeBaseCompany();
+    const conv = WhatsAppConversation.restore({
+      ...WhatsAppConversation.create({ companyId: TENANT_ID, phone: "+5511999990001" }).toPersistence(),
+      pendingQuestion: "SLOT",
+      offerId: "offer-deposit-ok",
+      offeredSlots: [makeSlot(1, "19:00")],
+    });
+    const repo = new InMemorySessionRepo(conv);
+    const tools = {
+      computeProactiveSlots: vi.fn(),
+      createAppointment: vi.fn().mockImplementation(async () => {
+        const pix = await sandboxGateway.createDynamicPixCharge({
+          txid: "txid-deposit-ai-1",
+          customer: {
+            id: "cli-wa-1",
+            name: "Cliente Simulação",
+            phone: "+5511999990001",
+            email: null,
+            document: undefined,
+          },
+          amountCents: 1500,
+          dueDate: "2026-10-10",
+          expiresAt: new Date(now.getTime() + 15 * 60_000),
+          shortExpiry: true,
+          pixKey: null,
+          merchantName: company.companyName,
+        });
+        return {
+          success: true,
+          id: "apt-deposit-ai-1",
+          startsAt: "2026-10-10T22:00:00.000Z",
+          endsAt: "2026-10-10T22:30:00.000Z",
+          localDate: "2026-10-10",
+          localTime: "19:00",
+          status: "PENDING_PAYMENT",
+          serviceName: "Corte",
+          collaboratorId: "col-1",
+          requiresDeposit: true,
+          depositAmountCents: 1500,
+          payment: {
+            paymentId: "pay-deposit-ai-1",
+            amountCents: 1500,
+            status: "PENDING",
+            pixCopyPaste: pix.pixCopyPaste,
+            checkoutUrl: null,
+            expiresAt: pix.expiresAt.toISOString(),
+          },
+        };
+      }),
+    } as unknown as AiBookingToolExecutor;
+
+    const out = await service.handleTurn({
+      company,
+      conversation: conv,
+      client: { id: "cli-wa-1", name: "Cliente Simulação", phone: "+5511999990001" },
+      history: [{ direction: "OUTBOUND", senderType: "AI_AGENT", content: "1 - 19:00", sentAt: now.toISOString() }],
+      latestClientMessage: "1",
+      now,
+      tools,
+      conversationsRepository: repo,
+    });
+
+    expect(out.replyText).not.toContain("não consegui gerar o link de pagamento agora");
+    expect(out.updatedConversation.humanIntervened).toBe(false);
+    expect(out.secondBubbleText).toBeTruthy();
+    expect(out.secondBubbleText?.startsWith("000201")).toBe(true);
+  });
 });

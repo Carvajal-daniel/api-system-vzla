@@ -295,6 +295,9 @@ function collectAllowedValuesFromAiTurn(input: {
 
   const allowedAmounts = new Set<string>([
     ...input.company.services.map((s) => formatCurrencyBrl(s.priceInCents)),
+    ...(input.company.products ?? []).flatMap((product) =>
+      product.salePriceCents === null ? [] : [formatCurrencyBrl(product.salePriceCents)],
+    ),
     ...(input.company.subscriptionPlans?.plans ?? [])
       .filter((p) => typeof p.priceInCents === "number")
       .map((p) => formatCurrencyBrl(p.priceInCents!)),
@@ -2431,6 +2434,10 @@ export class DeterministicReceptionistService {
       if (aiResult) {
         return aiResult;
       }
+    }
+
+    if (/\b(old\s+money|social|classico|tesoura|executivo|degrade|fade|disfarcado|navalhado)\b/.test(normMsg)) {
+      return renderSafeFallbackReply();
     }
 
     // 6. Fallback determinístico quando não há aiAgent configurado (ex.: testes unitários isolados ou provedor indisponível)

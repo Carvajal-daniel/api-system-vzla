@@ -7,6 +7,7 @@ import { MAX_DAILY_CAMPAIGN_RECIPIENTS, reserveCompanyDailyUsage } from "../../b
 import { CompanyTable } from "../../Company/infra/database/schema/companies-schema.js";
 import { ExpenseTable } from "../../finance/infra/database/schema/outflows-schema.js";
 import { InventoryItemTable, InventoryMovementTable } from "../../inventory/infra/database/schema/inventory-schema.js";
+import { NotificationsTable } from "../../notifications/infra/database/schema/notifications-schema.js";
 import { WhatsAppGatewayRouter } from "../../whatsapp/infra/adapters/whatsapp/whatsapp-gateway.router.js";
 import { PendingCopilotActionTable } from "../infra/database/schema/pending-copilot-actions-schema.js";
 import { registerErrorHandler } from "../../../shared/http/error-handler.js";
@@ -119,6 +120,8 @@ class InMemoryOwnerWhatsAppRepository implements OwnerWhatsAppRepository {
       verificationAttempts: 0,
       dailyBriefingEnabled: true,
       nightlySummaryEnabled: true,
+      dailyBriefingTime: "08:00",
+      nightlySummaryTime: "20:30",
       realtimeAlertsEnabled: true,
       createdAt: input.now,
       updatedAt: input.now,
@@ -171,6 +174,8 @@ class InMemoryOwnerWhatsAppRepository implements OwnerWhatsAppRepository {
     if (input.dailyBriefingEnabled !== undefined) {
       found.dailyBriefingEnabled = input.dailyBriefingEnabled;
     }
+    if (input.dailyBriefingTime !== undefined) found.dailyBriefingTime = input.dailyBriefingTime;
+    if (input.nightlySummaryTime !== undefined) found.nightlySummaryTime = input.nightlySummaryTime;
     if (input.nightlySummaryEnabled !== undefined) {
       found.nightlySummaryEnabled = input.nightlySummaryEnabled;
     }
@@ -352,7 +357,8 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     const companyId = randomUUID();
     const now = new Date("2026-12-05T13:00:00Z");
     const existing = {
-      id: randomUUID(), name: "Shampoo", category: "RESALE_PRODUCT", unit: "UN", costPriceCents: 900,
+      id: randomUUID(), name: "Balm Pós-Barba Refrescante 100ml", category: "RESALE_PRODUCT", unit: "UN",
+      currentStock: 0, costPriceCents: 900, salePriceCents: 3000,
     };
     vi.spyOn(db, "select").mockReturnValue({
       from: (table: unknown) => ({
@@ -367,10 +373,11 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     const expenseId = randomUUID();
     const newItemId = randomUUID();
     const insertExpense = vi.fn(() => ({ returning: async () => [{ id: expenseId }] }));
-    const insertItem = vi.fn(() => ({ returning: async () => [{ id: newItemId }] }));
+    const insertItem = vi.fn(() => ({ returning: async () => [{ id: newItemId, currentStock: 10 }] }));
     const insertMovement = vi.fn(async () => undefined);
+    const insertNotification = vi.fn(() => ({ onConflictDoNothing: async () => undefined }));
     const updateInventory = vi.fn((_changes: Record<string, unknown>) => ({
-      where: () => ({ returning: async () => [{ id: existing.id }] }),
+      where: () => ({ returning: async () => [{ id: existing.id, currentStock: 5 }] }),
     }));
     let committed: PendingCopilotActionRecord | undefined;
     const updatePending = vi.fn((changes: Partial<PendingCopilotActionRecord>) => ({
@@ -387,7 +394,13 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
         }),
       }),
       insert: (table: unknown) => ({
-        values: table === ExpenseTable ? insertExpense : table === InventoryItemTable ? insertItem : insertMovement,
+        values: table === ExpenseTable
+          ? insertExpense
+          : table === InventoryItemTable
+            ? insertItem
+            : table === NotificationsTable
+              ? insertNotification
+              : insertMovement,
       }),
       update: (table: unknown) => ({
         set: table === PendingCopilotActionTable ? updatePending : updateInventory,
@@ -397,15 +410,21 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     const action = await tools.registerStockPurchaseBatch({
       companyId, channel: "WEB", actorPhoneOrUserId: "owner",
       items: [
-        { name: "Shampoos", quantity: 5, unitCost: scenario.costs[0] },
-        { name: "Lâminas", quantity: 10, unit: "BOX", unitCost: scenario.costs[1] },
+        {
+          name: "Balm para barba refrescante", quantity: 5, unitCost: scenario.costs[0],
+          salePrice: scenario.status === "PAID" ? 45 : undefined,
+        },
+        { name: "Lâminas", quantity: 10, unit: "BOX", unitCost: scenario.costs[1], category: "INTERNAL_SUPPLY" },
       ],
       totalAmount: scenario.total, paymentStatus: scenario.status, paymentMethod: scenario.method,
       dueDate: scenario.status === "PENDING" ? "2026-12-12" : undefined, now,
     });
     expect(action.status).toBe("PENDING");
-    expect(action.previewText).toContain("Revenda: 5 × Shampoo");
-    expect(action.previewText).toContain("Insumo: 10 × Lâminas (caixas)");
+    expect(action.previewText).toContain("Repor: Balm Pós-Barba Refrescante 100ml (+5 UN → total 5 UN)");
+    expect(action.previewText).toContain("Cadastrar novo produto: Lâminas (10 caixas)");
+    if (scenario.status === "PAID") {
+      expect(action.previewText.replaceAll("\u00a0", " ")).toContain("Custo unitário: R$ 10,00 · Preço de revenda: R$ 45,00");
+    }
     expect(action.previewText).toContain(scenario.expectLabel);
     expect(action.previewText).not.toMatch(/STOCK_PURCHASE|\bPAID\b|\bPENDING\b|PURCHASE_IN/);
     expect(transaction).not.toHaveBeenCalled();
@@ -417,7 +436,7 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     expect(insertExpense).toHaveBeenCalledTimes(1);
     expect(insertExpense).toHaveBeenCalledWith(expect.objectContaining({
       companyId,
-      description: "Compra de Estoque: 5 × Shampoo, 10 × Lâminas (caixas)",
+      description: "Compra de Estoque: 5 × Balm Pós-Barba Refrescante 100ml, 10 × Lâminas (caixas)",
       category: "STOCK_PURCHASE",
       amountCents: 10_000,
       status: scenario.status,
@@ -429,10 +448,12 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
       name: "Lâminas", category: "INTERNAL_SUPPLY", unit: "BOX", currentStock: 10,
       costPriceCents: scenario.status === "PAID" ? 500 : 0,
     }));
+    expect(insertItem).toHaveBeenCalledTimes(1);
     if (scenario.status === "PAID") {
-      expect(updateInventory).toHaveBeenCalledWith(expect.objectContaining({ costPriceCents: 1000 }));
+      expect(updateInventory).toHaveBeenCalledWith(expect.objectContaining({ costPriceCents: 1000, salePriceCents: 4500 }));
     } else {
       expect(updateInventory.mock.calls[0]?.[0]).not.toHaveProperty("costPriceCents");
+      expect(updateInventory.mock.calls[0]?.[0]).not.toHaveProperty("salePriceCents");
     }
     expect(insertMovement).toHaveBeenCalledTimes(2);
     for (const [index, itemId] of [existing.id, newItemId].entries()) {
@@ -440,7 +461,59 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
         itemId, financeReferenceId: expenseId, financeReferenceType: "EXPENSE", movementType: "PURCHASE_IN",
       }));
     }
+    expect(insertNotification).toHaveBeenCalledTimes(1);
+    expect(insertNotification).toHaveBeenCalledWith(expect.objectContaining({
+      companyId,
+      category: "FINANCE",
+      priority: "MEDIUM",
+      title: "📦 Estoque reposto pelo proprietário",
+      description: "Balm Pós-Barba Refrescante 100ml (+5 UN → saldo 5 UN) · Lâminas (+10 caixas → saldo 10 caixas)",
+      actionLabel: "Abrir estoque",
+      actionUrl: "/owner/estoque",
+      entityType: "STOCK_PURCHASE",
+      entityId: expenseId,
+      dedupeKey: `stock-purchase:${action.id}`,
+    }));
     expect(updatePending).toHaveBeenCalledTimes(1);
+  });
+
+  it("vincula nomes abreviados ao catálogo e pede esclarecimento para famílias ambíguas", async () => {
+    const repo = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repo);
+    const companyId = randomUUID();
+    const item = (name: string) => ({
+      id: randomUUID(), name, unit: "UN", category: "RESALE_PRODUCT", currentStock: 2, sku: null,
+    });
+    const pomade = item("Pomada Modeladora Matte 120g");
+    const shampoo = item("Shampoo Anticaspa Mentolado 250ml");
+    const otherShampoo = item("Shampoo Hidratante 500ml");
+    const catalog = [pomade, shampoo];
+    vi.spyOn(db, "select").mockReturnValue({
+      from: (table: unknown) => ({
+        where: () => table === InventoryItemTable ? Promise.resolve(catalog) : {
+          limit: async () => [{ currency: "BRL" }],
+        },
+      }),
+    } as never);
+    const propose = (name: string, itemId?: string) => tools.registerStockPurchaseBatch({
+      companyId, channel: "WEB", actorPhoneOrUserId: "owner",
+      items: [{ name, itemId, quantity: 2, unitCost: 21 }],
+      paymentStatus: "PENDING",
+    });
+
+    const pomadeAction = await propose("POMADA matte");
+    expect(pomadeAction.payloadJson.purchase).toMatchObject({ items: [{ itemId: pomade.id, resultingStock: 4 }] });
+    const shampooAction = await propose("Shampoos");
+    expect(shampooAction.payloadJson.purchase).toMatchObject({ items: [{ itemId: shampoo.id }] });
+
+    catalog.push(otherShampoo);
+    await expect(propose("Shampoo", shampoo.id)).rejects.toMatchObject({
+      reasonCode: "STOCK_PURCHASE_ITEM_AMBIGUOUS",
+      message: expect.stringContaining("Shampoo Anticaspa Mentolado 250ml, Shampoo Hidratante 500ml"),
+    });
+    expect(repo.actions).toHaveLength(2);
+    const clarified = await propose("Shampoo 0,5 L", otherShampoo.id);
+    expect(clarified.payloadJson.purchase).toMatchObject({ items: [{ itemId: otherShampoo.id }] });
   });
 
   it("pergunta os dados faltantes sem gravar proposta de compra", async () => {
@@ -449,8 +522,161 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     await expect(tools.registerStockPurchaseBatch({
       companyId: randomUUID(), channel: "WHATSAPP", actorPhoneOrUserId: "owner",
       items: [{ name: "Pomada", quantity: 10 }],
-    })).rejects.toThrow("Qual foi o valor total da compra? Você já pagou?");
+    })).rejects.toThrow("Qual foi o valor total da compra? Essa compra já foi paga (Pix, dinheiro ou cartão) ou ficou pendente?");
     expect(repo.actions).toHaveLength(0);
+  });
+
+  it("nunca assume pendente quando o dono não informou situação do pagamento em texto", async () => {
+    const repo = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repo);
+    const companyId = randomUUID();
+    const existing = {
+      id: randomUUID(), name: "Pomada Matte 120g", sku: "POM-01",
+      category: "RESALE_PRODUCT", unit: "UN", currentStock: 2,
+    };
+    vi.spyOn(tools, "listActiveCollaborators").mockResolvedValue([]);
+    vi.spyOn(tools, "getInventoryStatus").mockResolvedValue({
+      companyId, catalogItems: [existing], totalActiveItems: 1, lowStockCount: 0,
+      outOfStockCount: 0, lowStockItems: [], topSellingItems30d: [],
+    });
+    vi.spyOn(db, "select").mockReturnValue({
+      from: (table: unknown) => ({
+        where: () => table === InventoryItemTable ? Promise.resolve([existing]) : {
+          limit: async () => [{ name: "Barbearia Teste", currency: "BRL" }],
+        },
+      }),
+    } as never);
+    const callPurchase = (itemId?: string) => ({
+      usedModel: "gemini-test",
+      response: Response.json({ candidates: [{ content: { parts: [{ functionCall: {
+        name: "registerStockPurchaseBatch",
+        args: {
+          paymentStatus: "PENDING",
+          items: [{ name: "Pomada Matte 120g", itemId, quantity: 5, unitCost: 20 }],
+        },
+      } }] } }] }),
+    });
+    const caller = vi.fn().mockResolvedValueOnce(callPurchase()).mockResolvedValueOnce(callPurchase(existing.id));
+    const quota = { recordAiUsage: vi.fn().mockResolvedValue(undefined) } as unknown as
+      ConstructorParameters<typeof ManagerCopilotAgentUseCase>[1];
+    const agent = new ManagerCopilotAgentUseCase(tools, quota, caller, () => ({
+      geminiApiKey: "test-key",
+      geminiModel: "gemini-test",
+      geminiFallbackModel: "gemini-test",
+      openAiModel: "openai-test",
+    }), vi.fn().mockResolvedValue(true));
+
+    const reply = await agent.handleTurn({
+      companyId, channel: "WHATSAPP", actorId: "owner", text: "Comprei 5 pomadas matte por 20 reais cada",
+    });
+    expect(reply.pendingAction).toBeNull();
+    expect(repo.actions).toHaveLength(0);
+    expect(reply.replyText).toContain("Essa compra já foi paga (Pix, dinheiro ou cartão) ou ficou pendente?");
+  });
+
+  it("exige categoria (revenda vs insumo) e preço de venda para produto novo antes de montar o card", async () => {
+    const repo = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repo);
+    const companyId = randomUUID();
+    vi.spyOn(db, "select").mockReturnValue({
+      from: (table: unknown) => ({
+        where: () => table === InventoryItemTable ? Promise.resolve([]) : {
+          limit: async () => [{ currency: "BRL" }],
+        },
+      }),
+    } as never);
+
+    // Sem categoria definida -> pergunta se é revenda ou uso interno e preço de venda.
+    await expect(tools.registerStockPurchaseBatch({
+      companyId, channel: "WHATSAPP", actorPhoneOrUserId: "owner",
+      items: [{ name: "Óleo de Barba Premium 30ml", quantity: 6, unitCost: 18 }],
+      paymentStatus: "PAID", paymentMethod: "PIX",
+    })).rejects.toMatchObject({
+      reasonCode: "STOCK_PURCHASE_NEW_ITEM_DETAILS_REQUIRED",
+      message: expect.stringContaining("para revenda ou uso interno"),
+    });
+
+    // Definido como revenda, mas sem preço de venda -> pergunta preço de venda.
+    await expect(tools.registerStockPurchaseBatch({
+      companyId, channel: "WHATSAPP", actorPhoneOrUserId: "owner",
+      items: [{ name: "Óleo de Barba Premium 30ml", quantity: 6, unitCost: 18, category: "RESALE_PRODUCT" }],
+      paymentStatus: "PAID", paymentMethod: "PIX",
+    })).rejects.toMatchObject({
+      reasonCode: "STOCK_PURCHASE_NEW_ITEM_DETAILS_REQUIRED",
+      message: expect.stringContaining("preço de venda"),
+    });
+    expect(repo.actions).toHaveLength(0);
+
+    // Com categoria revenda + preço de venda -> gera card de confirmação normalmente.
+    const action = await tools.registerStockPurchaseBatch({
+      companyId, channel: "WHATSAPP", actorPhoneOrUserId: "owner",
+      items: [{ name: "Óleo de Barba Premium 30ml", quantity: 6, unitCost: 18, salePrice: 45, category: "RESALE_PRODUCT" }],
+      paymentStatus: "PAID", paymentMethod: "PIX",
+    });
+    expect(action.status).toBe("PENDING");
+    expect(action.payloadJson.purchase).toMatchObject({
+      items: [{ itemId: null, category: "RESALE_PRODUCT", salePriceCents: 4500 }],
+    });
+  });
+
+  it("consulta o catálogo antes de propor uma compra ditada com custo e revenda", async () => {
+    const repo = new InMemoryPendingActionsRepository();
+    const tools = new ManagerToolsService(repo);
+    const companyId = randomUUID();
+    const existing = {
+      id: randomUUID(), name: "Balm Pós-Barba Refrescante 100ml", sku: "BAL-03",
+      category: "RESALE_PRODUCT", unit: "UN", currentStock: 0,
+    };
+    vi.spyOn(tools, "listActiveCollaborators").mockResolvedValue([]);
+    const inventory = vi.spyOn(tools, "getInventoryStatus").mockResolvedValue({
+      companyId, catalogItems: [existing], totalActiveItems: 1, lowStockCount: 0,
+      outOfStockCount: 0, lowStockItems: [], topSellingItems30d: [],
+    });
+    const propose = vi.spyOn(tools, "registerStockPurchaseBatch");
+    vi.spyOn(db, "select").mockReturnValue({
+      from: (table: unknown) => ({
+        where: () => table === InventoryItemTable ? Promise.resolve([existing]) : {
+          limit: async () => [{ name: "Tapa no Corte", currency: "BRL" }],
+        },
+      }),
+    } as never);
+    const callPurchase = (itemId?: string) => ({
+      usedModel: "gemini-test",
+      response: Response.json({ candidates: [{ content: { parts: [{ functionCall: {
+        name: "registerStockPurchaseBatch",
+        args: {
+          paymentStatus: "PENDING",
+          items: [{ name: "Balm para barba refrescante de 100 ml", itemId, quantity: 10, unitCost: 21, salePrice: 45 }],
+        },
+      } }] } }] }),
+    });
+    const caller = vi.fn().mockResolvedValueOnce(callPurchase()).mockResolvedValueOnce(callPurchase(existing.id));
+    const quota = { recordAiUsage: vi.fn().mockResolvedValue(undefined) } as unknown as
+      ConstructorParameters<typeof ManagerCopilotAgentUseCase>[1];
+    const agent = new ManagerCopilotAgentUseCase(tools, quota, caller, () => ({
+      geminiApiKey: "test-key",
+      geminiModel: "gemini-test",
+      geminiFallbackModel: "gemini-test",
+      openAiModel: "openai-test",
+    }), vi.fn().mockResolvedValue(true));
+
+    const reply = await agent.handleTurn({
+      companyId, channel: "WHATSAPP", actorId: "owner", audio: { base64: "YXVkaW8=", mimeType: "audio/ogg" },
+    });
+    expect(inventory).toHaveBeenCalledExactlyOnceWith(companyId, expect.any(Date));
+    expect(propose).toHaveBeenCalledTimes(1);
+    expect(inventory.mock.invocationCallOrder[0]).toBeLessThan(propose.mock.invocationCallOrder[0]!);
+    expect(caller.mock.calls[1]?.[0].body.contents).toContainEqual({
+      role: "user",
+      parts: [{ functionResponse: {
+        name: "registerStockPurchaseBatch",
+        response: expect.objectContaining({ status: "CATALOG_LOADED", catalogItems: [existing] }),
+      } }],
+    });
+    expect(reply.pendingAction?.payloadJson.purchase).toMatchObject({
+      amountCents: 21_000, items: [{ itemId: existing.id, unitCostCents: 2100, salePriceCents: 4500 }],
+    });
+    expect(reply.replyText.replaceAll("\u00a0", " ")).toContain("Custo unitário: R$ 21,00 · Preço de revenda: R$ 45,00");
   });
 
   it("bloqueia promoções para a base inteira antes de consultar IA ou gerar ação", async () => {
@@ -533,6 +759,37 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     expect(caller).not.toHaveBeenCalled();
   });
 
+  it.each(["WEB", "WHATSAPP"] as const)("responde no canal %s quando a gravação da cota diária falha", async (channel) => {
+    const tools = new ManagerToolsService(new InMemoryPendingActionsRepository());
+    vi.spyOn(tools, "listActiveCollaborators").mockResolvedValue([]);
+    vi.spyOn(db, "select").mockReturnValue({
+      from: () => ({ where: () => ({ limit: async () => [{ name: "Estúdio de teste" }] }) }),
+    } as never);
+    const log = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const reserve = vi.fn().mockRejectedValue(new Error("Erro no contador", {
+      cause: { code: "42P01" },
+    }));
+    const caller = vi.fn().mockResolvedValue({
+      usedModel: "gemini-test",
+      response: Response.json({ candidates: [{ content: { parts: [{ text: "Posso ajudar." }] } }] }),
+    });
+    const quota = { recordAiUsage: vi.fn().mockResolvedValue(undefined) } as unknown as
+      ConstructorParameters<typeof ManagerCopilotAgentUseCase>[1];
+    const agent = new ManagerCopilotAgentUseCase(tools, quota, caller, () => ({
+      geminiApiKey: "test-key",
+      geminiModel: "gemini-test",
+      geminiFallbackModel: "gemini-test",
+      openAiModel: "openai-test",
+    }), reserve);
+    const companyId = randomUUID();
+    const reply = await agent.handleTurn({ companyId, channel, actorId: "owner", text: "Tudo bem?" });
+    expect(reply.replyText).toBe("Posso ajudar.");
+    expect(caller).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Atendimento mantido"), {
+      companyId, channel, code: "42P01",
+    });
+  });
+
   it("Bloco 1: cadastra até 2 números de gestor, envia código de 6 dígitos (TTL 10 min), valida e preserva isolamento multi-tenant", async () => {
     const repo = new InMemoryOwnerWhatsAppRepository();
     const gateway = new SpyWhatsAppGateway();
@@ -611,8 +868,14 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
       companyId: companyA,
       id: verified.id,
       dailyBriefingEnabled: false,
+      dailyBriefingTime: "07:15",
+      nightlySummaryTime: "21:45",
     });
-    expect(prefRes.ownerPhone?.dailyBriefingEnabled).toBe(false);
+    expect(prefRes.ownerPhone).toMatchObject({
+      dailyBriefingEnabled: false,
+      dailyBriefingTime: "07:15",
+      nightlySummaryTime: "21:45",
+    });
 
     const removed = await useCase.updatePreferences({
       companyId: companyA,
@@ -1226,6 +1489,7 @@ describe("Assistente IA Executivo & Gerente Proativo (Blocos 1-3)", () => {
     });
     vi.spyOn(tools, "getInventoryStatus").mockResolvedValue({
       companyId,
+      catalogItems: [],
       totalActiveItems: 12,
       lowStockCount: 1,
       outOfStockCount: 0,

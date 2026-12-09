@@ -91,9 +91,9 @@ export class AppointmentsController {
 
     const body = createOwnerAppointmentBodySchema.parse(request.body);
 
-    // Todo agendamento criado pelo painel entra diretamente como CONFIRMED por padrão,
-    // eliminando o estado intermediário PENDING (exceto se o chamador informar explicitamente PENDING).
-    const resolvedInitialStatus = body.initialStatus ?? "CONFIRMED";
+    // Regra de negócio obrigatória: todo agendamento novo (inclusive encaixes) nasce como PENDING;
+    // a confirmação depende exclusivamente do cliente.
+    const resolvedInitialStatus = body.initialStatus ?? "PENDING";
 
     const appointment = await this.createAppointmentUseCase.executeInternal({
       actor,
@@ -107,6 +107,7 @@ export class AppointmentsController {
       notes: body.notes,
       dependentName: body.dependentName,
       isGuest: body.isGuest,
+      isFitIn: body.isFitIn,
       payFullPrice: body.payFullPrice,
     });
 

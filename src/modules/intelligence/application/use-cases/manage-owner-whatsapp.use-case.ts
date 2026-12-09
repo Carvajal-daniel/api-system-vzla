@@ -55,6 +55,8 @@ export function toOwnerWhatsAppPublicDTO(
     verifiedAt: record.verifiedAt ? record.verifiedAt.toISOString() : null,
     dailyBriefingEnabled: record.dailyBriefingEnabled,
     nightlySummaryEnabled: record.nightlySummaryEnabled,
+    dailyBriefingTime: record.dailyBriefingTime,
+    nightlySummaryTime: record.nightlySummaryTime,
     realtimeAlertsEnabled: record.realtimeAlertsEnabled,
     createdAt: record.createdAt.toISOString(),
     updatedAt: record.updatedAt.toISOString(),
@@ -244,6 +246,8 @@ export class ManageOwnerWhatsAppUseCase {
     label?: string | undefined;
     dailyBriefingEnabled?: boolean | undefined;
     nightlySummaryEnabled?: boolean | undefined;
+    dailyBriefingTime?: string | undefined;
+    nightlySummaryTime?: string | undefined;
     realtimeAlertsEnabled?: boolean | undefined;
     remove?: boolean | undefined;
     now?: Date | undefined;
@@ -298,6 +302,8 @@ export class ManageOwnerWhatsAppUseCase {
       label: input.label?.trim() || undefined,
       dailyBriefingEnabled: input.dailyBriefingEnabled,
       nightlySummaryEnabled: input.nightlySummaryEnabled,
+      dailyBriefingTime: input.dailyBriefingTime,
+      nightlySummaryTime: input.nightlySummaryTime,
       realtimeAlertsEnabled: input.realtimeAlertsEnabled,
       now,
     });

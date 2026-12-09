@@ -40,6 +40,7 @@ export interface AppointmentOutputDTO {
   cancellationReason: string | null;
   notes: string | null;
   isGuest: boolean;
+  isFitIn: boolean;
   usesClubBenefit: boolean;
   serviceNameSnapshot: string;
   servicePriceInCentsSnapshot: number;
@@ -79,6 +80,7 @@ export interface CreateInternalAppointmentInputDTO {
   notes?: string | undefined;
   dependentName?: string | undefined;
   isGuest?: boolean | undefined;
+  isFitIn?: boolean | undefined;
   payFullPrice?: boolean | undefined;
   confirmReplace?: boolean | undefined;
   initialStatus?: InitialAppointmentStatusValue | undefined;
@@ -173,6 +175,7 @@ export function toAppointmentOutputDTO(
     cancellationReason: appointment.cancellationReason,
     notes: appointment.notes,
     isGuest: appointment.isGuest,
+    isFitIn: appointment.isFitIn,
     usesClubBenefit: appointment.usesClubBenefit,
     serviceNameSnapshot: appointment.serviceNameSnapshot,
     servicePriceInCentsSnapshot: appointment.servicePriceInCentsSnapshot,

@@ -139,9 +139,30 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
         appointmentsRepository: appointmentsRepo,
         lookupRepository: lookupRepo,
         absenceNotificationPort: new NoopAbsenceNotificationAdapter(),
+        ownerAuthorizationVerifier: { verifyOwnerPassword: async () => null },
       });
     });
     await testApp.ready();
+  });
+
+  it("distinguishes an incorrect reversal password from an invalid session", async () => {
+    const request = {
+      method: "POST" as const,
+      url: "/appointments/12345678-1234-4123-8123-123456789abc/revert-completion",
+      payload: { reason: "Correção operacional", ownerPassword: "senha incorreta" },
+    };
+    const invalidPassword = await testApp.inject({
+      ...request,
+      headers: { authorization: `Bearer ${ownerBrToken}` },
+    });
+    expect(invalidPassword.statusCode).toBe(403);
+    expect(invalidPassword.json()).toMatchObject({ code: "INVALID_OWNER_PASSWORD" });
+
+    const invalidSession = await testApp.inject({
+      ...request,
+      headers: { authorization: "Bearer invalid-token" },
+    });
+    expect(invalidSession.statusCode).toBe(401);
   });
 
   afterAll(async () => {
@@ -270,7 +291,7 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
     expect(statusCodes).toEqual([201, 409]);
 
     const createdBr = req1.statusCode === 201 ? req1.json() : req2.json();
-    expect(createdBr.status).toBe("CONFIRMED");
+    expect(createdBr.status).toBe("PENDING");
     expect(createdBr.clientPhone).toBe("+5511987654321");
     expect(createdBr.endsAt).toBe(
       localDateTimeToUtc(2030, 5, 15, 10, 0, "America/Sao_Paulo").toISOString(),
@@ -300,8 +321,8 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
     expect(veCreatedRes.statusCode).toBe(201);
     expect(veCreatedRes.json().clientPhone).toBe("+584141234567");
 
-    // 4. OWNER cria agendamento diretamente como CONFIRMED
-    const ownerBooking = await testApp.inject({
+    // 4a. Tentativa de criar agendamento já como CONFIRMED deve ser rejeitada (400)
+    const rejectedConfirmedBooking = await testApp.inject({
       method: "POST",
       url: "/appointments",
       headers: { authorization: `Bearer ${ownerBrToken}` },
@@ -319,13 +340,45 @@ describe("Appointments, Availability & Schedule Blocks HTTP Layer (JWT, RBAC, Mu
         clientName: "Cliente VIP",
         clientPhone: "+5511999991111",
         initialStatus: "CONFIRMED",
+      },
+    });
+    expect(rejectedConfirmedBooking.statusCode).toBe(400);
+
+    // 4b. OWNER cria agendamento — nasce obrigatoriamente como PENDING (inclusive encaixes)
+    const ownerBooking = await testApp.inject({
+      method: "POST",
+      url: "/appointments",
+      headers: { authorization: `Bearer ${ownerBrToken}` },
+      payload: {
+        serviceId: serviceBrId,
+        collaboratorId: collabBrId,
+        startsAt: localDateTimeToUtc(
+          2030,
+          5,
+          15,
+          11,
+          0,
+          "America/Sao_Paulo",
+        ).toISOString(),
+        clientName: "Cliente VIP",
+        clientPhone: "+5511999991111",
         notes: "  Corte na tesoura  ",
       },
     });
     expect(ownerBooking.statusCode).toBe(201);
-    expect(ownerBooking.json().status).toBe("CONFIRMED");
+    expect(ownerBooking.json().status).toBe("PENDING");
     expect(ownerBooking.json().notes).toBe("Corte na tesoura");
     expect(createdBr).not.toHaveProperty("notes");
+
+    // Confirma explicitamente o agendamento antes de testar a trava de conclusão antecipada
+    const confirmedBookingRes = await testApp.inject({
+      method: "PATCH",
+      url: `/appointments/${ownerBooking.json().id}/status`,
+      headers: { authorization: `Bearer ${ownerBrToken}` },
+      payload: { status: "CONFIRMED" },
+    });
+    expect(confirmedBookingRes.statusCode).toBe(200);
+    expect(confirmedBookingRes.json().status).toBe("CONFIRMED");
 
     const appointmentUrl = `/appointments/${ownerBooking.json().id}`;
     const assignedDetails = await testApp.inject({ url: appointmentUrl, headers: { authorization: `Bearer ${collabBrToken}` } });

@@ -14,6 +14,7 @@ import { DrizzleTenantWhatsAppChannelsRepository } from "../../../whatsapp/infra
 import type { OwnerWhatsAppRepository } from "../../domain/repositories/owner-whatsapp.repository.js";
 import { GeminiIntelligenceAdapter } from "../../infra/ai/gemini-intelligence.adapter.js";
 import { DrizzleOwnerWhatsAppRepository } from "../../infra/database/repositories/drizzle-owner-whatsapp.repository.js";
+import { InventoryStockAlertDeliveryTable } from "../../infra/database/schema/inventory-stock-alert-deliveries-schema.js";
 import { ManagerToolsService } from "../services/manager-tools.service.js";
 
 function formatBrl(cents: number): string {
@@ -31,6 +32,7 @@ function addDays(dateKey: string, days: number): string {
 
 const STOCK_LOOKBACK_DAYS = 30;
 const STOCK_REPLENISHMENT_DAYS = 14;
+const RECOVERY_SUGGESTION_FREE_HOURS = 3;
 const STOCK_UNIT_LABELS = {
   UN: ["un.", "un."],
   BOX: ["cx.", "cajas"],
@@ -38,6 +40,33 @@ const STOCK_UNIT_LABELS = {
   ML: ["ml", "ml"],
   OTHER: ["", ""],
 } as const;
+
+async function claimStockAlert(input: Omit<typeof InventoryStockAlertDeliveryTable.$inferInsert, "id">) {
+  const item = InventoryItemTable;
+  return db.transaction(async (tx) => {
+    // A trava sincroniza a reserva com a reposição e o reset feito pelo trigger.
+    const [product] = await tx.select({ stock: item.currentStock, minimum: item.minStock })
+      .from(item)
+      .where(and(eq(item.companyId, input.companyId), eq(item.id, input.inventoryItemId), eq(item.isActive, true)))
+      .for("update");
+    if (!product || product.stock > product.minimum || (product.stock === 0) !== (input.level === "EMPTY")) {
+      return undefined;
+    }
+
+    const [claim] = await tx.insert(InventoryStockAlertDeliveryTable)
+      .values(input)
+      .onConflictDoNothing({
+        target: [
+          InventoryStockAlertDeliveryTable.companyId,
+          InventoryStockAlertDeliveryTable.inventoryItemId,
+          InventoryStockAlertDeliveryTable.ownerPhoneId,
+          InventoryStockAlertDeliveryTable.level,
+        ],
+      })
+      .returning({ id: InventoryStockAlertDeliveryTable.id });
+    return claim?.id;
+  });
+}
 
 export interface DetractorRatingInput {
   companyId: string;
@@ -62,8 +91,6 @@ export interface AppointmentCanceledAlertInput {
   now?: Date | undefined;
 }
 
-// Orquestra os alertas proativos do Bloco 3 (Briefing Matinal 08:00, Fechamento Noturno 20:30,
-// Alerta imediato de detrator <= 3 e Alerta de cancelamento para hoje/amanhã).
 export class ProactiveOwnerAlertsUseCase {
   constructor(
     private readonly ownerWhatsAppRepository: Pick<
@@ -79,7 +106,7 @@ export class ProactiveOwnerAlertsUseCase {
       GeminiIntelligenceAdapter,
       "generateRetentionMessage"
     > = new GeminiIntelligenceAdapter(),
-    private readonly planQuotaGuard: PlanQuotaGuardUseCase = new PlanQuotaGuardUseCase(
+    private readonly planQuotaGuard: Pick<PlanQuotaGuardUseCase, "checkCanSendOutbound" | "recordAiUsage"> = new PlanQuotaGuardUseCase(
       new DrizzleTenantUsageRepository(),
     ),
   ) {}
@@ -87,10 +114,11 @@ export class ProactiveOwnerAlertsUseCase {
   public async sendMorningBriefingForCompany(
     companyId: string,
     now: Date = new Date(),
+    ownerIds?: readonly string[],
   ): Promise<{ sentCount: number; createdPendingActions: number }> {
     const owners =
       await this.ownerWhatsAppRepository.findVerifiedByCompany(companyId);
-    const recipients = owners.filter((o) => o.dailyBriefingEnabled);
+    const recipients = owners.filter((o) => o.dailyBriefingEnabled && (!ownerIds || ownerIds.includes(o.id)));
     if (recipients.length === 0) {
       return { sentCount: 0, createdPendingActions: 0 };
     }
@@ -122,13 +150,17 @@ export class ProactiveOwnerAlertsUseCase {
     const totalFreeHours = Math.round(
       gaps.gaps.reduce((sum, g) => sum + g.totalFreeMinutes, 0) / 60,
     );
+    const freeHoursToday = gaps.gaps
+      .filter((gap) => gap.date === summary.date)
+      .reduce((sum, gap) => sum + gap.totalFreeMinutes / 60, 0);
+    const suggestRecoveryToday = freeHoursToday >= RECOVERY_SUGGESTION_FREE_HOURS;
 
     // Seleciona clientes da fila de espera ou sumidos para eventual preenchimento com 1 "Sim".
     const candidateMap = new Map<
       string,
       { id: string; name: string }
     >();
-    for (const w of gaps.waitlistCandidates) {
+    for (const w of suggestRecoveryToday ? [] : gaps.waitlistCandidates) {
       if (!candidateMap.has(w.clientId)) {
         candidateMap.set(w.clientId, { id: w.clientId, name: w.clientName });
       }
@@ -142,13 +174,21 @@ export class ProactiveOwnerAlertsUseCase {
     const recoveryClients = Array.from(candidateMap.values());
 
     const baseLines = [
-      `Bom dia! ☀️ *Briefing Executivo — ${summary.companyName}* (${summary.date})`,
+      `Bom dia! ☀️ *Resumo da Manhã — ${summary.companyName}* (${summary.date})`,
       "",
       `• Confirmados hoje: *${summary.confirmedRemainingCount}* (pendentes: ${summary.pendingCount})`,
       `• Faturamento previsto hoje: *${formatBrl(summary.projectedRemainingRevenueCents + summary.realizedRevenueCents)}*`,
-      `• Comparativo semana anterior: *${summary.revenueDeltaPercent >= 0 ? "+" : ""}${summary.revenueDeltaPercent}%*`,
+      summary.confirmedRemainingCount === 0 && summary.realizedRevenueCents === 0
+        ? "• Dia começando — agenda aberta para novos horários"
+        : summary.revenueDeltaPercent > -100
+          ? `• Faturamento em relação à semana passada: *${summary.revenueDeltaPercent >= 0 ? "+" : ""}${summary.revenueDeltaPercent}%*`
+          : "• Comparação de faturamento disponível após o movimento do dia",
       `• Horários vagos (hoje/amanhã): *${totalFreeHours}h livres*`,
     ];
+
+    if (suggestRecoveryToday) {
+      baseLines.push("", "Quer que eu busque clientes sumidos para preencher a agenda de hoje?");
+    }
 
     if (dueExpenses.length > 0) {
       const totalDueCents = dueExpenses.reduce((sum, e) => sum + e.amountCents, 0);
@@ -176,7 +216,7 @@ export class ProactiveOwnerAlertsUseCase {
 
       const lines = [...baseLines];
       if (totalFreeHours > 0 && recoveryClients.length > 0) {
-        const customMessage = `Olá {{first_name}}! 😊 Abriram horários hoje/amanhã na ${summary.companyName}. Quer que eu já garanta o seu horário?`;
+        const customMessage = `Olá {{first_name}}! 😊 Abriram horários ${suggestRecoveryToday ? "hoje" : "hoje e amanhã"} na ${summary.companyName}. Quer reservar um horário?`;
         await this.managerTools.proposeAction({
           companyId,
           channel: "WHATSAPP",
@@ -187,13 +227,13 @@ export class ProactiveOwnerAlertsUseCase {
             customMessage,
             clientIds: recoveryClients.map((c) => c.id),
           },
-          previewText: `Enviar convite de preenchimento de agenda para ${recoveryClients.length} cliente(s) (${totalFreeHours}h livres).`,
+          previewText: `Convidar ${recoveryClients.length} cliente(s) para ${suggestRecoveryToday ? "as vagas de hoje" : "as vagas de hoje e amanhã"}.`,
           now,
         });
         createdPendingActions += 1;
         lines.push(
           "",
-          `💡 Encontrei *${recoveryClients.length} cliente(s)* da fila/sumidos para preencher essas vagas. Quer que eu dispare os convites agora? Responda *Sim* para enviar.`,
+          `💡 Encontrei *${recoveryClients.length} cliente(s)* para essas vagas. Responda *Sim* para convidá-los.`,
         );
       }
 
@@ -226,10 +266,11 @@ export class ProactiveOwnerAlertsUseCase {
   public async sendNightlySummaryForCompany(
     companyId: string,
     now: Date = new Date(),
+    ownerIds?: readonly string[],
   ): Promise<{ sentCount: number }> {
     const owners =
       await this.ownerWhatsAppRepository.findVerifiedByCompany(companyId);
-    const recipients = owners.filter((o) => o.nightlySummaryEnabled);
+    const recipients = owners.filter((o) => o.nightlySummaryEnabled && (!ownerIds || ownerIds.includes(o.id)));
     if (recipients.length === 0) {
       return { sentCount: 0 };
     }
@@ -248,11 +289,11 @@ export class ProactiveOwnerAlertsUseCase {
       );
 
     const text = [
-      `🌙 *Fechamento Noturno — ${summary.companyName}* (${summary.date})`,
+      `🌙 *Resumo da Noite — ${summary.companyName}* (${summary.date})`,
       "",
-      `• Faturamento real do dia: *${formatBrl(summary.realizedRevenueCents)}* (Ticket médio: ${formatBrl(summary.averageTicketCents)})`,
+      `• Total recebido hoje: *${formatBrl(summary.realizedRevenueCents)}* (média por atendimento: ${formatBrl(summary.averageTicketCents)})`,
       `• Pagamentos: Pix ${formatBrl(summary.paymentBreakdownCents.pix)} | Cartão ${formatBrl(summary.paymentBreakdownCents.card)} | Dinheiro ${formatBrl(summary.paymentBreakdownCents.cash)}`,
-      `• Agenda: *${summary.completedCount} concluído(s)* vs. *${summary.noShowCount} falta(s)* (${summary.noShowRatePercent}% no-show)`,
+      `• Agenda: *${summary.completedCount} atendimento(s)* e *${summary.noShowCount} falta(s)* (${summary.noShowRatePercent}%)`,
       ...(goalLines.length > 0 ? ["", "🏆 *Metas da equipe (mês):*", ...goalLines] : []),
     ].join("\n");
 
@@ -684,61 +725,67 @@ export class ProactiveOwnerAlertsUseCase {
     const es = companyRows[0]?.timezone === "America/Caracas" || companyRows[0]?.currency === "VES";
     const companyName =
       companyRows[0]?.companyName || companyRows[0]?.name || (es ? "tu negocio" : "sua empresa");
-    const text = [
-      es ? `📦 *Inventario bajo · ${companyName}*` : `📦 *Estoque crítico · ${companyName}*`,
-      "",
-      ...products.map((product) => {
-        const average = Math.max(0, product.outgoing30d) / STOCK_LOOKBACK_DAYS;
-        const suggested = product.minStock - product.currentStock +
-          Math.max(1, Math.ceil(average * STOCK_REPLENISHMENT_DAYS));
-        const unit = STOCK_UNIT_LABELS[product.unit][es ? 1 : 0];
-        const stock = `${product.currentStock}${unit ? ` ${unit}` : ""}`;
-        const restock = `${suggested}${unit ? ` ${unit}` : ""}`;
-        const formattedAverage = average.toLocaleString(es ? "es" : "pt-BR", { maximumFractionDigits: 2 });
-        return es
-          ? `• *${product.name}*: quedan ${stock} (mínimo ${product.minStock}). Compra sugerida: ${restock}. Promedio diario de los últimos 30 días: ${formattedAverage}.`
-          : `• *${product.name}*: restam ${stock} (mínimo ${product.minStock}). Compra sugerida: ${restock}. Saída média diária nos últimos 30 dias: ${formattedAverage}.`;
-      }),
-      "",
-      es
-        ? "Cuando hagas la compra, envíame un audio con los artículos, el total y si ya pagaste o quedó pendiente. Así actualizo el inventario y registro el gasto."
-        : "Quando comprar, me mande um áudio dizendo os itens, o valor total e se já pagou (ou se ficou pendente) que eu atualizo o estoque e lanço a despesa para você.",
-    ].join("\n");
+    const alertedOwners = new Set<string>();
+    for (const product of products) {
+      const empty = product.currentStock === 0;
+      const level = empty ? "EMPTY" : "CRITICAL";
+      const title = es
+        ? empty ? "🚨 Sin existencias" : "⚠️ Inventario crítico"
+        : empty ? "🚨 Estoque zerado" : "⚠️ Estoque crítico";
+      const average = Math.max(0, product.outgoing30d) / STOCK_LOOKBACK_DAYS;
+      const suggested = product.minStock - product.currentStock +
+        Math.max(1, Math.ceil(average * STOCK_REPLENISHMENT_DAYS));
+      const unit = STOCK_UNIT_LABELS[product.unit][es ? 1 : 0];
+      const stock = `${product.currentStock}${unit ? ` ${unit}` : ""}`;
+      const restock = `${suggested}${unit ? ` ${unit}` : ""}`;
+      const formattedAverage = average.toLocaleString(es ? "es" : "pt-BR", { maximumFractionDigits: 2 });
+      const text = [
+        `${title} · *${companyName}*`,
+        "",
+        es
+          ? `*${product.name}*: quedan ${stock} (mínimo ${product.minStock}). Compra sugerida: ${restock}. Promedio diario de los últimos 30 días: ${formattedAverage}.`
+          : `*${product.name}*: restam ${stock} (mínimo ${product.minStock}). Compra sugerida: ${restock}. Saída média diária nos últimos 30 dias: ${formattedAverage}.`,
+        "",
+        es
+          ? "Cuando hagas la compra, envíame un audio con los artículos, el total y si ya pagaste o quedó pendiente. Así actualizo el inventario y registro el gasto."
+          : "Quando comprar, me mande um áudio dizendo os itens, o valor total e se já pagou (ou se ficou pendente) que eu atualizo o estoque e lanço a despesa para você.",
+      ].join("\n");
 
-    let alertedOwnersCount = 0;
-    for (const owner of recipients) {
-      const quota = await this.planQuotaGuard.checkCanSendOutbound(
-        companyId,
-        now,
-      );
-      if (!quota.allowed) continue;
+      for (const owner of recipients) {
+        const quota = await this.planQuotaGuard.checkCanSendOutbound(companyId, now);
+        if (!quota.allowed) continue;
 
-      try {
-        await this.whatsappGateway.sendText({
-          tenantId: companyId,
-          to: owner.phone,
-          text,
-          purpose: "RECEPTION",
+        const claim = await claimStockAlert({
+          companyId, inventoryItemId: product.id, ownerPhoneId: owner.id, level,
         });
-        await this.planQuotaGuard.recordAiUsage({
-          tenantId: companyId,
-          feature: "INSIGHTS",
-          model: "owner-low-stock-alert",
-          promptTokens: 0,
-          completionTokens: 0,
-          incrementOutbound: true,
-          metadata: {
-            ownerPhoneId: owner.id,
-            productIds: products.map((p) => p.id),
-          },
-          now,
-        });
-        alertedOwnersCount += 1;
-      } catch {
-        // Isola falha individual para não interromper os demais gestores.
+        if (!claim) continue;
+
+        try {
+          await this.whatsappGateway.sendText({ tenantId: companyId, to: owner.phone, text, purpose: "RECEPTION" });
+        } catch (error) {
+          // Um erro de transporte pode ocorrer após o provedor aceitar a mensagem.
+          console.error("Falha no envio de alerta de estoque", { companyId, inventoryItemId: product.id, level, error });
+          continue;
+        }
+
+        alertedOwners.add(owner.id);
+        try {
+          await this.planQuotaGuard.recordAiUsage({
+            tenantId: companyId,
+            feature: "INSIGHTS",
+            model: "owner-low-stock-alert",
+            promptTokens: 0,
+            completionTokens: 0,
+            incrementOutbound: true,
+            metadata: { ownerPhoneId: owner.id, productIds: [product.id], level },
+            now,
+          });
+        } catch (error) {
+          console.error("Falha ao registrar uso após envio de alerta de estoque", error);
+        }
       }
     }
 
-    return { alertedOwnersCount, lowStockItemsCount: products.length };
+    return { alertedOwnersCount: alertedOwners.size, lowStockItemsCount: products.length };
   }
 }

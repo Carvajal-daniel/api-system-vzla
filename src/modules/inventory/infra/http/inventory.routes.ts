@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { authenticate, authorizeRoles } from "../../../../shared/http/auth/authenticate.js";
 import { CollectionsError, PAYMENT_METHODS } from "../../../finance/domain/collections.js";
+import { ProactiveOwnerAlertsUseCase } from "../../../intelligence/application/use-cases/proactive-owner-alerts.use-case.js";
 import { ManageInventory } from "../../application/manage-inventory.js";
 import type { EditItem } from "../../domain/inventory.js";
 import { inventoryCategories, inventoryUnits, movementTypes } from "../../domain/inventory.js";
@@ -16,6 +17,7 @@ const requestKey = z.uuid();
 const text = (length: number) => z.string().trim().max(length).nullish().transform((value) => value || null);
 const itemInput = z.object({
   name: z.string().trim().min(1).max(240), sku: text(80), category: z.enum(inventoryCategories),
+  description: z.string().trim().max(1000).nullable().optional(),
   unit: z.enum(inventoryUnits), minStock: nonnegative.default(0), costPriceCents: nonnegative,
   salePriceCents: nonnegative.nullish().transform((value) => value ?? null), initialStock: nonnegative.default(0),
 });
@@ -41,7 +43,10 @@ function actor(request: FastifyRequest) {
 }
 
 export async function inventoryRoutes(app: FastifyInstance) {
-  const inventory = new ManageInventory(new DrizzleInventoryRepository());
+  const inventory = new ManageInventory(
+    new DrizzleInventoryRepository(),
+    new ProactiveOwnerAlertsUseCase(),
+  );
   const policy = { preHandler: [authenticate, authorizeRoles("OWNER")], schema: {
     tags: ["Inventory (Owner)"], security: [{ bearerAuth: [] }],
   } };

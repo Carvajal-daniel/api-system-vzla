@@ -81,15 +81,55 @@ export async function outflowRoutes(app: FastifyInstance) {
     const input = z.object({ requestKey: z.uuid(), rows: z.array(expenseImport).min(1).max(500) }).parse(request.body);
     return reply.status(201).send(await expenses.import(actor(request), input.requestKey, input.rows));
   });
-  app.patch("/finance/expenses/:id", policy, async (request) => {
+  app.patch("/finance/expenses/:id", {
+    ...policy,
+    schema: {
+      ...policy.schema,
+      summary: "Edit an existing financial expense (description, amount, payment method, date and paid/pending status)",
+    },
+  }, async (request) => {
+    const currentActor = actor(request);
+    const expenseId = id.parse(request.params).id;
     const parsed = expenseEdit.parse(request.body);
     const changes: ExpenseEdit = Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== undefined));
-    return expenses.edit(actor(request), id.parse(request.params).id, changes);
+    const updated = await expenses.edit(currentActor, expenseId, changes);
+    // Registro de auditoria operacional de edição de despesa (sem expor dados sensíveis).
+    request.log.info(
+      {
+        auditEvent: "FINANCE_EXPENSE_EDITED",
+        companyId: currentActor.companyId,
+        actorId: currentActor.role === "OWNER" ? currentActor.userId : currentActor.collaboratorId,
+        expenseId,
+        status: updated.status,
+        amountCents: updated.amountCents,
+        paymentMethod: updated.paymentMethod,
+      },
+      "Despesa financeira editada pelo proprietário.",
+    );
+    return updated;
   });
   app.patch("/finance/expenses/:id/pay", policy, async (request) =>
     expenses.pay(actor(request), id.parse(request.params).id, z.object(payment).parse(request.body)));
-  app.delete("/finance/expenses/:id", policy, async (request, reply) => {
-    await expenses.remove(actor(request), id.parse(request.params).id);
+  app.delete("/finance/expenses/:id", {
+    ...policy,
+    schema: {
+      ...policy.schema,
+      summary: "Delete/reverse a financial expense (blocked only for direct manual inventory movements)",
+    },
+  }, async (request, reply) => {
+    const currentActor = actor(request);
+    const expenseId = id.parse(request.params).id;
+    await expenses.remove(currentActor, expenseId);
+    // Registro de auditoria operacional de exclusão/estorno de despesa.
+    request.log.info(
+      {
+        auditEvent: "FINANCE_EXPENSE_DELETED",
+        companyId: currentActor.companyId,
+        actorId: currentActor.role === "OWNER" ? currentActor.userId : currentActor.collaboratorId,
+        expenseId,
+      },
+      "Despesa financeira excluída/estornada pelo proprietário.",
+    );
     return reply.status(204).send();
   });
   app.get("/finance/commission-deductions", policy, async (request) => ({

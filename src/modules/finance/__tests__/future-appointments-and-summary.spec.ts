@@ -10,19 +10,20 @@ function makeAppointment(overrides: {
   grossInCents?: number;
   commissionPercentage?: number;
 }) {
-  return Appointment.create({
+  const appt = Appointment.create({
     companyId: "11111111-1111-4111-8111-111111111111",
     collaboratorId: "22222222-2222-4222-8222-222222222222",
     serviceId: "33333333-3333-4333-8333-333333333333",
     clientName: "Cliente Teste",
     clientPhone: "11999999999",
     startsAt: overrides.startsAt,
-    initialStatus: "CONFIRMED",
     serviceNameSnapshot: "Corte",
     servicePriceInCentsSnapshot: overrides.grossInCents ?? 10_000,
     serviceDurationMinutesSnapshot: 30,
     commissionPercentageSnapshot: overrides.commissionPercentage ?? 40,
   });
+  appt.transitionStatus("CONFIRMED");
+  return appt;
 }
 
 // Reproduz exatamente a regra de classificação usada em GET /finance/summary (Dashboard e PDF).

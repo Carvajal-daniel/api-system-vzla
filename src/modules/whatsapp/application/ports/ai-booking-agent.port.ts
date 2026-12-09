@@ -153,6 +153,13 @@ export interface AiBookingCompanyContext {
   aiSystemPrompt: string | null;
   services: AiBookingServiceSummary[];
   collaborators: AiBookingCollaboratorSummary[];
+  products?: {
+    name: string;
+    description: string | null;
+    salePriceCents: number | null;
+    available: boolean;
+  }[];
+  currency?: "BRL" | "USD" | "VES";
   subscriptionPlans?: AiBookingSubscriptionPlansResult;
   operationalRules?: AiBookingOperationalRules;
   depositPolicy?: {

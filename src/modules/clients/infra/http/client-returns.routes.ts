@@ -219,7 +219,7 @@ export async function clientReturnsRoutes(app: FastifyInstance): Promise<void> {
               notes: payload.notes
                 ? `Retorno programado | ${payload.notes}`
                 : "Retorno programado",
-              initialStatus: "CONFIRMED",
+              initialStatus: "PENDING",
             });
             prebookedAppointmentId = created.id;
             effectiveStatus = "PREBOOKED";

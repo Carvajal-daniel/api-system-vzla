@@ -70,12 +70,14 @@ describe.skipIf(!process.env.PHASE_1_TEST_DATABASE_URL)("Phase 1 on PostgreSQL",
   }
 
   function appointment(minutes: number, clientPhone = phone, collaboratorId = collaboratorIds[0]) {
-    return Appointment.create({
+    const appt = Appointment.create({
       companyId, collaboratorId, serviceId, clientPhone, clientName: "Cliente Teste",
-      startsAt: new Date(now.getTime() + minutes * 60_000), initialStatus: "CONFIRMED",
+      startsAt: new Date(now.getTime() + minutes * 60_000),
       serviceNameSnapshot: "Corte", servicePriceInCentsSnapshot: 5000, serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 30,
     });
+    appt.transitionStatus("CONFIRMED");
+    return appt;
   }
 
   it("serializes concurrent bookings by the same subscriber across professionals and replaces the previous active booking", async () => {

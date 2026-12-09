@@ -1,5 +1,6 @@
 import type { ActorContext } from "../../../shared/auth/actor-context.js";
 import { CollectionsError } from "../../finance/domain/collections.js";
+import type { OnOrderClosedLowStockHook } from "../../finance/application/orders.use-cases.js";
 import type { EditItem, ItemFilters, MovementFilters, MovementInput, NewItem } from "../domain/inventory.js";
 
 export interface InventoryRepository {
@@ -9,13 +10,16 @@ export interface InventoryRepository {
   archiveItem(companyId: string, id: string): Promise<void>;
   importItems(companyId: string, key: string, items: NewItem[]): Promise<{ imported: number }>;
   listMovements(companyId: string, filters: MovementFilters): Promise<unknown>;
-  recordMovement(companyId: string, input: MovementInput): Promise<unknown>;
+  recordMovement(companyId: string, input: MovementInput): Promise<{ movement: unknown; lowStock: boolean }>;
   reverseMovement(companyId: string, id: string): Promise<unknown>;
   summary(companyId: string): Promise<unknown>;
 }
 
 export class ManageInventory {
-  constructor(private readonly repository: InventoryRepository) {}
+  constructor(
+    private readonly repository: InventoryRepository,
+    private readonly lowStockHook?: OnOrderClosedLowStockHook,
+  ) {}
 
   private company(actor: ActorContext) {
     if (actor.role !== "OWNER") throw new CollectionsError("FORBIDDEN", "FINANCE_OWNER_REQUIRED");
@@ -53,6 +57,15 @@ export class ManageInventory {
         (input.postExpense && input.movementType !== "PURCHASE_IN")) {
       throw new CollectionsError("VALIDATION", "INVENTORY_MOVEMENT_FIELDS");
     }
-    return this.repository.recordMovement(company, input);
+    return this.repository.recordMovement(company, input).then(async ({ movement, lowStock }) => {
+      if (lowStock && this.lowStockHook) {
+        try {
+          await this.lowStockHook.onLowStockAfterOrderClosed({ companyId: company, productIds: [input.itemId] });
+        } catch (error) {
+          console.error("Falha ao enviar alerta de estoque após saída manual", error);
+        }
+      }
+      return movement;
+    });
   }
 }

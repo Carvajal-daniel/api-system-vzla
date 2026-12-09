@@ -261,7 +261,7 @@ export class ProcessPaymentWebhookUseCase {
         );
         return {
           payloadText,
-          idempotencyKey: `pix-paid:${target.chargeId ?? target.referenceId}`,
+          idempotencyKey: `pix-paid:appointment:${appt?.id ?? target.referenceId}`,
         };
       },
       renderClubWelcomeText: (details) => {

@@ -41,6 +41,7 @@ import {
 import { decryptPaymentSecret, encryptPaymentSecret } from "../gateways/payment-secrets.js";
 import { encodePixCode } from "../gateways/pix-code.js";
 import { SandboxPaymentAdapter } from "../gateways/sandbox-payment.adapter.js";
+import { enqueueDepositConfirmedOutbox } from "./deposit-confirmation-notifier.js";
 import { ClientSubscriptionTable, CompanyPaymentConfigTable, PaymentChargeTable, PaymentWebhookEventTable } from "./schema/payments-schema.js";
 
 export type PaymentTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -230,6 +231,7 @@ export class PaymentsRepository {
   constructor(
     private readonly transport: typeof fetch = fetch,
     private readonly clubWelcomeNotifier?: ClubSubscriptionWelcomePort,
+    private readonly onDepositConfirmedFlush?: () => Promise<unknown>,
   ) {}
 
   listPlans(companyId: string) {
@@ -891,14 +893,14 @@ export class PaymentsRepository {
       const company = await tenant(tx, companyId);
       const config = await ensureFreshMercadoPagoConfig(tx, await configuration(tx, companyId), this.transport);
       if (company.currency !== "BRL") throw paymentConflict("PAYMENT_CURRENCY_UNSUPPORTED", "Pagamentos online usam BRL.");
-      if (!config.enableClubCheckout) {
+      if (input.referenceType === "SUBSCRIPTION" && !config.enableClubCheckout) {
         throw paymentConflict("CLUB_CHECKOUT_DISABLED", "O checkout online do Clube VIP está desativado para esta empresa.");
       }
+      if (input.referenceType === "APPOINTMENT_DEPOSIT" && !config.enablePixDeposit) {
+        throw paymentConflict("PIX_DEPOSIT_DISABLED", "O pagamento de sinal via Pix está desativado para esta empresa.");
+      }
       const client = await clientFor(tx, companyId, input.clientId);
-      if (config.paymentProvider === "MERCADO_PAGO") {
-        if (input.referenceType === "APPOINTMENT_DEPOSIT") {
-          throw paymentConflict("MERCADO_PAGO_DEPOSIT_EXPIRY_UNSUPPORTED", "O Pix do Mercado Pago tem validade mínima de 30 minutos.");
-        }
+      if (config.paymentProvider === "MERCADO_PAGO" && input.referenceType !== "APPOINTMENT_DEPOSIT") {
         mercadoPagoPayerEmail(client);
       }
       const ref = await this.referenceAmount(tx, companyId, input, client.phone, now);
@@ -928,16 +930,41 @@ export class PaymentsRepository {
       } else if (pending) {
         await tx.update(PaymentChargeTable).set({ status: "EXPIRED" }).where(eq(PaymentChargeTable.id, pending.id));
       }
-      if (config.paymentProvider === "NONE" && (!config.staticPixKey || input.referenceType !== "ORDER")) {
+      const isDeposit = input.referenceType === "APPOINTMENT_DEPOSIT";
+      const hasExternalCredentials =
+        (config.paymentProvider === "ASAAS" || config.paymentProvider === "MERCADO_PAGO") &&
+        Boolean(config.providerApiKeyEncrypted);
+      const canUseDepositInternalFallback =
+        isDeposit &&
+        (Boolean(config.staticPixKey) || sandboxAllowed() || config.environment === "SANDBOX");
+
+      if (config.paymentProvider === "NONE" && !config.staticPixKey && !canUseDepositInternalFallback) {
         throw paymentConflict("PAYMENT_PROVIDER_UNAVAILABLE", "Configure um provedor de pagamentos ativo.");
       }
-      if (config.paymentProvider !== "NONE") gateway(config);
+      if (config.paymentProvider === "NONE" && config.staticPixKey && input.referenceType !== "ORDER" && !isDeposit) {
+        throw paymentConflict("PAYMENT_PROVIDER_UNAVAILABLE", "Configure um provedor de pagamentos ativo.");
+      }
+      if (config.paymentProvider !== "NONE" && !canUseDepositInternalFallback) {
+        gateway(config);
+      }
+
+      const effectiveProvider =
+        config.paymentProvider === "NONE"
+          ? config.staticPixKey
+            ? "NONE"
+            : "SANDBOX"
+          : config.paymentProvider !== "SANDBOX" && !hasExternalCredentials && canUseDepositInternalFallback
+            ? config.staticPixKey
+              ? "NONE"
+              : "SANDBOX"
+            : config.paymentProvider;
+
       const [charge] = await tx.insert(PaymentChargeTable).values({
         companyId, referenceType: input.referenceType, referenceId: input.referenceId,
-        clientId: client.id, amountCents: ref.amountCents, paymentProvider: config.paymentProvider,
-        txid: randomUUID(), method: config.paymentProvider === "NONE" ||
-          (config.paymentProvider === "ASAAS" && input.referenceType === "APPOINTMENT_DEPOSIT") ? "PIX_STATIC" : "PIX_DYNAMIC",
-        expiresAt: new Date(now.getTime() + (input.referenceType === "APPOINTMENT_DEPOSIT" ? 900_000 : 86_400_000)),
+        clientId: client.id, amountCents: ref.amountCents, paymentProvider: effectiveProvider,
+        txid: randomUUID(), method: effectiveProvider === "NONE" ||
+          (effectiveProvider === "ASAAS" && isDeposit) ? "PIX_STATIC" : "PIX_DYNAMIC",
+        expiresAt: new Date(now.getTime() + (isDeposit ? 900_000 : 86_400_000)),
       }).returning();
       return { charge: charge!, company, config, client, ref };
     });
@@ -950,14 +977,41 @@ export class PaymentsRepository {
       }
       if (charge.pixCopyPaste) return charge;
       const { config, company, client, ref } = reserved;
-      const qr = config.paymentProvider === "NONE"
-        ? await encodePixCode(config.staticPixKey!, company.companyName, charge.amountCents, charge.txid)
-        : await gateway(config, this.transport).createDynamicPixCharge({
-          txid: charge.txid, customer: { ...client, document: input.document },
-          amountCents: charge.amountCents, dueDate: ref.dueDate ?? localDay(new Date(), company.timezone),
-          expiresAt: charge.expiresAt!, shortExpiry: input.referenceType === "APPOINTMENT_DEPOSIT",
-          pixKey: config.staticPixKey, merchantName: company.companyName, externalSubscriptionId: ref.externalSubscriptionId,
-        });
+      const isDeposit = input.referenceType === "APPOINTMENT_DEPOSIT";
+      const chargePayload = {
+        txid: charge.txid,
+        customer: { ...client, document: input.document },
+        amountCents: charge.amountCents,
+        dueDate: ref.dueDate ?? localDay(new Date(), company.timezone),
+        expiresAt: charge.expiresAt!,
+        shortExpiry: isDeposit,
+        pixKey: config.staticPixKey,
+        merchantName: company.companyName,
+        externalSubscriptionId: ref.externalSubscriptionId,
+      };
+      const generateDepositInternalFallback = async () =>
+        config.staticPixKey
+          ? encodePixCode(config.staticPixKey, company.companyName, charge.amountCents, charge.txid)
+          : sandbox.createDynamicPixCharge(chargePayload);
+
+      let qr;
+      if (charge.paymentProvider === "NONE") {
+        qr = await encodePixCode(config.staticPixKey!, company.companyName, charge.amountCents, charge.txid);
+      } else if (charge.paymentProvider === "SANDBOX") {
+        qr = await sandbox.createDynamicPixCharge(chargePayload);
+      } else {
+        try {
+          qr = await gateway(config, this.transport).createDynamicPixCharge(chargePayload);
+        } catch (providerError) {
+          // Em modo SANDBOX, ambiente de teste/dev ou quando há chave Pix estática configurada,
+          // evita abortar a pré-reserva de sinal na Recepcionista IA usando o fallback interno da plataforma.
+          if (isDeposit && (config.environment === "SANDBOX" || sandboxAllowed() || Boolean(config.staticPixKey))) {
+            qr = await generateDepositInternalFallback();
+          } else {
+            throw providerError;
+          }
+        }
+      }
       const [updated] = await tx.update(PaymentChargeTable).set(qr).where(eq(PaymentChargeTable.id, charge.id)).returning();
       return updated!;
     });
@@ -1073,6 +1127,7 @@ export class PaymentsRepository {
 
   private async settle(provider: PaymentProvider, event: GatewayPaymentEvent, signature?: string, trustedCompanyId?: string) {
     let welcomePayload: ClubSubscriptionWelcomePayload | null = null;
+    let depositOutboxCreated = false;
     const outcome = await db.transaction(async (tx) => {
       const [initial] = await tx.select().from(PaymentChargeTable).where(and(
         eq(PaymentChargeTable.paymentProvider, provider),
@@ -1147,7 +1202,20 @@ export class PaymentsRepository {
         welcomePayload = await this.activateSubscription(tx, companyId, charge!.referenceId, event);
       }
       if (charge!.referenceType === "APPOINTMENT_DEPOSIT") {
-        await this.confirmDeposit(tx, companyId, charge!.referenceId, event.paidAt, charge!.amountCents);
+        const confirmedAppt = await this.confirmDeposit(tx, companyId, charge!.referenceId, event.paidAt, charge!.amountCents);
+        const outbox = await enqueueDepositConfirmedOutbox(tx, {
+          companyId,
+          appointmentId: confirmedAppt.id,
+          clientName: confirmedAppt.clientName,
+          clientPhone: confirmedAppt.clientPhone,
+          serviceName: confirmedAppt.serviceNameSnapshot,
+          servicePriceCents: confirmedAppt.servicePriceInCentsSnapshot,
+          collaboratorId: confirmedAppt.collaboratorId,
+          startsAt: confirmedAppt.startsAt,
+          depositPaidCents: charge!.amountCents,
+          paidAt: event.paidAt,
+        });
+        depositOutboxCreated = outbox.created;
       }
       return { processed: true };
     });
@@ -1155,6 +1223,10 @@ export class PaymentsRepository {
     // Dispara mensagem comemorativa via WhatsApp fora da transação SQL (best-effort) para nunca bloquear ou reverter o webhook.
     if (outcome.processed && welcomePayload && this.clubWelcomeNotifier) {
       await this.clubWelcomeNotifier.notifySubscriptionActivated(welcomePayload).catch(() => undefined);
+    }
+    // Dispara envio imediato da confirmação de sinal Pix via WhatsApp fora da transação SQL (best-effort).
+    if (outcome.processed && depositOutboxCreated && this.onDepositConfirmedFlush) {
+      await this.onDepositConfirmedFlush().catch(() => undefined);
     }
     return outcome;
   }
@@ -1250,7 +1322,12 @@ export class PaymentsRepository {
       sql`${AppointmentTable.startsAt} > now()`,
     )).returning({
       id: AppointmentTable.id,
+      clientName: AppointmentTable.clientName,
       clientPhone: AppointmentTable.clientPhone,
+      serviceNameSnapshot: AppointmentTable.serviceNameSnapshot,
+      servicePriceInCentsSnapshot: AppointmentTable.servicePriceInCentsSnapshot,
+      collaboratorId: AppointmentTable.collaboratorId,
+      startsAt: AppointmentTable.startsAt,
       replacesAppointmentId: AppointmentTable.replacesAppointmentId,
     });
     if (!appointment) throw paymentConflict("DEPOSIT_APPOINTMENT_CHANGED", "A pré-reserva não está mais disponível.");
@@ -1270,5 +1347,6 @@ export class PaymentsRepository {
 
     // A confirmação do sinal Pix NÃO altera o modo da conversa no WhatsApp: a Recepcionista IA
     // permanece em AI_AUTOPILOT para continuar atendendo o cliente (pauseAiAfterBooking é ignorada).
+    return appointment;
   }
 }

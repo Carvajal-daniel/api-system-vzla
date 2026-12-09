@@ -326,7 +326,7 @@ export class PublicPortalService {
       startsAt: input.startsAt,
       clientName: trimmedName,
       clientPhone: client.phone,
-      initialStatus: shouldChargeDeposit ? "PENDING" : "CONFIRMED",
+      initialStatus: "PENDING",
       payFullPrice: !coveredByClub,
       publicDetails: {
         clientData: input.clientData ?? {},

@@ -9,6 +9,8 @@ export interface OwnerWhatsAppRecord {
   verificationAttempts: number;
   dailyBriefingEnabled: boolean;
   nightlySummaryEnabled: boolean;
+  dailyBriefingTime: string;
+  nightlySummaryTime: string;
   realtimeAlertsEnabled: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -23,6 +25,8 @@ export interface OwnerWhatsAppPublicDTO {
   verifiedAt: string | null;
   dailyBriefingEnabled: boolean;
   nightlySummaryEnabled: boolean;
+  dailyBriefingTime: string;
+  nightlySummaryTime: string;
   realtimeAlertsEnabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -44,6 +48,8 @@ export interface UpdateOwnerWhatsAppPreferencesInput {
   label?: string | undefined;
   dailyBriefingEnabled?: boolean | undefined;
   nightlySummaryEnabled?: boolean | undefined;
+  dailyBriefingTime?: string | undefined;
+  nightlySummaryTime?: string | undefined;
   realtimeAlertsEnabled?: boolean | undefined;
   now: Date;
 }

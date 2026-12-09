@@ -50,6 +50,7 @@ import {
   InventoryItemTable,
   InventoryMovementTable,
 } from "../../../inventory/infra/database/schema/inventory-schema.js";
+import { NotificationsTable } from "../../../notifications/infra/database/schema/notifications-schema.js";
 import { ServiceTable } from "../../../services/infra/database/schema/services-schema.js";
 import { LoyaltyService } from "../../../loyalty/application/loyalty.service.js";
 import { PostVisitSurveyV2Service } from "../../../operations/application/post-visit-survey-v2.service.js";
@@ -239,6 +240,7 @@ export interface FinancialAndCommissionsSummaryResult {
 
 export interface InventoryStatusResult {
   companyId: string;
+  catalogItems: Array<{ id: string; name: string; sku: string | null; unit: string }>;
   totalActiveItems: number;
   lowStockCount: number;
   outOfStockCount: number;
@@ -473,6 +475,8 @@ type PurchaseLine = {
   name: string;
   quantity: number;
   unitCostCents: number | null;
+  salePriceCents?: number | null;
+  resultingStock?: number;
   category: typeof InventoryItemTable.$inferSelect.category;
   unit: typeof InventoryItemTable.$inferSelect.unit;
 };
@@ -488,14 +492,90 @@ type StockPurchase = {
   language: CopilotLanguage;
 };
 
-function purchaseItemKey(name: string) {
-  return normalizeTextKey(name).replace(/\s+/g, " ").replace(/\b([a-z]{4,})s\b/g, "$1");
+const PURCHASE_ITEM_CONNECTIVES = new Set(["de", "da", "do", "das", "dos", "para", "com", "pos"]);
+
+function purchaseItemTerms(name: string) {
+  const measures = new Set<string>();
+  const words = normalizeTextKey(name).replace(/\b(\d+(?:[.,]\d+)?)\s*(ml|kg|g|l)\b/g, (_, amount: string, unit: string) => {
+    const value = Number(amount.replace(",", "."));
+    measures.add(unit === "l" ? `${value * 1000}ml` : unit === "kg" ? `${value * 1000}g` : `${value}${unit}`);
+    return " ";
+  });
+  const tokens = new Set((words.match(/[a-z0-9]+/g) ?? [])
+    .filter((word) => !PURCHASE_ITEM_CONNECTIVES.has(word))
+    .map((word) => word.replace(/^([a-z]{4,})s$/, "$1")));
+  return { tokens, measures };
 }
 
-function purchaseItemCategory(name: string): PurchaseLine["category"] {
-  return /\b(?:laminas?|navajas?|golas?|talcos?|descartaveis|descartavel|desechables?|luvas?|guantes?|toalhas?|toallas?)\b/.test(normalizeTextKey(name))
-    ? "INTERNAL_SUPPLY"
-    : "RESALE_PRODUCT";
+function purchaseItemMatches<T extends { name: string }>(name: string, catalog: T[]): T[] {
+  const query = purchaseItemTerms(name);
+  if (query.tokens.size === 0) return catalog.filter((row) => normalizeTextKey(row.name) === normalizeTextKey(name));
+  const candidates = catalog.flatMap((row) => {
+    const product = purchaseItemTerms(row.name);
+    const measureOverlap = [...query.measures].filter((measure) => product.measures.has(measure)).length;
+    if (query.measures.size && product.measures.size && measureOverlap !== query.measures.size) return [];
+    const overlap = [...query.tokens].filter((token) => product.tokens.has(token)).length;
+    if (overlap !== query.tokens.size) return [];
+    return [{ row, exact: query.tokens.size === product.tokens.size, measureOverlap }];
+  });
+  const measured = candidates.filter((candidate) => candidate.measureOverlap > 0);
+  const compatible = measured.length ? measured : candidates;
+  const exact = compatible.filter((candidate) => candidate.exact);
+  return (query.tokens.size > 1 && exact.length ? exact : compatible).map(({ row }) => row);
+}
+
+function normalizePurchaseItemCategory(
+  value: unknown,
+): PurchaseLine["category"] | undefined {
+  if (typeof value !== "string") return undefined;
+  const key = normalizeTextKey(value).replace(/\s+/g, "_");
+  if (
+    key === "resale_product" ||
+    key === "resale" ||
+    key === "revenda" ||
+    key === "reventa" ||
+    key === "venda" ||
+    key === "venta"
+  ) {
+    return "RESALE_PRODUCT";
+  }
+  if (
+    key === "internal_supply" ||
+    key === "internal" ||
+    key === "insumo" ||
+    key === "insumo_interno" ||
+    key === "uso_interno" ||
+    key === "consumo_interno"
+  ) {
+    return "INTERNAL_SUPPLY";
+  }
+  return undefined;
+}
+
+function purchaseMoneyFormatter(purchase: Pick<StockPurchase, "language" | "currency">) {
+  return new Intl.NumberFormat(purchase.language === "es" ? "es" : "pt-BR", {
+    style: "currency", currency: purchase.currency,
+  });
+}
+
+function purchaseLinePreview(item: PurchaseLine, purchase: StockPurchase) {
+  const es = purchase.language === "es";
+  const format = purchaseMoneyFormatter(purchase);
+  const stockQuantity = (quantity: number) => {
+    const unit = item.unit === "BOX"
+      ? (es ? (quantity === 1 ? "caja" : "cajas") : (quantity === 1 ? "caixa" : "caixas"))
+      : item.unit === "OTHER" ? "" : item.unit;
+    return `${quantity} ${unit}`.trim();
+  };
+  const action = item.itemId ? (es ? "Reponer" : "Repor") : (es ? "Registrar producto nuevo" : "Cadastrar novo produto");
+  const stock = item.itemId && item.resultingStock !== undefined
+    ? `+${stockQuantity(item.quantity)} → total ${stockQuantity(item.resultingStock)}`
+    : stockQuantity(item.quantity);
+  const priceText = [
+    item.unitCostCents == null ? null : `${es ? "Costo unitario" : "Custo unitário"}: ${format.format(item.unitCostCents / 100)}`,
+    item.salePriceCents == null ? null : `${es ? "Precio de reventa" : "Preço de revenda"}: ${format.format(item.salePriceCents / 100)}`,
+  ].filter(Boolean).join(" · ");
+  return { previewText: `${action}: ${item.name} (${stock})`, priceText };
 }
 
 function purchasePreview(purchase: StockPurchase) {
@@ -507,11 +587,13 @@ function purchasePreview(purchase: StockPurchase) {
   const groups = (["RESALE_PRODUCT", "INTERNAL_SUPPLY"] as const).flatMap((category) => {
     const items = purchase.items.filter((item) => item.category === category);
     if (!items.length) return [];
-    return [`${labels[category]}: ${items.map((item) => `${item.quantity} × ${item.name}${item.unit === "BOX" ? (es ? " (cajas)" : " (caixas)") : ""}`).join(", ")}`];
+    const lines = items.flatMap((item) => {
+      const { previewText, priceText } = purchaseLinePreview(item, purchase);
+      return priceText ? [previewText, priceText] : [previewText];
+    });
+    return [`${labels[category]}:\n${lines.join("\n")}`];
   });
-  const amount = new Intl.NumberFormat(es ? "es" : "pt-BR", {
-    style: "currency", currency: purchase.currency,
-  }).format(purchase.amountCents / 100);
+  const amount = purchaseMoneyFormatter(purchase).format(purchase.amountCents / 100);
   return humanizeCopilotText([
     es ? "Compra de inventario" : "Compra de Estoque",
     ...groups,
@@ -1765,6 +1847,7 @@ export class ManagerToolsService {
     return {
       companyId,
       totalActiveItems: items.length,
+      catalogItems: items.map(({ id, name, sku, unit }) => ({ id, name, sku, unit })),
       lowStockCount: lowStockItems.length,
       outOfStockCount,
       lowStockItems: lowStockItems.slice(0, 20),
@@ -2262,7 +2345,7 @@ export class ManagerToolsService {
       throw invalid("Informe os itens e as quantidades (até 100 itens por compra).", "Indica los artículos y sus cantidades (hasta 100 artículos por compra).");
     }
     const rawItems = input.items.map((raw) => {
-      const { name, quantity, unitCost, unit } = (raw ?? {}) as Record<string, unknown>;
+      const { name, quantity, unitCost, salePrice, unit, itemId, sku, category } = (raw ?? {}) as Record<string, unknown>;
       const cleanName = typeof name === "string" ? name.trim() : "";
       if (!cleanName || typeof quantity !== "number" || !Number.isInteger(quantity) ||
         quantity < 1 || quantity > MAX_DATABASE_INTEGER) {
@@ -2273,7 +2356,18 @@ export class ManagerToolsService {
         unitCostCents * quantity > MAX_DATABASE_INTEGER)) {
         throw invalid("Confirme o preço unitário de cada item informado.", "Confirma el precio unitario de cada artículo indicado.");
       }
-      return { name: cleanName, quantity, unitCostCents, unit: unit === "BOX" ? "BOX" as const : undefined };
+      const salePriceCents = salePrice == null ? null : parseMoneyToCents(salePrice);
+      if (salePriceCents !== null && (!Number.isInteger(salePriceCents) || salePriceCents < 0 ||
+        salePriceCents > MAX_DATABASE_INTEGER)) {
+        throw invalid("Confirme o preço de revenda de cada item informado.", "Confirma el precio de reventa de cada artículo indicado.");
+      }
+      return {
+        name: cleanName, quantity, unitCostCents, salePriceCents,
+        unit: unit === "BOX" ? "BOX" as const : undefined,
+        itemId: typeof itemId === "string" ? itemId.trim() : undefined,
+        sku: typeof sku === "string" ? sku.trim().toLowerCase() : undefined,
+        category: normalizePurchaseItemCategory(category),
+      };
     });
     const allCostsKnown = rawItems.every((item) => item.unitCostCents !== null);
     const itemTotal = rawItems.reduce((sum, item) => sum + item.quantity * (item.unitCostCents ?? 0), 0);
@@ -2291,11 +2385,17 @@ export class ManagerToolsService {
       }
       if (missingPayment) {
         questions.push(status === "PAID"
-          ? es ? "¿Con qué medio pagaste?" : "Qual foi a forma de pagamento?"
-          : es ? "¿Ya pagaste? Si fue así, ¿con qué medio? También puedes dejarla pendiente."
-            : "Você já pagou? Se sim, qual foi a forma de pagamento? Também pode deixar como pendente.");
+          ? es ? "¿Con qué medio pagaste (Pix, efectivo, tarjeta o transferencia)?" : "Qual foi a forma de pagamento (Pix, dinheiro, cartão de débito/crédito ou transferência)?"
+          : es ? "¿Esta compra ya fue pagada (Pix, efectivo o tarjeta) o quedó pendiente?"
+            : "Essa compra já foi paga (Pix, dinheiro ou cartão) ou ficou pendente?");
       }
-      throw invalid(questions.join(" "), questions.join(" "));
+      throw new ManagerToolsError(
+        questions.join(" "),
+        "VALIDATION",
+        missingPayment && Number.isInteger(amountCents) && amountCents > 0
+          ? "STOCK_PURCHASE_PAYMENT_REQUIRED"
+          : "INVALID_STOCK_PURCHASE",
+      );
     }
     if ((allCostsKnown && itemTotal !== amountCents) || itemTotal > amountCents) {
       throw invalid("Os preços informados e o total da compra não conferem. Pode confirmar os valores?", "Los precios indicados y el total de la compra no coinciden. ¿Puedes confirmar los importes?");
@@ -2318,21 +2418,92 @@ export class ManagerToolsService {
     ]);
     if (!company) throw invalid("Empresa não encontrada.", "Empresa no encontrada.");
 
-    const items: PurchaseLine[] = rawItems.map((item) => {
-      const namedMatches = catalog.filter((row) => purchaseItemKey(row.name) === purchaseItemKey(item.name));
-      const matches = namedMatches.filter((row) => !item.unit || row.unit === item.unit);
-      if (matches.length > 1) {
-        throw invalid(`Há mais de um cadastro para “${item.name}”. Qual item devo usar?`, `Hay más de un registro para “${item.name}”. ¿Cuál debo usar?`);
+    const projectedStock = new Map<string, number>();
+    const items: PurchaseLine[] = [];
+    const supplierName = typeof input.supplierName === "string" ? input.supplierName.trim() || null : null;
+    for (const item of rawItems) {
+      const findMatches = (rows: typeof catalog) => item.sku
+        ? rows.filter((row) => row.sku?.trim().toLowerCase() === item.sku)
+        : purchaseItemMatches(item.name, rows);
+      const compatible = findMatches(item.unit ? catalog.filter((row) => row.unit === item.unit) : catalog);
+      const otherUnits = item.unit && !compatible.length ? findMatches(catalog) : [];
+      if (compatible.length > 1 || otherUnits.length > 0) {
+        const options = (otherUnits.length ? otherUnits : compatible)
+          .map((row) => row.sku ? `${row.name} (SKU ${row.sku})` : row.name).join(", ");
+        const question = otherUnits.length
+          ? (es ? "¿Puedes confirmar el producto y la unidad?" : "Pode confirmar o produto e a unidade?")
+          : (es ? "¿Cuál de estos productos compraste?" : "Qual destes produtos você comprou?");
+        const money = purchaseMoneyFormatter({ language, currency: company.currency });
+        const recap = rawItems.map((row) => [
+          `${row.quantity}${row.unit === "BOX" ? (es ? " cajas de" : " caixas de") : " ×"} ${row.name}`,
+          row.unitCostCents === null ? null : `${es ? "costo unitario" : "custo unitário"} ${money.format(row.unitCostCents / 100)}`,
+          row.salePriceCents === null ? null : `${es ? "reventa" : "revenda"} ${money.format(row.salePriceCents / 100)}`,
+        ].filter(Boolean).join(" · "));
+        const message = [
+          `“${item.name}”: ${question} ${options}.`,
+          `Compra informada (${money.format(amountCents / 100)}, ${paymentLabel(status === "PAID" ? method : null, language, genericCard)}):`,
+          ...recap,
+          ...(dueDate ? [`${es ? "Vencimiento" : "Vencimento"}: ${dueDate.split("-").reverse().join("/")}`] : []),
+          ...(supplierName ? [`${es ? "Proveedor" : "Fornecedor"}: ${supplierName}`] : []),
+        ].join("\n");
+        throw new ManagerToolsError(message, "VALIDATION", "STOCK_PURCHASE_ITEM_AMBIGUOUS");
       }
-      const match = matches[0];
-      return {
-        ...item,
+      const match = compatible[0];
+      if ((item.itemId && item.itemId !== match?.id) || (item.sku && !match)) {
+        throw invalid(`Confirme o nome ou o SKU de “${item.name}” no catálogo.`, `Confirma el nombre o el SKU de “${item.name}” en el catálogo.`);
+      }
+      const unit = match?.unit ?? item.unit ?? "UN";
+      const resultingStock = (match ? (projectedStock.get(match.id) ?? match.currentStock) : 0) + item.quantity;
+      if (resultingStock > MAX_DATABASE_INTEGER) {
+        throw invalid(`Confirme a quantidade de “${item.name}”.`, `Confirma la cantidad de “${item.name}”.`);
+      }
+      if (match) projectedStock.set(match.id, resultingStock);
+      const repeatsNewItem = !match && items.some((line) => !line.itemId && line.unit === unit &&
+        (purchaseItemMatches(item.name, [line]).length > 0 || purchaseItemMatches(line.name, [item]).length > 0));
+      if (repeatsNewItem) {
+        throw invalid(`“${item.name}” pode repetir outro produto novo da lista. Confirme os nomes e as quantidades.`,
+          `“${item.name}” puede repetir otro producto nuevo de la lista. Confirma los nombres y las cantidades.`);
+      }
+      // Produto novo fora do catálogo ativo exige definição explícita do dono:
+      // revenda (com preço de venda) ou insumo interno, sem adivinhar por heurística.
+      if (!match) {
+        const missingCategory = !item.category;
+        const missingResalePrice = item.category === "RESALE_PRODUCT" && item.salePriceCents == null;
+        if (missingCategory || missingResalePrice) {
+          const money = purchaseMoneyFormatter({ language, currency: company.currency });
+          const recap = rawItems.map((row) => [
+            `${row.quantity}${row.unit === "BOX" ? (es ? " cajas de" : " caixas de") : " ×"} ${row.name}`,
+            row.unitCostCents === null ? null : `${es ? "costo unitario" : "custo unitário"} ${money.format(row.unitCostCents / 100)}`,
+            row.salePriceCents === null ? null : `${es ? "reventa" : "revenda"} ${money.format(row.salePriceCents / 100)}`,
+          ].filter(Boolean).join(" · "));
+          const question = missingCategory
+            ? (es
+              ? `El producto "${item.name}" es nuevo en el catálogo. ¿Es para reventa o uso interno? Si es para reventa, ¿por cuánto lo vas a vender?`
+              : `O produto "${item.name}" é para revenda ou uso interno? Se for revenda, por quanto vai vender?`)
+            : (es
+              ? `Como "${item.name}" es un producto nuevo para reventa, ¿cuál será el precio de venta al cliente?`
+              : `Como "${item.name}" é um produto novo para revenda, qual será o preço de venda ao cliente?`);
+          const message = [
+            question,
+            `${es ? "Compra informada" : "Compra informada"} (${money.format(amountCents / 100)}, ${paymentLabel(status === "PAID" ? method : null, language, genericCard)}):`,
+            ...recap,
+            ...(dueDate ? [`${es ? "Vencimiento" : "Vencimento"}: ${dueDate.split("-").reverse().join("/")}`] : []),
+            ...(supplierName ? [`${es ? "Proveedor" : "Fornecedor"}: ${supplierName}`] : []),
+          ].join("\n");
+          throw new ManagerToolsError(message, "VALIDATION", "STOCK_PURCHASE_NEW_ITEM_DETAILS_REQUIRED");
+        }
+      }
+      items.push({
         itemId: match?.id ?? null,
         name: match?.name ?? item.name,
-        category: match?.category ?? purchaseItemCategory(item.name),
-        unit: match?.unit ?? item.unit ?? "UN",
-      };
-    });
+        quantity: item.quantity,
+        unitCostCents: item.unitCostCents,
+        salePriceCents: item.salePriceCents,
+        resultingStock,
+        category: match?.category ?? item.category!,
+        unit,
+      });
+    }
     const purchase: StockPurchase = {
       items,
       amountCents,
@@ -2340,7 +2511,7 @@ export class ManagerToolsService {
       paymentMethod: status === "PAID" ? method : null,
       genericCard,
       dueDate,
-      supplierName: typeof input.supplierName === "string" ? input.supplierName.trim() || null : null,
+      supplierName,
       language,
     };
     return this.proposeAction({
@@ -2351,8 +2522,12 @@ export class ManagerToolsService {
       payloadJson: {
         purchase,
         stockPurchaseSummary: {
-          items: items.map(({ name, quantity, category, unit }) => ({
-            name: humanizeCopilotText(name, language), quantity, category, unit,
+          items: items.map((item) => ({
+            name: humanizeCopilotText(item.name, language),
+            quantity: item.quantity,
+            category: item.category,
+            unit: item.unit,
+            ...purchaseLinePreview(item, purchase),
           })),
           amountCents,
           currency: purchase.currency,
@@ -2405,16 +2580,26 @@ export class ManagerToolsService {
       const catalog = await tx.select().from(InventoryItemTable).where(and(
         eq(InventoryItemTable.companyId, companyId), eq(InventoryItemTable.isActive, true),
       ));
+      const replenishedSummaries: string[] = [];
+      let hasNewItems = false;
+      let hasExistingItems = false;
       for (const line of purchase.items) {
+        const itemChanged = () => new ManagerToolsError(
+          "O cadastro ou saldo de um item mudou. Peça uma nova confirmação.", "CONFLICT", "STOCK_PURCHASE_ITEM_CHANGED",
+        );
         const match = line.itemId
           ? catalog.find((row) => row.id === line.itemId && row.unit === line.unit && row.category === line.category)
-          : catalog.find((row) => row.unit === line.unit && purchaseItemKey(row.name) === purchaseItemKey(line.name));
+          : undefined;
+        if (line.itemId ? !match : purchaseItemMatches(line.name, catalog).length > 0) throw itemChanged();
         let itemId = match?.id;
+        let resultingStock: number;
         if (itemId) {
+          hasExistingItems = true;
           const [updated] = await tx.update(InventoryItemTable)
             .set({
               currentStock: sql`${InventoryItemTable.currentStock} + ${line.quantity}`,
-              ...(line.unitCostCents === null ? {} : { costPriceCents: line.unitCostCents }),
+              ...(line.unitCostCents == null ? {} : { costPriceCents: line.unitCostCents }),
+              ...(line.salePriceCents == null ? {} : { salePriceCents: line.salePriceCents }),
               updatedAt: now,
             })
             .where(and(
@@ -2424,21 +2609,20 @@ export class ManagerToolsService {
               eq(InventoryItemTable.unit, line.unit),
               eq(InventoryItemTable.category, line.category),
               lte(InventoryItemTable.currentStock, MAX_DATABASE_INTEGER - line.quantity),
-            )).returning({ id: InventoryItemTable.id });
-          if (!updated) {
-            throw new ManagerToolsError("O cadastro ou saldo de um item mudou. Peça uma nova confirmação.", "CONFLICT", "STOCK_PURCHASE_ITEM_CHANGED");
-          }
+            )).returning({ id: InventoryItemTable.id, currentStock: InventoryItemTable.currentStock });
+          if (!updated) throw itemChanged();
+          resultingStock = updated.currentStock ?? (match!.currentStock + line.quantity);
         } else {
-          if (line.itemId) {
-            throw new ManagerToolsError("O cadastro de um item mudou. Peça uma nova confirmação.", "CONFLICT", "STOCK_PURCHASE_ITEM_CHANGED");
-          }
+          hasNewItems = true;
           const [created] = await tx.insert(InventoryItemTable).values({
             companyId, name: line.name, category: line.category, unit: line.unit,
             currentStock: line.quantity, costPriceCents: line.unitCostCents ?? 0,
+            salePriceCents: line.salePriceCents ?? null,
             createdAt: now, updatedAt: now,
           }).returning();
           catalog.push(created!);
           itemId = created!.id;
+          resultingStock = created!.currentStock ?? line.quantity;
         }
         await tx.insert(InventoryMovementTable).values({
           companyId, itemId, movementType: "PURCHASE_IN", quantity: line.quantity,
@@ -2447,7 +2631,33 @@ export class ManagerToolsService {
           financeReferenceType: "EXPENSE", financeReferenceId: expense!.id,
           occurredAt: now, createdAt: now,
         });
+        const unitLabel = line.unit === "BOX" ? (es ? "cajas" : "caixas") : line.unit;
+        replenishedSummaries.push(
+          es
+            ? `${line.name} (+${line.quantity} ${unitLabel} → saldo ${resultingStock} ${unitLabel})`
+            : `${line.name} (+${line.quantity} ${unitLabel} → saldo ${resultingStock} ${unitLabel})`,
+        );
       }
+      // Registra notificação interna no painel tanto para reposição de itens existentes quanto para
+      // cadastro de produtos novos via WhatsApp, acionando o reload em tempo real no painel de Estoque.
+      const notificationTitle = hasNewItems && !hasExistingItems
+        ? (es ? "📦 Nuevo producto registrado en inventario" : "📦 Novo produto cadastrado no estoque")
+        : (es ? "📦 Stock repuesto por el propietario" : "📦 Estoque reposto pelo proprietário");
+      await tx.insert(NotificationsTable).values({
+        companyId,
+        category: "FINANCE",
+        priority: "MEDIUM",
+        title: notificationTitle,
+        description: replenishedSummaries.join(" · "),
+        actionLabel: es ? "Abrir inventario" : "Abrir estoque",
+        actionUrl: "/owner/estoque",
+        entityType: "STOCK_PURCHASE",
+        entityId: expense!.id,
+        dedupeKey: `stock-purchase:${actionId}`,
+        createdAt: now,
+      }).onConflictDoNothing({
+        target: [NotificationsTable.companyId, NotificationsTable.dedupeKey],
+      });
       const result = {
         expenseId: expense!.id,
         amountCents: purchase.amountCents,

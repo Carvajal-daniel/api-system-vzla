@@ -195,14 +195,23 @@ export class MercadoPagoPaymentAdapter implements PaymentGatewayPort {
   }
 
   async createDynamicPixCharge(input: Parameters<PaymentGatewayPort["createDynamicPixCharge"]>[0]) {
-    if (input.shortExpiry) {
-      throw paymentConflict("MERCADO_PAGO_DEPOSIT_EXPIRY_UNSUPPORTED", "O Pix do Mercado Pago tem validade mínima de 30 minutos.");
-    }
     if (input.externalSubscriptionId) {
       throw paymentConflict("MERCADO_PAGO_SUBSCRIPTION_USE_CHECKOUT", "Use o checkout da assinatura no Mercado Pago.");
     }
+    // O Mercado Pago exige validade mínima de 30 minutos para Pix; ajustamos para +31 min
+    // quando o hold interno for de 15 min (sinal), mantendo o expiresAt interno de 15 min.
+    const minExpiryMs = Date.now() + 31 * 60_000;
+    const providerExpiresAt =
+      input.shortExpiry && input.expiresAt.getTime() < minExpiryMs
+        ? new Date(minExpiryMs)
+        : input.expiresAt;
+    const email = input.shortExpiry
+      ? z.email().safeParse(input.customer.email?.trim()).success
+        ? input.customer.email!.trim()
+        : "cliente@atendimento.local"
+      : mercadoPagoPayerEmail(input.customer);
     const payer = {
-      email: mercadoPagoPayerEmail(input.customer),
+      email,
       ...(input.customer.document ? {
         identification: {
           type: input.customer.document.length === 11 ? "CPF" : "CNPJ",
@@ -216,14 +225,20 @@ export class MercadoPagoPaymentAdapter implements PaymentGatewayPort {
         payment_method_id: "pix",
         transaction_amount: input.amountCents / 100,
         external_reference: input.txid,
-        date_of_expiration: input.expiresAt.toISOString(),
+        date_of_expiration: providerExpiresAt.toISOString(),
         description: input.merchantName.slice(0, 200),
         payer,
       },
     });
     const { qr_code, qr_code_base64 } = result.point_of_interaction.transaction_data;
-    return { txid: input.txid, externalId: result.id, method: "PIX_DYNAMIC" as const,
-      pixQrCodeBase64: qr_code_base64, pixCopyPaste: qr_code, expiresAt: result.date_of_expiration };
+    return {
+      txid: input.txid,
+      externalId: result.id,
+      method: "PIX_DYNAMIC" as const,
+      pixQrCodeBase64: qr_code_base64,
+      pixCopyPaste: qr_code,
+      expiresAt: input.shortExpiry ? input.expiresAt : result.date_of_expiration,
+    };
   }
 
   async createRecurringSubscription(input: Parameters<PaymentGatewayPort["createRecurringSubscription"]>[0]) {

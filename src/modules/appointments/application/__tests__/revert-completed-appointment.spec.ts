@@ -24,12 +24,12 @@ function makeCompletedAppointment() {
     clientName: "Carlos Silva",
     clientPhone: "+5511999990000",
     startsAt: new Date("2026-11-20T14:00:00.000Z"),
-    initialStatus: "CONFIRMED",
     serviceNameSnapshot: "Corte Masculino",
     servicePriceInCentsSnapshot: 6000,
     serviceDurationMinutesSnapshot: 30,
     commissionPercentageSnapshot: 50,
   });
+  appt.transitionStatus("CONFIRMED");
   appt.transitionStatus("COMPLETED");
   return appt;
 }
@@ -125,12 +125,12 @@ describe("RevertCompletedAppointmentUseCase", () => {
       clientName: "Carlos Silva",
       clientPhone: "+5511999990000",
       startsAt: new Date("2026-11-20T14:00:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Corte",
       servicePriceInCentsSnapshot: 6000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 50,
     });
+    appt.transitionStatus("CONFIRMED");
     repo.items.push(appt);
 
     const useCase = new RevertCompletedAppointmentUseCase(repo, verifier);

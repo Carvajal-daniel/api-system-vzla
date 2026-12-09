@@ -194,7 +194,7 @@ export class ReopenFinanceOrder {
 
     const validPin = await bcrypt.compare(trimmedPin, pinHash);
     if (!validPin) {
-      throw new CollectionsError("UNAUTHORIZED", "OWNER_PIN_INVALID");
+      throw new CollectionsError("FORBIDDEN", "OWNER_PIN_INVALID");
     }
 
     return this.repository.reopenOrder(actor.companyId, orderId, {

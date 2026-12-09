@@ -10,7 +10,7 @@ function makeRepo(): InventoryRepository {
     archiveItem: vi.fn(),
     importItems: vi.fn(),
     listMovements: vi.fn(),
-    recordMovement: vi.fn(async (_companyId, input) => ({ id: "mov-1", ...input })),
+    recordMovement: vi.fn(async (_companyId, input) => ({ movement: { id: "mov-1", ...input }, lowStock: false })),
     reverseMovement: vi.fn(),
     summary: vi.fn(),
   };

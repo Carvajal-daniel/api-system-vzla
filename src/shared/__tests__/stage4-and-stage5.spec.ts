@@ -62,19 +62,20 @@ describe("Etapa 4 & 5 — Hooks em UpdateAppointmentStatusUseCase", () => {
   const serviceId = "33333333-3333-4333-8333-333333333333";
 
   function makeAppointment() {
-    return Appointment.create({
+    const appt = Appointment.create({
       companyId,
       collaboratorId: collabId,
       serviceId,
       clientName: "Pedro",
       clientPhone: "+5585921842910",
       startsAt: new Date("2026-11-28T15:00:00.000Z"),
-      initialStatus: "CONFIRMED",
       serviceNameSnapshot: "Corte",
       servicePriceInCentsSnapshot: 5000,
       serviceDurationMinutesSnapshot: 30,
       commissionPercentageSnapshot: 40,
     });
+    appt.transitionStatus("CONFIRMED");
+    return appt;
   }
 
   it("releases RESERVED loyalty rewards on CANCELED and NO_SHOW and enqueues survey on COMPLETED", async () => {

@@ -3,9 +3,11 @@ import {
   AppointmentNotReschedulableError,
   AppointmentRevertNotAllowedError,
   AppointmentSnapshotValidationError,
+  InvalidAppointmentStatusError,
 } from "../errors/appointment-errors.js";
 import {
   AppointmentStatus,
+  INITIAL_APPOINTMENT_STATUSES,
   type AppointmentStatusValue,
   type InitialAppointmentStatusValue,
 } from "../value-objects/appointment-status.vo.js";
@@ -25,6 +27,7 @@ export interface AppointmentProps {
   cancellationReason: string | null;
   notes?: string | null;
   isGuest?: boolean;
+  isFitIn?: boolean;
   usesClubBenefit?: boolean;
   holdExpiresAt?: Date | null;
   replacesAppointmentId?: string | null;
@@ -45,6 +48,7 @@ export interface CreateAppointmentInput {
   clientPhone: string;
   startsAt: Date;
   initialStatus?: InitialAppointmentStatusValue;
+  isFitIn?: boolean | undefined;
   notes?: string | undefined;
   holdExpiresAt?: Date | null | undefined;
   replacesAppointmentId?: string | null | undefined;
@@ -83,8 +87,19 @@ export class Appointment {
       input.startsAt.getTime() + input.serviceDurationMinutesSnapshot * 60_000,
     );
     const timeRange = TimeRange.create(input.startsAt, derivedEndsAt);
-    // Por regra de negócio, agendamentos nascem CONFIRMED por padrão.
-    const initialStatus = AppointmentStatus.create(input.initialStatus ?? "CONFIRMED");
+    // Regra de negócio obrigatória: nenhum agendamento nasce como CONFIRMED;
+    // a confirmação depende do cliente (ou pagamento do sinal).
+    const requestedInitialStatus = (input.initialStatus ?? "PENDING") as string;
+    if (
+      !INITIAL_APPOINTMENT_STATUSES.includes(
+        requestedInitialStatus as InitialAppointmentStatusValue,
+      )
+    ) {
+      throw new InvalidAppointmentStatusError(
+        "Não é permitido criar um agendamento já como confirmado; a confirmação depende do cliente.",
+      );
+    }
+    const initialStatus = AppointmentStatus.create(requestedInitialStatus);
     const now = new Date();
 
     return new Appointment({
@@ -98,6 +113,7 @@ export class Appointment {
       endsAt: timeRange.endsAt,
       status: initialStatus.value,
       cancellationReason: null,
+      isFitIn: Boolean(input.isFitIn),
       notes: input.notes?.trim() || null,
       holdExpiresAt: input.holdExpiresAt ?? null,
       replacesAppointmentId: input.replacesAppointmentId ?? null,
@@ -234,6 +250,10 @@ export class Appointment {
 
   get isGuest(): boolean {
     return this.props.isGuest ?? false;
+  }
+
+  get isFitIn(): boolean {
+    return this.props.isFitIn ?? false;
   }
 
   get usesClubBenefit(): boolean {
