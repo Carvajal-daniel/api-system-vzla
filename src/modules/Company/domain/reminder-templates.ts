@@ -14,6 +14,29 @@ export interface ReminderRenderContext {
 export interface ReminderTemplateConfig {
   template: ReminderTemplateId;
   message?: string | null;
+  servicePhone?: string | null;
+  externalUrl?: string | null;
+}
+
+export interface ReminderButtonOption {
+  id: "confirm" | "cancel";
+  label: string;
+}
+
+export function getReminderButtonsMetadata(
+  template: ReminderTemplateId,
+  locale: ReminderLocale = "pt-BR",
+): ReminderButtonOption[] | undefined {
+  if (template !== "buttons") return undefined;
+  return locale === "es"
+    ? [
+        { id: "confirm", label: "Confirmar" },
+        { id: "cancel", label: "Cancelar" },
+      ]
+    : [
+        { id: "confirm", label: "Confirmar" },
+        { id: "cancel", label: "Cancelar" },
+      ];
 }
 
 // Variáveis oficiais exibidas na configuração; {responsavel} e {cliente} seguem aceitos como aliases retrocompatíveis.
@@ -96,5 +119,56 @@ export function renderReminderMessage(
     appURL: context.appUrl ?? "",
   };
 
-  return source.replace(/\{(\w+)\}/g, (token, key: string) => replacements[key] ?? token);
+  const renderedBase = source.replace(
+    /\{(\w+)\}/g,
+    (token, key: string) => replacements[key] ?? token,
+  );
+
+  if (config.template === "custom") {
+    return renderedBase;
+  }
+
+  if (config.template === "buttons") {
+    const suffix =
+      locale === "es"
+        ? "Por favor, confirma tu asistencia:\n✅ Responde *1* o *Confirmar* para confirmar\n❌ Responde *2* o *Cancelar* para cancelar"
+        : "Por favor, confirme sua presença:\n✅ Responda *1* ou *Confirmar* para confirmar\n❌ Responda *2* ou *Cancelar* para cancelar";
+    return `${renderedBase}\n\n${suffix}`;
+  }
+
+  if (config.template === "plain") {
+    const suffix =
+      locale === "es"
+        ? "Responde 1 para confirmar o 2 para cancelar."
+        : "Responda 1 para confirmar ou 2 para cancelar.";
+    return `${renderedBase}\n\n${suffix}`;
+  }
+
+  if (config.template === "whatsapp") {
+    const servicePhone = config.servicePhone?.trim();
+    const suffix =
+      locale === "es"
+        ? servicePhone
+          ? `¿Tienes alguna duda? Habla con nuestro equipo: ${servicePhone}`
+          : "¿Tienes alguna duda? Habla con nuestro equipo."
+        : servicePhone
+          ? `Ficou com alguma dúvida? Fale com a nossa equipe: ${servicePhone}`
+          : "Ficou com alguma dúvida? Fale com a nossa equipe.";
+    return `${renderedBase}\n\n${suffix}`;
+  }
+
+  if (config.template === "external") {
+    const targetUrl = config.externalUrl?.trim() || context.appUrl || "";
+    const suffix =
+      locale === "es"
+        ? targetUrl
+          ? `Confirma tu cita en el enlace:\n${targetUrl}`
+          : "Confirma tu cita."
+        : targetUrl
+          ? `Confirme seu agendamento pelo link:\n${targetUrl}`
+          : "Confirme seu agendamento.";
+    return `${renderedBase}\n\n${suffix}`;
+  }
+
+  return renderedBase;
 }

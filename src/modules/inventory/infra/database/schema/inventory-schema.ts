@@ -24,6 +24,9 @@ export const InventoryItemTable = pgTable("inventory_items", {
   unique("inventory_items_company_id_unique").on(table.companyId, table.id),
   uniqueIndex("inventory_items_company_sku_unique").on(table.companyId, sql`lower(${table.sku})`),
   index("inventory_items_company_active_idx").on(table.companyId, table.isActive, table.name),
+  index("inventory_items_company_low_stock_idx")
+    .on(table.companyId, table.name)
+    .where(sql`${table.isActive} = true AND ${table.currentStock} <= ${table.minStock}`),
   check("inventory_items_stock_check", sql`${table.currentStock} >= 0 and ${table.minStock} >= 0`),
   check("inventory_items_prices_check", sql`${table.costPriceCents} >= 0 and ${table.salePriceCents} >= 0`),
   check("inventory_items_category_check", sql`${table.category} in ('RESALE_PRODUCT','INTERNAL_SUPPLY')`),

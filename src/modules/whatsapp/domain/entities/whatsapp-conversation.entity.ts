@@ -16,7 +16,8 @@ export type PendingConversationQuestion =
   | "REPLACE"
   | "PAYMENT_METHOD"
   | "CPF"
-  | "CANCEL";
+  | "CANCEL"
+  | "REMINDER_CONFIRMATION";
 
 export type ConversationState =
   | "IDLE"
@@ -26,7 +27,16 @@ export type ConversationState =
   | "AWAITING_PIX_PAYMENT"
   | "AWAITING_REPLACE_CONFIRMATION"
   | "AWAITING_CANCEL_CONFIRMATION"
-  | "AWAITING_PAYMENT_METHOD";
+  | "AWAITING_PAYMENT_METHOD"
+  | "AWAITING_REMINDER_CONFIRMATION";
+
+export interface PendingReminderConfirmation {
+  appointmentId: string;
+  sentAt: string;
+  startsAt: string;
+  collaboratorName: string;
+  serviceName: string;
+}
 
 export interface ActiveBookingDraft {
   serviceId?: string | null;
@@ -62,7 +72,8 @@ export function resolveConversationState(conversation: {
     explicit === "AWAITING_PIX_PAYMENT" ||
     explicit === "AWAITING_REPLACE_CONFIRMATION" ||
     explicit === "AWAITING_CANCEL_CONFIRMATION" ||
-    explicit === "AWAITING_PAYMENT_METHOD"
+    explicit === "AWAITING_PAYMENT_METHOD" ||
+    explicit === "AWAITING_REMINDER_CONFIRMATION"
   ) {
     return explicit;
   }
@@ -79,6 +90,8 @@ export function resolveConversationState(conversation: {
       return "AWAITING_CANCEL_CONFIRMATION";
     case "PAYMENT_METHOD":
       return "AWAITING_PAYMENT_METHOD";
+    case "REMINDER_CONFIRMATION":
+      return "AWAITING_REMINDER_CONFIRMATION";
     default:
       return "IDLE";
   }
@@ -100,11 +113,33 @@ export function mapConversationStateToPendingQuestion(
       return "CANCEL";
     case "AWAITING_PAYMENT_METHOD":
       return "PAYMENT_METHOD";
+    case "AWAITING_REMINDER_CONFIRMATION":
+      return "REMINDER_CONFIRMATION";
     case "AWAITING_PIX_PAYMENT":
     case "IDLE":
     default:
       return null;
   }
+}
+
+export function extractPendingReminderConfirmation(
+  sessionContext: Record<string, unknown> | null | undefined,
+): PendingReminderConfirmation | null {
+  const raw = sessionContext?.pendingReminderConfirmation;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (typeof record.appointmentId !== "string" || !record.appointmentId.trim()) {
+    return null;
+  }
+  return {
+    appointmentId: record.appointmentId,
+    sentAt: typeof record.sentAt === "string" ? record.sentAt : "",
+    startsAt: typeof record.startsAt === "string" ? record.startsAt : "",
+    collaboratorName: typeof record.collaboratorName === "string" ? record.collaboratorName : "",
+    serviceName: typeof record.serviceName === "string" ? record.serviceName : "",
+  };
 }
 
 export function extractActiveBookingDraft(

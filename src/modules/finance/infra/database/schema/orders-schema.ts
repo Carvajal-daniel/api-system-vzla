@@ -50,6 +50,10 @@ export const FinanceOrderTable = pgTable(
     unique("finance_orders_company_id_unique").on(table.companyId, table.id),
     unique("finance_orders_company_request_unique").on(table.companyId, table.requestKey),
     index("finance_orders_company_date_idx").on(table.companyId, table.orderDate),
+    index("finance_orders_company_status_date_idx").on(table.companyId, table.status, table.orderDate),
+    index("finance_orders_company_appointment_idx")
+      .on(table.companyId, table.appointmentId)
+      .where(sql`${table.appointmentId} IS NOT NULL`),
     check("finance_orders_status_check", sql`${table.status} in ('OPEN','CLOSED')`),
     check(
       "finance_orders_amounts_check",
@@ -134,6 +138,7 @@ export const FinanceOrderPaymentTable = pgTable(
       foreignColumns: [FinanceOrderTable.companyId, FinanceOrderTable.id],
     }).onDelete("cascade"),
     index("finance_order_payments_company_order_idx").on(table.companyId, table.orderId),
+    index("finance_order_payments_company_paid_at_idx").on(table.companyId, table.paidAt),
     check(
       "finance_order_payments_method_check",
       sql`${table.method} in ('CASH','PIX','DEBIT_CARD','CREDIT_CARD','TRANSFER','OTHER')`,

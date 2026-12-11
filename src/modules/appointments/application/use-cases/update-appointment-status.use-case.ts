@@ -1,6 +1,7 @@
 import {
   AppointmentCompletionRequiresConfirmationError,
   AppointmentCompletionTooEarlyError,
+  AppointmentConfirmationExpiredError,
   AppointmentNotFoundError,
   UnauthorizedSchedulingActionError,
 } from "../../domain/errors/appointment-errors.js";
@@ -115,6 +116,14 @@ export class UpdateAppointmentStatusUseCase {
     const now = input.now ?? new Date();
     const ai = actorSource === "WHATSAPP_AI";
     if (ai) AppointmentPolicyService.assertAiCanChange(startsAt, now);
+    // Regra de negócio: não é permitido confirmar um agendamento pendente cujo horário de início já passou.
+    if (
+      (status === "PENDING" || status === "PENDING_PAYMENT") &&
+      input.status === "CONFIRMED" &&
+      startsAt <= now
+    ) {
+      throw new AppointmentConfirmationExpiredError();
+    }
     // Regra de negócio: o serviço só pode ser concluído após confirmação do agendamento/presença (CONFIRMED).
     if (
       input.status === "COMPLETED" &&

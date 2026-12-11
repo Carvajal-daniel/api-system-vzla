@@ -42,8 +42,17 @@ const received = sql<number>`coalesce((
     and ${ReceiptTable.documentId} = ${FinancialDocumentTable.id}
 ), 0)`.mapWith(Number);
 
+function utcDateWindowBounds(from: string, to: string): { start: Date; end: Date } {
+  const dayMs = 86_400_000;
+  // Margem de +-1 dia em UTC para cobrir qualquer fuso sem perder registros, permitindo uso do índice em starts_at.
+  const start = new Date(Date.parse(`${from}T00:00:00Z`) - dayMs);
+  const end = new Date(Date.parse(`${to}T23:59:59.999Z`) + dayMs);
+  return { start, end };
+}
+
 function commissionRows(query: FinanceQuery, companyId: string, timezone: string, filter: CommissionFilter, payableOnly = false) {
   const day = localDay(timezone, AppointmentTable.startsAt);
+  const bounds = utcDateWindowBounds(filter.from, filter.to);
   return query.select({
     collaboratorId: AppointmentTable.collaboratorId,
     status: AppointmentTable.status,
@@ -61,6 +70,8 @@ function commissionRows(query: FinanceQuery, companyId: string, timezone: string
     eq(FinancialDocumentTable.appointmentId, AppointmentTable.id),
   )).where(and(
     eq(AppointmentTable.companyId, companyId),
+    gte(AppointmentTable.startsAt, bounds.start),
+    lte(AppointmentTable.startsAt, bounds.end),
     sql`not ${hasOnlineOrderForAppointment(AppointmentTable.companyId, AppointmentTable.id)}`,
     gte(day, sql`${filter.from}::date`), lte(day, sql`${filter.to}::date`),
     filter.collaboratorId ? eq(AppointmentTable.collaboratorId, filter.collaboratorId) : undefined,
@@ -374,6 +385,7 @@ export class DrizzleOutflowsRepository implements OutflowsRepository {
     if (!professional) throw notFound();
 
     const appointmentDay = localDay(timezone, AppointmentTable.startsAt);
+    const appointmentBounds = utcDateWindowBounds(period.from, period.to);
     const settlementDay = sql`timezone(${timezone}, ${CommissionSettlementTable.paidAt})::date`;
 
     const [appointmentItems, orderItems, deductions, settlements] = await Promise.all([
@@ -401,6 +413,8 @@ export class DrizzleOutflowsRepository implements OutflowsRepository {
           eq(AppointmentTable.companyId, companyId),
           eq(AppointmentTable.collaboratorId, collaboratorId),
           eq(AppointmentTable.status, "COMPLETED"),
+          gte(AppointmentTable.startsAt, appointmentBounds.start),
+          lte(AppointmentTable.startsAt, appointmentBounds.end),
           sql`not ${hasOnlineOrderForAppointment(AppointmentTable.companyId, AppointmentTable.id)}`,
           gte(appointmentDay, sql`${period.from}::date`),
           lte(appointmentDay, sql`${period.to}::date`),

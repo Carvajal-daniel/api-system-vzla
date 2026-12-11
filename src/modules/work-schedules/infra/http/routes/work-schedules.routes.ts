@@ -4,11 +4,25 @@ import { makeWorkSchedulesController } from "../factories/make-work-schedules-co
 
 export async function workSchedulesRoutes(app: FastifyInstance): Promise<void> {
   const workSchedulesController = makeWorkSchedulesController();
+  const ownerGuard = [authenticate, authorizeRoles("OWNER")];
   const ownerOrCollaboratorGuard = [
     authenticate,
     authorizeRoles("OWNER", "COLLABORATOR"),
   ];
   const collaboratorGuard = [authenticate, authorizeRoles("COLLABORATOR")];
+
+  app.get(
+    "/work-schedules",
+    {
+      preHandler: ownerGuard,
+      schema: {
+        tags: ["Work Schedules (Owner & Collaborator)"],
+        summary: "List all weekly work schedules for the authenticated owner's company in batch",
+        security: [{ bearerAuth: [] }],
+      },
+    },
+    workSchedulesController.listByCompany.bind(workSchedulesController),
+  );
 
   app.put(
     "/collaborators/:collaboratorId/work-schedules",

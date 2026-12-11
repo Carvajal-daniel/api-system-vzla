@@ -23,8 +23,8 @@ const ALLOWED_TRANSITIONS: Record<
   AppointmentStatusValue,
   readonly AppointmentStatusValue[]
 > = {
-  PENDING: ["CONFIRMED", "CANCELED"],
-  PENDING_PAYMENT: ["CONFIRMED", "CANCELED"],
+  PENDING: ["CONFIRMED", "CANCELED", "NO_SHOW"],
+  PENDING_PAYMENT: ["CONFIRMED", "CANCELED", "NO_SHOW"],
   CONFIRMED: ["COMPLETED", "CANCELED", "NO_SHOW"],
   COMPLETED: [],
   CANCELED: [],

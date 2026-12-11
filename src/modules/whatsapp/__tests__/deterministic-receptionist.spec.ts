@@ -13,6 +13,7 @@ import { DeterministicReceptionistService } from "../application/services/determ
 import { GetWhatsAppConversationMessagesUseCase } from "../application/use-cases/get-whatsapp-conversation-messages.use-case.js";
 import { ListWhatsAppConversationsUseCase } from "../application/use-cases/list-whatsapp-conversations.use-case.js";
 import { ManageWhatsAppConversationAiPauseUseCase } from "../application/use-cases/manage-whatsapp-conversation-ai-pause.use-case.js";
+import { ProcessAppointmentRemindersUseCase } from "../application/use-cases/process-appointment-reminders.use-case.js";
 import {
   ProcessInboundWhatsAppMessageUseCase,
   type ConversationalDispatchPort,
@@ -1486,5 +1487,377 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
     expect(out.updatedConversation.humanIntervened).toBe(false);
     expect(out.secondBubbleText).toBeTruthy();
     expect(out.secondBubbleText?.startsWith("000201")).toBe(true);
+  });
+
+  it("confirms appointment immediately when client replies '1' after an automatic reminder instead of falling into the main menu", async () => {
+    const conv = WhatsAppConversation.create({ companyId: TENANT_ID, phone: "+5511999990001" });
+    const repo = new InMemorySessionRepo(conv);
+    const reminderStartsAt = new Date("2026-11-30T20:45:00.000Z"); // 17:45 em America/Sao_Paulo
+
+    const remindersUseCase = new ProcessAppointmentRemindersUseCase(
+      {
+        findPendingReminders: async ({ windowType }) =>
+          windowType === "2H"
+            ? [
+                {
+                  appointmentId: "appt-rem-1",
+                  companyId: TENANT_ID,
+                  companyName: "Barbearia Prime",
+                  companySlug: "barbearia-prime",
+                  companyTimezone: "America/Sao_Paulo",
+                  companyLocale: "pt-BR",
+                  clientName: "Daniel",
+                  clientPhone: "+5511999990001",
+                  serviceName: "Corte Degradê",
+                  collaboratorName: "Lucas",
+                  startsAt: reminderStartsAt,
+                  reminderSettings: {
+                    enabled: true,
+                    hours: 2,
+                    template: "buttons",
+                    servicePhone: null,
+                    message: null,
+                    externalUrl: null,
+                  },
+                },
+              ]
+            : [],
+        markReminderSent: async () => true,
+      },
+      repo,
+      {
+        createIdempotent: async () => true,
+        listRecentByConversation: async () => [],
+      } as never,
+      {
+        sendText: vi.fn(async () => ({ externalMessageId: "rem-msg-1" })),
+        sendTemplate: async () => ({ externalMessageId: "tpl-1" }),
+        getChannelStatus: async () => ({ status: "CONNECTED" }),
+      } as never,
+      {
+        checkCanSendOutbound: async () => ({
+          allowed: true,
+          currentCount: 0,
+          limit: 500,
+          remaining: 500,
+          plan: "PRO",
+        }),
+        recordAiUsage: async () => undefined,
+      } as never,
+      async () => true,
+    );
+
+    const reminderRun = await remindersUseCase.execute({ tenantId: TENANT_ID, now });
+    expect(reminderRun.sentCount).toBe(1);
+    expect(repo.conversation.pendingQuestion).toBe("REMINDER_CONFIRMATION");
+    expect(
+      (repo.conversation.sessionContext?.pendingReminderConfirmation as { appointmentId?: string })
+        ?.appointmentId,
+    ).toBe("appt-rem-1");
+
+    const confirmMock = vi.fn(async ({ appointmentId }: { appointmentId: string }) => ({
+      id: appointmentId,
+      status: "CONFIRMED",
+      startsAt: reminderStartsAt.toISOString(),
+      localDate: "2026-11-30",
+      localTime: "17:45",
+      collaboratorName: "Lucas",
+      serviceName: "Corte Degradê",
+    }));
+    const computeProactiveSlotsMock = vi.fn();
+
+    const company = makeBaseCompany({
+      customerContext: {
+        ...makeBaseCompany().customerContext!,
+        upcomingAppointments: [
+          {
+            appointmentId: "appt-rem-1",
+            serviceName: "Corte Degradê",
+            collaboratorName: "Lucas",
+            localDate: "2026-11-30",
+            localTime: "17:45",
+            startsAt: reminderStartsAt.toISOString(),
+            status: "PENDING",
+            reminderSentAt: now.toISOString(),
+          },
+        ],
+      },
+    });
+
+    const tools = {
+      confirmAppointment: confirmMock,
+      cancelAppointment: vi.fn(),
+      computeProactiveSlots: computeProactiveSlotsMock,
+    } as unknown as AiBookingToolExecutor;
+
+    const reply = await service.handleTurn({
+      company,
+      conversation: repo.conversation,
+      client: { id: "cli-1", name: "Daniel", phone: "+5511999990001" },
+      history: [
+        {
+          direction: "OUTBOUND",
+          senderType: "AI_AGENT",
+          content: "Por favor, confirme sua presença: Responda 1 ou Confirmar / 2 ou Cancelar",
+          sentAt: now.toISOString(),
+        },
+      ],
+      latestClientMessage: "1",
+      now,
+      tools,
+      conversationsRepository: repo,
+    });
+
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith({ appointmentId: "appt-rem-1" });
+    expect(computeProactiveSlotsMock).not.toHaveBeenCalled();
+    expect(reply.replyText).toContain("Presença confirmada!");
+    expect(reply.replyText).toContain("30/11");
+    expect(reply.replyText).toContain("17:45");
+    expect(reply.replyText).toContain("Lucas");
+    expect(reply.replyText).not.toContain("Agendar um horário");
+    expect(repo.conversation.pendingQuestion).toBeNull();
+    expect(repo.conversation.sessionContext?.pendingReminderConfirmation).toBeUndefined();
+  });
+
+  it("cancels appointment when client replies '2' after a reminder and informs deposit retention policy", async () => {
+    const reminderStartsAt = new Date("2026-11-30T20:45:00.000Z");
+    const conv = WhatsAppConversation.create({
+      companyId: TENANT_ID,
+      phone: "+5511999990001",
+    });
+    const repo = new InMemorySessionRepo(conv);
+    await repo.updateSessionState({
+      companyId: TENANT_ID,
+      conversationId: conv.id,
+      pendingQuestion: "REMINDER_CONFIRMATION",
+      sessionContext: {
+        conversationState: "AWAITING_REMINDER_CONFIRMATION",
+        pendingReminderConfirmation: {
+          appointmentId: "appt-rem-2",
+          sentAt: now.toISOString(),
+          startsAt: reminderStartsAt.toISOString(),
+          collaboratorName: "Lucas",
+          serviceName: "Corte Degradê",
+        },
+      },
+    });
+
+    const cancelMock = vi.fn(async ({ appointmentId }: { appointmentId: string }) => ({
+      id: appointmentId,
+      status: "CANCELED",
+      depositResolution: {
+        outcome: "RETAINED" as const,
+        chargeId: "chg-1",
+        amountCents: 2000,
+        autoRefundHours: 2,
+        policyNote: "Sinal retido por cancelamento fora do prazo",
+      },
+    }));
+
+    const company = makeBaseCompany({
+      customerContext: {
+        ...makeBaseCompany().customerContext!,
+        upcomingAppointments: [
+          {
+            appointmentId: "appt-rem-2",
+            serviceName: "Corte Degradê",
+            collaboratorName: "Lucas",
+            localDate: "2026-11-30",
+            localTime: "17:45",
+            startsAt: reminderStartsAt.toISOString(),
+            status: "PENDING",
+            reminderSentAt: now.toISOString(),
+          },
+        ],
+      },
+    });
+
+    const tools = {
+      confirmAppointment: vi.fn(),
+      cancelAppointment: cancelMock,
+      computeProactiveSlots: vi.fn(),
+    } as unknown as AiBookingToolExecutor;
+
+    const reply = await service.handleTurn({
+      company,
+      conversation: repo.conversation,
+      client: { id: "cli-1", name: "Daniel", phone: "+5511999990001" },
+      history: [],
+      latestClientMessage: "2",
+      now,
+      tools,
+      conversationsRepository: repo,
+    });
+
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(cancelMock).toHaveBeenCalledWith({
+      appointmentId: "appt-rem-2",
+      cancellationReason: "Cancelado pelo cliente em resposta ao lembrete via WhatsApp",
+    });
+    expect(reply.replyText).toContain("cancelado");
+    expect(reply.replyText).toContain("sinal pago permanece retido");
+    expect(repo.conversation.pendingQuestion).toBeNull();
+    expect(repo.conversation.sessionContext?.pendingReminderConfirmation).toBeUndefined();
+  });
+
+  it("confirms pending appointment directly when client sends 'confirmar' even with stale REPLACE flow and no reminder", async () => {
+    const pendingStartsAt = new Date("2026-11-30T21:00:00.000Z");
+    const conv = WhatsAppConversation.create({
+      companyId: TENANT_ID,
+      phone: "+5511999990001",
+    });
+    const repo = new InMemorySessionRepo(conv);
+    await repo.updateSessionState({
+      companyId: TENANT_ID,
+      conversationId: conv.id,
+      pendingQuestion: "REPLACE",
+      sessionContext: {
+        conversationState: "AWAITING_REPLACE_CONFIRMATION",
+        replacingAppointmentId: "appt-old-replace",
+      },
+    });
+
+    const confirmMock = vi.fn(async ({ appointmentId }: { appointmentId: string }) => ({
+      id: appointmentId,
+      status: "CONFIRMED",
+      startsAt: pendingStartsAt.toISOString(),
+      localDate: "2026-11-30",
+      localTime: "18:00",
+      collaboratorName: "Lucas",
+      serviceName: "Corte Degradê",
+    }));
+
+    const company = makeBaseCompany({
+      customerContext: {
+        ...makeBaseCompany().customerContext!,
+        upcomingAppointments: [
+          {
+            appointmentId: "appt-direct-confirm-1",
+            serviceName: "Corte Degradê",
+            collaboratorName: "Lucas",
+            localDate: "2026-11-30",
+            localTime: "18:00",
+            startsAt: pendingStartsAt.toISOString(),
+            status: "PENDING",
+          },
+        ],
+      },
+    });
+
+    const tools = {
+      confirmAppointment: confirmMock,
+      cancelAppointment: vi.fn(),
+      computeProactiveSlots: vi.fn(),
+    } as unknown as AiBookingToolExecutor;
+
+    const reply = await service.handleTurn({
+      company,
+      conversation: repo.conversation,
+      client: { id: "cli-1", name: "Daniel", phone: "+5511999990001" },
+      history: [],
+      latestClientMessage: "confirmar",
+      now,
+      tools,
+      conversationsRepository: repo,
+    });
+
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith({ appointmentId: "appt-direct-confirm-1" });
+    expect(reply.replyText).toContain("Presença confirmada!");
+    expect(reply.replyText).toContain("30/11");
+    expect(reply.replyText).toContain("18:00");
+    expect(reply.replyText).toContain("Lucas");
+    expect(reply.converted).toBe(true);
+    expect(repo.conversation.pendingQuestion).toBeNull();
+    expect(repo.conversation.sessionContext?.conversationState).toBe("IDLE");
+    expect(repo.conversation.sessionContext?.replacingAppointmentId).toBeUndefined();
+  });
+
+  it("lists multiple pending future appointments when client sends 'confirmar' and confirms chosen numbered option", async () => {
+    const firstStartsAt = new Date("2026-11-30T21:00:00.000Z");
+    const secondStartsAt = new Date("2026-11-30T22:30:00.000Z");
+    const conv = WhatsAppConversation.create({
+      companyId: TENANT_ID,
+      phone: "+5511999990001",
+    });
+    const repo = new InMemorySessionRepo(conv);
+
+    const confirmMock = vi.fn(async ({ appointmentId }: { appointmentId: string }) => ({
+      id: appointmentId,
+      status: "CONFIRMED",
+      startsAt: secondStartsAt.toISOString(),
+      localDate: "2026-11-30",
+      localTime: "19:30",
+      collaboratorName: "Rafael",
+      serviceName: "Barba",
+    }));
+
+    const company = makeBaseCompany({
+      customerContext: {
+        ...makeBaseCompany().customerContext!,
+        upcomingAppointments: [
+          {
+            appointmentId: "appt-multi-1",
+            serviceName: "Corte Degradê",
+            collaboratorName: "Lucas",
+            localDate: "2026-11-30",
+            localTime: "18:00",
+            startsAt: firstStartsAt.toISOString(),
+            status: "PENDING",
+          },
+          {
+            appointmentId: "appt-multi-2",
+            serviceName: "Barba",
+            collaboratorName: "Rafael",
+            localDate: "2026-11-30",
+            localTime: "19:30",
+            startsAt: secondStartsAt.toISOString(),
+            status: "PENDING",
+          },
+        ],
+      },
+    });
+
+    const tools = {
+      confirmAppointment: confirmMock,
+      cancelAppointment: vi.fn(),
+      computeProactiveSlots: vi.fn(),
+    } as unknown as AiBookingToolExecutor;
+
+    const firstReply = await service.handleTurn({
+      company,
+      conversation: repo.conversation,
+      client: { id: "cli-1", name: "Daniel", phone: "+5511999990001" },
+      history: [],
+      latestClientMessage: "quero confirmar meu horário",
+      now,
+      tools,
+      conversationsRepository: repo,
+    });
+
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(firstReply.replyText).toContain("1. *30/11* às *18:00*");
+    expect(firstReply.replyText).toContain("2. *30/11* às *19:30*");
+    expect(repo.conversation.pendingQuestion).toBe("REMINDER_CONFIRMATION");
+
+    const secondReply = await service.handleTurn({
+      company,
+      conversation: repo.conversation,
+      client: { id: "cli-1", name: "Daniel", phone: "+5511999990001" },
+      history: [],
+      latestClientMessage: "2",
+      now,
+      tools,
+      conversationsRepository: repo,
+    });
+
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith({ appointmentId: "appt-multi-2" });
+    expect(secondReply.replyText).toContain("Presença confirmada!");
+    expect(secondReply.replyText).toContain("19:30");
+    expect(secondReply.replyText).toContain("Rafael");
+    expect(repo.conversation.pendingQuestion).toBeNull();
+    expect(repo.conversation.sessionContext?.pendingConfirmAppointmentIds).toBeUndefined();
   });
 });

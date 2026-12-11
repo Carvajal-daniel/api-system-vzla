@@ -6,6 +6,7 @@ export interface PendingReminderSettings {
   enabled: boolean;
   hours: number;
   template: ReminderTemplateId;
+  servicePhone?: string | null | undefined;
   message?: string | null | undefined;
   externalUrl?: string | null | undefined;
 }
@@ -16,6 +17,7 @@ export interface PendingReminderAppointment {
   companyName: string;
   companySlug?: string | null | undefined;
   companyTimezone: string;
+  companyLocale?: "pt-BR" | "es" | undefined;
   clientName: string;
   clientPhone: string;
   serviceName: string;

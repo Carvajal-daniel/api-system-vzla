@@ -15,6 +15,7 @@ import { DrizzleCollaboratorLookupRepository } from "../../../../services/infra/
 import { DrizzleCollaboratorServicesRepository } from "../../../../services/infra/database/repositories/drizzle-collaborator-services.repository.js";
 import { DrizzleCompanyLookupRepository } from "../../../../services/infra/database/repositories/drizzle-company-lookup.repository.js";
 import { DrizzleServicesRepository } from "../../../../services/infra/database/repositories/drizzle-services.repository.js";
+import { triggerImmediateReminderForTenant } from "../../../../whatsapp/infra/scheduler/appointment-reminders-scheduler.js";
 import type {
   PublicPortalPaymentsPort,
   PublicPortalReadPort,
@@ -88,6 +89,8 @@ function makePublicPortalService(
       lookupRepository,
       scheduleBlocksRepository,
       appointmentsRepository,
+      ({ companyId, now }) =>
+        triggerImmediateReminderForTenant({ companyId, now }),
     );
 
   const waitlistUseCase =

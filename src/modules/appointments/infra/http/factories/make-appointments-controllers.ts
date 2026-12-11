@@ -4,10 +4,14 @@ import { db } from "../../../../../shared/database/database.js";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
 import type { AbsenceNotificationPort } from "../../../application/ports/absence-notification.port.js";
 import { CreateAppointmentUseCase } from "../../../application/use-cases/create-appointment.use-case.js";
+import { ExpireUnconfirmedAppointmentsUseCase } from "../../../application/use-cases/expire-unconfirmed-appointments.use-case.js";
 import { CreateScheduleBlockUseCase } from "../../../application/use-cases/create-schedule-block.use-case.js";
 import { DeleteScheduleBlockUseCase } from "../../../application/use-cases/delete-schedule-block.use-case.js";
 import { GetAvailabilityUseCase } from "../../../application/use-cases/get-availability.use-case.js";
-import { ListAppointmentsUseCase } from "../../../application/use-cases/list-appointments.use-case.js";
+import {
+  type ExpireUnconfirmedOnReadHook,
+  ListAppointmentsUseCase,
+} from "../../../application/use-cases/list-appointments.use-case.js";
 import { ListScheduleBlocksUseCase } from "../../../application/use-cases/list-schedule-blocks.use-case.js";
 import { RescheduleAppointmentUseCase } from "../../../application/use-cases/reschedule-appointment.use-case.js";
 import {
@@ -29,6 +33,7 @@ import type { AppointmentsRepository } from "../../../domain/repositories/appoin
 import type { ScheduleBlocksRepository } from "../../../domain/repositories/schedule-blocks.repository.js";
 import type { SchedulingContextLookupRepository } from "../../../domain/repositories/scheduling-context-lookup.repository.js";
 import { DrizzleAppointmentsRepository } from "../../database/repositories/drizzle-appointments.repository.js";
+import { DrizzleUnconfirmedExpirationRepository } from "../../database/repositories/drizzle-unconfirmed-expiration.repository.js";
 import { DrizzleScheduleBlocksRepository } from "../../database/repositories/drizzle-schedule-blocks.repository.js";
 import { DrizzleSchedulingContextLookupRepository } from "../../database/repositories/drizzle-scheduling-context-lookup.repository.js";
 import { DrizzleClientsRepository } from "../../../../clients/infra/database/repositories/drizzle-clients.repository.js";
@@ -38,6 +43,7 @@ import { EvolutionWhatsAppAdapter } from "../../../../whatsapp/infra/adapters/wh
 import { DrizzleTenantWhatsAppChannelsRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-tenant-whatsapp-channels.repository.js";
 import { DrizzleWhatsAppConversationsRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-whatsapp-conversations.repository.js";
 import { DrizzleWhatsAppMessagesRepository } from "../../../../whatsapp/infra/database/repositories/drizzle-whatsapp-messages.repository.js";
+import { triggerImmediateReminderForTenant } from "../../../../whatsapp/infra/scheduler/appointment-reminders-scheduler.js";
 import { WhatsAppAbsenceNotificationAdapter } from "../../../../whatsapp/infra/notifications/whatsapp-absence-notification.adapter.js";
 import { ProactiveOwnerAlertsUseCase } from "../../../../intelligence/application/use-cases/proactive-owner-alerts.use-case.js";
 import { AppointmentsController } from "../controllers/appointments.controller.js";
@@ -76,6 +82,7 @@ export interface AppointmentsDependencies {
   tenantEntitlementPort?: TenantEntitlementPort;
   ownerAuthorizationVerifier?: OwnerAuthorizationVerifier;
   waitlistHook?: OnAppointmentCanceledHook;
+  expireUnconfirmedHook?: ExpireUnconfirmedOnReadHook;
 }
 
 export function makeAppointmentsControllers(
@@ -127,6 +134,16 @@ export function makeAppointmentsControllers(
   const depositCancellationService = new DepositCancellationService();
   const depositConfirmationNotificationService = new DepositConfirmationNotificationService();
   const proactiveOwnerAlerts = new ProactiveOwnerAlertsUseCase();
+  const expireUnconfirmedHook =
+    deps.expireUnconfirmedHook ??
+    (deps.appointmentsRepository
+      ? undefined
+      : new ExpireUnconfirmedAppointmentsUseCase(
+          new DrizzleUnconfirmedExpirationRepository(),
+          depositCancellationService,
+          waitlistHook,
+          loyaltyService,
+        ));
 
   const appointmentsController = new AppointmentsController(
     new GetAvailabilityUseCase(
@@ -138,8 +155,12 @@ export function makeAppointmentsControllers(
       lookupRepository,
       scheduleBlocksRepository,
       appointmentsRepository,
+      deps.appointmentsRepository
+        ? undefined
+        : ({ companyId, now }) =>
+            triggerImmediateReminderForTenant({ companyId, now }),
     ),
-    new ListAppointmentsUseCase(appointmentsRepository),
+    new ListAppointmentsUseCase(appointmentsRepository, expireUnconfirmedHook),
     new UpdateAppointmentStatusUseCase(
       appointmentsRepository,
       waitlistHook,

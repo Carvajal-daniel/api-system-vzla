@@ -98,20 +98,21 @@ export async function clientReturnsRoutes(app: FastifyInstance): Promise<void> {
     },
     async (request) => {
       const companyId = request.actor!.companyId;
-      const [company] = await db
-        .select({ timezone: CompanyTable.timezone })
-        .from(CompanyTable)
-        .where(eq(CompanyTable.id, companyId))
-        .limit(1);
+      const [[company], rows] = await Promise.all([
+        db
+          .select({ timezone: CompanyTable.timezone })
+          .from(CompanyTable)
+          .where(eq(CompanyTable.id, companyId))
+          .limit(1),
+        db
+          .select()
+          .from(ClientReturnScheduleTable)
+          .where(eq(ClientReturnScheduleTable.companyId, companyId))
+          .orderBy(asc(ClientReturnScheduleTable.targetDate)),
+      ]);
 
       const timezone = company?.timezone ?? "America/Sao_Paulo";
       const todayLocal = getLocalDateTimeParts(new Date(), timezone).dateString;
-
-      const rows = await db
-        .select()
-        .from(ClientReturnScheduleTable)
-        .where(eq(ClientReturnScheduleTable.companyId, companyId))
-        .orderBy(asc(ClientReturnScheduleTable.targetDate));
 
       const dueSoonCount = rows.filter(
         (row) =>

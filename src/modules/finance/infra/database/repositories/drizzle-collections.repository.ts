@@ -264,10 +264,12 @@ export class DrizzleCollectionsRepository implements CollectionsRepository {
       const [row] = await getAppointments(tx, companyId, [appointmentId]);
       if (!row) throw notFound();
       const receivable = toReceivable(row);
-      const directReceipts = await listForDocument(tx, companyId, row.document?.id);
-      const orderFallbackMap = "appointmentId" in target
-        ? await listOrderFallbackReceipts(tx, companyId, [appointmentId])
-        : new Map<string, Receipt[]>();
+      const [directReceipts, orderFallbackMap] = await Promise.all([
+        listForDocument(tx, companyId, row.document?.id),
+        "appointmentId" in target
+          ? listOrderFallbackReceipts(tx, companyId, [appointmentId])
+          : Promise.resolve(new Map<string, Receipt[]>()),
+      ]);
       const receipts = mergeReceiptsWithOrderFallback(
         directReceipts,
         orderFallbackMap.get(appointmentId) ?? [],

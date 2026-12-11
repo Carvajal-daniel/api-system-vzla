@@ -1,3 +1,4 @@
+import { sanitizeCustomerNotes } from "../../../../shared/utils/sanitize-customer-notes.js";
 import type { ActorContext } from "../../../../shared/auth/actor-context.js";
 import type {
   AppointmentAuditLogRecord,
@@ -173,7 +174,7 @@ export function toAppointmentOutputDTO(
     endsAt: appointment.endsAt.toISOString(),
     status: appointment.status,
     cancellationReason: appointment.cancellationReason,
-    notes: appointment.notes,
+    notes: sanitizeCustomerNotes(appointment.notes),
     isGuest: appointment.isGuest,
     isFitIn: appointment.isFitIn,
     usesClubBenefit: appointment.usesClubBenefit,

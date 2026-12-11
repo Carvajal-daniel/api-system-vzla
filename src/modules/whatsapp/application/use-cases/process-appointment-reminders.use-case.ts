@@ -1,6 +1,9 @@
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
 import { getLocalDateTimeParts } from "../../../appointments/domain/services/timezone-utils.js";
-import { renderReminderMessage } from "../../../Company/domain/reminder-templates.js";
+import {
+  getReminderButtonsMetadata,
+  renderReminderMessage,
+} from "../../../Company/domain/reminder-templates.js";
 import type { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
 import { WhatsAppMessage } from "../../domain/entities/whatsapp-message.entity.js";
 import type {
@@ -52,10 +55,13 @@ function buildReminderMessage(
           ? `${frontendBase}/${appt.companySlug}`
           : `${frontendBase}/book/${appt.companyId}`;
 
+    const locale = appt.companyLocale ?? "pt-BR";
     return renderReminderMessage(
       {
         template: appt.reminderSettings.template,
         message: appt.reminderSettings.message ?? null,
+        servicePhone: appt.reminderSettings.servicePhone ?? null,
+        externalUrl: appt.reminderSettings.externalUrl ?? null,
       },
       {
         clientName: appt.clientName,
@@ -66,7 +72,7 @@ function buildReminderMessage(
         time: `${hh}:${mm}`,
         appUrl,
       },
-      "pt-BR",
+      locale,
     );
   }
 
@@ -138,6 +144,9 @@ export class ProcessAppointmentRemindersUseCase {
         );
         if (!quota.allowed) {
           skippedQuotaCount += 1;
+          this.logger?.warn(
+            `[Reminders] Cota mensal excedida para tenant ${appt.companyId}; lembrete ${appt.appointmentId} (${windowType}) ignorado.`,
+          );
           continue;
         }
 
@@ -146,6 +155,9 @@ export class ProcessAppointmentRemindersUseCase {
           normalizedPhone = Phone.create(appt.clientPhone).value;
         } catch {
           failedCount += 1;
+          this.logger?.warn(
+            `[Reminders] Telefone inválido no agendamento ${appt.appointmentId} (tenant ${appt.companyId}); lembrete não enviado.`,
+          );
           continue;
         }
 
@@ -178,10 +190,19 @@ export class ProcessAppointmentRemindersUseCase {
             status: "WAITING_CLIENT",
           });
 
+          const buttons = appt.reminderSettings?.enabled
+            ? getReminderButtonsMetadata(
+                appt.reminderSettings.template,
+                appt.companyLocale ?? "pt-BR",
+              )
+            : undefined;
+
           const outboundMessage = WhatsAppMessage.create({
             companyId: appt.companyId,
             conversationId: conversation.id,
-            externalMessageId: dispatch.externalMessageId ?? null,
+            externalMessageId:
+              dispatch.externalMessageId ??
+              `reminder:${appt.appointmentId}:${windowType}`,
             direction: "OUTBOUND",
             senderType: "AI_AGENT",
             content: text,
@@ -189,11 +210,34 @@ export class ProcessAppointmentRemindersUseCase {
               type: "APPOINTMENT_REMINDER",
               windowType,
               appointmentId: appt.appointmentId,
+              template: appt.reminderSettings?.template ?? "default",
+              ...(buttons ? { buttons } : {}),
             },
             sentAt: now,
           });
 
           await this.messagesRepository.createIdempotent(outboundMessage);
+
+          // Registra na conversa que há um lembrete aguardando resposta ("1/Confirmar" ou "2/Cancelar"),
+          // garantindo prioridade máxima antes do menu principal da Recepcionista IA.
+          if (this.conversationsRepository.updateSessionState) {
+            await this.conversationsRepository.updateSessionState({
+              companyId: appt.companyId,
+              conversationId: conversation.id,
+              pendingQuestion: "REMINDER_CONFIRMATION",
+              sessionContext: {
+                ...(conversation.sessionContext ?? {}),
+                conversationState: "AWAITING_REMINDER_CONFIRMATION",
+                pendingReminderConfirmation: {
+                  appointmentId: appt.appointmentId,
+                  sentAt: now.toISOString(),
+                  startsAt: appt.startsAt.toISOString(),
+                  collaboratorName: appt.collaboratorName,
+                  serviceName: appt.serviceName,
+                },
+              },
+            });
+          }
 
           await this.planQuotaGuard.recordAiUsage({
             tenantId: appt.companyId,
@@ -208,6 +252,10 @@ export class ProcessAppointmentRemindersUseCase {
             },
             now,
           });
+
+          this.logger?.info(
+            `[Reminders] Lembrete enviado para agendamento ${appt.appointmentId} (tenant ${appt.companyId}, janela ${windowType}, modelo ${appt.reminderSettings?.template ?? "default"}).`,
+          );
 
           sentCount += 1;
         } catch (error) {

@@ -52,6 +52,11 @@ export const WhatsAppMessagesTable = pgTable(
       table.conversationId,
       table.sentAt,
     ),
+    index("whatsapp_messages_company_sender_sent_idx").on(
+      table.companyId,
+      table.senderType,
+      table.sentAt,
+    ),
     check(
       "whatsapp_messages_direction_chk",
       sql`${table.direction} IN ('INBOUND', 'OUTBOUND')`,

@@ -26,6 +26,7 @@ export const ExpenseTable = pgTable("expenses", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   index("expenses_company_due_idx").on(t.companyId, t.dueDate),
+  index("expenses_company_status_due_idx").on(t.companyId, t.status, t.dueDate),
   index("expenses_company_paid_idx").on(t.companyId, t.paidAt),
   unique("expenses_company_source_unique").on(t.companyId, t.externalSourceType, t.externalSourceId),
   unique("expenses_company_request_unique").on(t.companyId, t.requestKey),

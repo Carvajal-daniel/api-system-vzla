@@ -187,6 +187,7 @@ export interface AiExecutedToolAction {
     | "consultar_meus_agendamentos"
     | "criar_agendamento"
     | "reagendar_agendamento"
+    | "confirmar_agendamento"
     | "cancelar_agendamento"
     | "gerar_pagamento_clube"
     | "verificar_status_pagamento"
@@ -208,6 +209,7 @@ export interface AiBookingCustomerAppointment {
   depositPaidCents?: number;
   usesClubBenefit?: boolean;
   depositRefundEligible?: boolean | null;
+  reminderSentAt?: string | null;
 }
 
 export interface AiBookingClosedAppointment {
@@ -382,6 +384,18 @@ export interface AiBookingToolExecutor {
     localTime?: string;
     status: string;
     collaboratorId: string;
+  }>;
+
+  confirmAppointment?(input: {
+    appointmentId: string;
+  }): Promise<{
+    id: string;
+    status: string;
+    startsAt: string;
+    localDate?: string;
+    localTime?: string;
+    collaboratorName?: string;
+    serviceName?: string;
   }>;
 
   cancelAppointment(input: {

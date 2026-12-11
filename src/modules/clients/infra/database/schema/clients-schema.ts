@@ -49,5 +49,7 @@ export const ClientTable = pgTable(
     unique("clients_company_id_unique").on(table.companyId, table.id),
     uniqueIndex("clients_company_phone_unique").on(table.companyId, table.phone),
     index("clients_company_name_idx").on(table.companyId, table.name),
+    index("clients_company_last_visit_idx").on(table.companyId, table.lastVisitAt),
+    index("clients_company_birth_date_idx").on(table.companyId, table.birthDate),
   ],
 );

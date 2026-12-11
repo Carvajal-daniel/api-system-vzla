@@ -12,6 +12,41 @@ import type {
 
 const HOUR_MS = 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
+const POLL_GRACE_MS = 2 * MINUTE_MS;
+
+/**
+ * Avalia se o agendamento futuro já entrou na antecedência configurada em Comunicação
+ * (1h, 2h, 4h ou 24h), garantindo disparo imediato mesmo para reservas criadas já dentro
+ * da janela de antecedência (ex.: criadas 20 ou 60 minutos antes do início).
+ */
+export function isWithinReminderLeadWindow(params: {
+  leadMs: number;
+  windowType: ReminderWindowType;
+  configuredHours: number | null;
+}): boolean {
+  if (params.leadMs <= 0) return false;
+
+  if (params.windowType === "24H") {
+    if (params.configuredHours === 24) {
+      return params.leadMs <= 24 * HOUR_MS + POLL_GRACE_MS;
+    }
+    if (params.configuredHours === null) {
+      return (
+        params.leadMs > 22 * HOUR_MS &&
+        params.leadMs <= 24 * HOUR_MS + POLL_GRACE_MS
+      );
+    }
+    return false;
+  }
+
+  if (params.configuredHours === 24) {
+    return false;
+  }
+
+  const targetHours = params.configuredHours ?? 2;
+  const upperMs = targetHours * HOUR_MS + POLL_GRACE_MS;
+  return params.leadMs <= upperMs;
+}
 
 export class DrizzleAppointmentRemindersRepository
   implements AppointmentRemindersRepository
@@ -21,18 +56,15 @@ export class DrizzleAppointmentRemindersRepository
     now: Date;
     windowType: ReminderWindowType;
   }): Promise<PendingReminderAppointment[]> {
-    // Busca uma janela ampla no SQL e aplica o filtro fino pela preferência configurada
-    // em company_settings.preferences.reminders (1h, 2h, 4h ou 24h).
-    const minLeadMs = params.windowType === "24H" ? 23 * HOUR_MS : 15 * MINUTE_MS;
-    const maxLeadMs =
-      params.windowType === "24H" ? 25 * HOUR_MS : 4.5 * HOUR_MS;
+    // Busca todos os agendamentos futuros (startsAt > now em UTC) cuja janela máxima de até 24h já abriu
+    // e aplica o filtro fino pela antecedência configurada em company_settings.preferences.reminders.
+    const maxLeadMs = 24 * HOUR_MS + 5 * MINUTE_MS;
 
-    const windowStart = new Date(params.now.getTime() + minLeadMs);
     const windowEnd = new Date(params.now.getTime() + maxLeadMs);
 
     const conditions = [
-      inArray(AppointmentTable.status, ["PENDING", "CONFIRMED"]),
-      gt(AppointmentTable.startsAt, windowStart),
+      inArray(AppointmentTable.status, ["PENDING", "PENDING_PAYMENT", "CONFIRMED"]),
+      gt(AppointmentTable.startsAt, params.now),
       lte(AppointmentTable.startsAt, windowEnd),
       params.windowType === "24H"
         ? isNull(AppointmentTable.reminder24hSentAt)
@@ -57,6 +89,7 @@ export class DrizzleAppointmentRemindersRepository
         collaboratorName: CollaboratorTable.name,
         startsAt: AppointmentTable.startsAt,
         preferences: CompanySettingsTable.preferences,
+        appearance: CompanySettingsTable.appearance,
       })
       .from(AppointmentTable)
       .innerJoin(CompanyTable, eq(AppointmentTable.companyId, CompanyTable.id))
@@ -82,18 +115,17 @@ export class DrizzleAppointmentRemindersRepository
         continue;
       }
 
-      const leadMs = row.startsAt.getTime() - params.now.getTime();
-      if (params.windowType === "24H") {
-        // Se configurado para outra janela menor (< 24h), não duplica na janela de 24h.
-        if (reminderPref && reminderPref.hours !== 24) continue;
-        if (leadMs <= 23 * HOUR_MS || leadMs > 25 * HOUR_MS) continue;
-      } else {
-        // Janela curta: respeita o número de horas configurado (1h, 2h ou 4h); padrão 2h se não configurado.
-        if (reminderPref && reminderPref.hours === 24) continue;
-        const targetHours = reminderPref?.hours ?? 2;
-        const lowerMs = Math.max(15 * MINUTE_MS, (targetHours - 0.5) * HOUR_MS);
-        const upperMs = (targetHours + 0.5) * HOUR_MS;
-        if (leadMs <= lowerMs || leadMs > upperMs) continue;
+      const startsAtDate =
+        row.startsAt instanceof Date ? row.startsAt : new Date(row.startsAt);
+      const leadMs = startsAtDate.getTime() - params.now.getTime();
+      if (
+        !isWithinReminderLeadWindow({
+          leadMs,
+          windowType: params.windowType,
+          configuredHours: reminderPref?.hours ?? null,
+        })
+      ) {
+        continue;
       }
 
       matched.push({
@@ -102,16 +134,18 @@ export class DrizzleAppointmentRemindersRepository
         companyName: row.companyName,
         companySlug: row.companySlug,
         companyTimezone: row.companyTimezone,
+        companyLocale: row.appearance?.locale === "es" ? "es" : "pt-BR",
         clientName: row.clientName,
         clientPhone: row.clientPhone,
         serviceName: row.serviceName,
         collaboratorName: row.collaboratorName,
-        startsAt: row.startsAt,
+        startsAt: startsAtDate,
         reminderSettings: reminderPref
           ? {
               enabled: reminderPref.enabled,
               hours: reminderPref.hours,
               template: reminderPref.template,
+              servicePhone: reminderPref.servicePhone ?? null,
               message: reminderPref.message,
               externalUrl: reminderPref.externalUrl,
             }

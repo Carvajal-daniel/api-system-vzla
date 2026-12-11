@@ -1,4 +1,5 @@
 import { ListCollaboratorWorkSchedulesUseCase } from "../../../application/use-cases/list-collaborator-work-schedules.use-case.js";
+import { ListCompanyWorkSchedulesUseCase } from "../../../application/use-cases/list-company-work-schedules.use-case.js";
 import { ListOwnWorkSchedulesUseCase } from "../../../application/use-cases/list-own-work-schedules.use-case.js";
 import { UpsertCollaboratorWorkSchedulesUseCase } from "../../../application/use-cases/upsert-collaborator-work-schedules.use-case.js";
 import { DrizzleWorkScheduleCollaboratorLookupRepository } from "../../database/repositories/drizzle-collaborator-lookup.repository.js";
@@ -18,6 +19,7 @@ export function makeWorkSchedulesController(): WorkSchedulesController {
       collaboratorLookupRepository,
       workSchedulesRepository,
     ),
+    listCompanyWorkSchedulesUseCase: new ListCompanyWorkSchedulesUseCase(workSchedulesRepository),
     listOwnWorkSchedulesUseCase: new ListOwnWorkSchedulesUseCase(workSchedulesRepository),
   });
 }

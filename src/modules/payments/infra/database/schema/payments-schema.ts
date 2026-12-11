@@ -78,6 +78,8 @@ export const PaymentChargeTable = pgTable("payment_charges", {
   foreignKey({ name: "payment_charges_client_fk", columns: [t.companyId, t.clientId], foreignColumns: [ClientTable.companyId, ClientTable.id] }).onDelete("restrict"),
   uniqueIndex("payment_charges_external_idx").on(t.companyId, t.paymentProvider, t.externalId),
   index("payment_charges_provider_external_lookup_idx").on(t.paymentProvider, t.externalId),
+  index("payment_charges_company_status_paid_at_idx").on(t.companyId, t.status, t.paidAt),
+  index("payment_charges_company_ref_status_idx").on(t.companyId, t.referenceType, t.status),
   uniqueIndex("payment_charges_pending_reference_idx").on(t.companyId, t.referenceType, t.referenceId).where(sql`${t.status} = 'PENDING'`),
   check("payment_charges_reference_check", sql`${t.referenceType} in ('ORDER','SUBSCRIPTION','APPOINTMENT_DEPOSIT')`),
   check("payment_charges_method_check", sql`${t.method} in ('PIX_DYNAMIC','PIX_STATIC','CREDIT_CARD')`),

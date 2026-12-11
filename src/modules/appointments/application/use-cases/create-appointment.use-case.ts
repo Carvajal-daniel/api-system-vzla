@@ -28,11 +28,19 @@ import {
   toAppointmentOutputDTO,
 } from "../dtos/appointment.dtos.js";
 
+export type OnAppointmentCreatedHook = (params: {
+  companyId: string;
+  appointmentId: string;
+  startsAt: Date;
+  now: Date;
+}) => Promise<unknown>;
+
 export class CreateAppointmentUseCase {
   constructor(
     private readonly lookupRepository: SchedulingContextLookupRepository,
     private readonly scheduleBlocksRepository: ScheduleBlocksRepository,
     private readonly appointmentsRepository: AppointmentsRepository,
+    private readonly onAppointmentCreatedHook?: OnAppointmentCreatedHook,
   ) {}
 
   async executePublic(
@@ -313,6 +321,19 @@ export class CreateAppointmentUseCase {
       },
     });
 
-    return toAppointmentOutputDTO(saved ?? appointment, replacedAppointment, coverage);
+    const persisted = saved ?? appointment;
+
+    // Dispara de forma assíncrona o hook pós-criação (ex.: lembrete imediato no WhatsApp
+    // quando o agendamento nasce já dentro da antecedência configurada) sem bloquear a resposta.
+    if (this.onAppointmentCreatedHook) {
+      void this.onAppointmentCreatedHook({
+        companyId: params.companyId,
+        appointmentId: persisted.id,
+        startsAt: persisted.startsAt,
+        now: params.now,
+      }).catch(() => undefined);
+    }
+
+    return toAppointmentOutputDTO(persisted, replacedAppointment, coverage);
   }
 }

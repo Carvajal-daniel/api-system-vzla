@@ -231,39 +231,52 @@ export class DrizzleWhatsAppConversationsRepository
     }
 
     const conversationIds = rows.map((row) => row.id);
-    const recentMessages = await db
-      .select({
-        conversationId: WhatsAppMessagesTable.conversationId,
-        content: WhatsAppMessagesTable.content,
-        direction: WhatsAppMessagesTable.direction,
-        sentAt: WhatsAppMessagesTable.sentAt,
-      })
-      .from(WhatsAppMessagesTable)
-      .where(
-        and(
-          eq(WhatsAppMessagesTable.companyId, companyId),
-          inArray(WhatsAppMessagesTable.conversationId, conversationIds),
+    // Usa DISTINCT ON para buscar apenas a última mensagem de cada conversa (evita varrer todo o histórico em memória)
+    // e consulta paralela enxuta para detectar se já houve ao menos uma resposta OUTBOUND.
+    const [latestMessages, outboundConversations] = await Promise.all([
+      db
+        .selectDistinctOn([WhatsAppMessagesTable.conversationId], {
+          conversationId: WhatsAppMessagesTable.conversationId,
+          content: WhatsAppMessagesTable.content,
+          direction: WhatsAppMessagesTable.direction,
+        })
+        .from(WhatsAppMessagesTable)
+        .where(
+          and(
+            eq(WhatsAppMessagesTable.companyId, companyId),
+            inArray(WhatsAppMessagesTable.conversationId, conversationIds),
+          ),
+        )
+        .orderBy(
+          WhatsAppMessagesTable.conversationId,
+          desc(WhatsAppMessagesTable.sentAt),
+          // Em timestamps iguais, a resposta OUTBOUND da IA/atendente representa a última mensagem da conversa.
+          sql`CASE WHEN ${WhatsAppMessagesTable.direction} = 'INBOUND' THEN 0 ELSE 1 END DESC`,
+          desc(WhatsAppMessagesTable.id),
         ),
-      )
-      .orderBy(
-        desc(WhatsAppMessagesTable.sentAt),
-        // Em timestamps iguais, a resposta OUTBOUND da IA/atendente representa a última mensagem da conversa.
-        sql`CASE WHEN ${WhatsAppMessagesTable.direction} = 'INBOUND' THEN 0 ELSE 1 END DESC`,
-        desc(WhatsAppMessagesTable.id),
-      );
+      db
+        .selectDistinct({
+          conversationId: WhatsAppMessagesTable.conversationId,
+        })
+        .from(WhatsAppMessagesTable)
+        .where(
+          and(
+            eq(WhatsAppMessagesTable.companyId, companyId),
+            inArray(WhatsAppMessagesTable.conversationId, conversationIds),
+            eq(WhatsAppMessagesTable.direction, "OUTBOUND"),
+          ),
+        ),
+    ]);
 
     const previewByConversation = new Map<string, string>();
     const lastDirectionByConversation = new Map<string, WhatsAppMessageDirection>();
-    const hasOutboundByConversation = new Set<string>();
-    for (const msg of recentMessages) {
-      if (!previewByConversation.has(msg.conversationId)) {
-        previewByConversation.set(msg.conversationId, msg.content);
-        lastDirectionByConversation.set(msg.conversationId, msg.direction);
-      }
-      if (msg.direction === "OUTBOUND") {
-        hasOutboundByConversation.add(msg.conversationId);
-      }
+    for (const msg of latestMessages) {
+      previewByConversation.set(msg.conversationId, msg.content);
+      lastDirectionByConversation.set(msg.conversationId, msg.direction);
     }
+    const hasOutboundByConversation = new Set<string>(
+      outboundConversations.map((item) => item.conversationId),
+    );
 
     return rows.map((row) => ({
       conversation: mapRow(row),

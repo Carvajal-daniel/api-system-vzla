@@ -105,6 +105,9 @@ export class DrizzleInventoryRepository implements InventoryRepository {
   async listMovements(companyId: string, filters: MovementFilters) {
     const { timezone } = await companyPolicy(companyId);
     const day = movementDay(timezone);
+    const dayMs = 86_400_000;
+    const fromUtcBound = filters.from ? new Date(Date.parse(`${filters.from}T00:00:00Z`) - dayMs) : undefined;
+    const toUtcBound = filters.to ? new Date(Date.parse(`${filters.to}T23:59:59.999Z`) + dayMs) : undefined;
     const rows = await db.select({
       ...getTableColumns(movement), itemName: item.name, collaboratorName: CollaboratorTable.name,
       occurredOn: sql<string>`to_char(${day}, 'YYYY-MM-DD')`,
@@ -114,6 +117,8 @@ export class DrizzleInventoryRepository implements InventoryRepository {
       .leftJoin(CollaboratorTable, and(eq(CollaboratorTable.id, movement.collaboratorId),
         eq(CollaboratorTable.companyId, movement.companyId)))
       .where(and(eq(movement.companyId, companyId), filters.itemId ? eq(movement.itemId, filters.itemId) : undefined,
+        fromUtcBound ? gte(movement.occurredAt, fromUtcBound) : undefined,
+        toUtcBound ? lte(movement.occurredAt, toUtcBound) : undefined,
         filters.from ? gte(day, sql`${filters.from}::date`) : undefined,
         filters.to ? lte(day, sql`${filters.to}::date`) : undefined))
       .orderBy(desc(movement.occurredAt), desc(movement.createdAt), desc(movement.id))
@@ -124,6 +129,10 @@ export class DrizzleInventoryRepository implements InventoryRepository {
   async summary(companyId: string) {
     const { today, timezone, currency } = await companyPolicy(companyId);
     const day = movementDay(timezone);
+    const dayMs = 86_400_000;
+    const monthStartStr = today.slice(0, 7) + "-01";
+    const fromUtcBound = new Date(Date.parse(`${monthStartStr}T00:00:00Z`) - dayMs);
+    const toUtcBound = new Date(Date.parse(`${today}T23:59:59.999Z`) + dayMs);
     const [[stock], [monthly]] = await Promise.all([
       db.select({
         totalItems: sql<number>`count(*)`.mapWith(Number),
@@ -135,8 +144,13 @@ export class DrizzleInventoryRepository implements InventoryRepository {
         outgoingMovements: sql<number>`count(*) filter (where ${movement.stockDelta} < 0 and ${movement.reversesMovementId} is null
            and not exists (${sql`select 1 from inventory_movements reversal where reversal.company_id = ${movement.companyId}
              and reversal.reverses_movement_id = ${movement.id}`}))`.mapWith(Number),
-      }).from(movement).where(and(eq(movement.companyId, companyId), gte(day, sql`${today.slice(0, 7) + "-01"}::date`),
-        lte(day, sql`${today}::date`))),
+      }).from(movement).where(and(
+        eq(movement.companyId, companyId),
+        gte(movement.occurredAt, fromUtcBound),
+        lte(movement.occurredAt, toUtcBound),
+        gte(day, sql`${monthStartStr}::date`),
+        lte(day, sql`${today}::date`),
+      )),
     ]);
     return { ...stock, ...monthly, currency, today };
   }

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Phone } from "../../../../shared/value-objects/phone.value-object.js";
+import { sanitizeCustomerNotes } from "../../../../shared/utils/sanitize-customer-notes.js";
 import { InvalidClientDataError } from "../errors/client-errors.js";
 
 export interface ClientProps {
@@ -215,7 +216,7 @@ export class Client {
       email: this.props.email,
       birthDate: this.props.birthDate,
       tags: [...this.props.tags],
-      notes: this.props.notes,
+      notes: sanitizeCustomerNotes(this.props.notes),
       lastVisitAt: this.props.lastVisitAt
         ? this.props.lastVisitAt.toISOString()
         : null,

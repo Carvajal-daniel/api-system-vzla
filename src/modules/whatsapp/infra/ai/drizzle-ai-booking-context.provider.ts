@@ -31,9 +31,13 @@ import {
   PaymentChargeTable,
 } from "../../../payments/infra/database/schema/payments-schema.js";
 import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
+import { WaitlistUseCase } from "../../../operations/application/waitlist.use-case.js";
+import { DrizzleOperationsRepository } from "../../../operations/infra/database/repositories/drizzle-operations.repository.js";
+import { WhatsAppOperationsNotificationAdapter } from "../../../operations/infra/notifications/whatsapp-operations-notification.adapter.js";
 import { ProcessPaymentWebhookUseCase } from "../../../payments/application/use-cases/process-payment-webhook.use-case.js";
 import { DrizzlePaymentWebhookRepository } from "../../../payments/infra/database/drizzle-payment-webhook.repository.js";
 import { flushWhatsAppOutboxNow } from "../scheduler/whatsapp-outbox-scheduler.js";
+import { triggerImmediateReminderForTenant } from "../scheduler/appointment-reminders-scheduler.js";
 import { WhatsAppConversationsTable } from "../database/schema/whatsapp-conversations-schema.js";
 import { CollaboratorTable } from "../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
@@ -236,6 +240,8 @@ export class DrizzleAiBookingContextProvider
     this.lookupRepository,
     this.scheduleBlocksRepository,
     this.appointmentsRepository,
+    ({ companyId, now }) =>
+      triggerImmediateReminderForTenant({ companyId, now }),
   );
   private readonly rescheduleAppointmentUseCase =
     new RescheduleAppointmentUseCase(
@@ -244,10 +250,14 @@ export class DrizzleAiBookingContextProvider
       this.appointmentsRepository,
     );
   private readonly depositCancellationService = new DepositCancellationService();
+  private readonly waitlistUseCase = new WaitlistUseCase(
+    new DrizzleOperationsRepository(),
+    new WhatsAppOperationsNotificationAdapter(),
+  );
   private readonly updateAppointmentStatusUseCase =
     new UpdateAppointmentStatusUseCase(
       this.appointmentsRepository,
-      undefined,
+      this.waitlistUseCase,
       undefined,
       undefined,
       this.depositCancellationService,
@@ -1062,6 +1072,8 @@ export class DrizzleAiBookingContextProvider
           status: AppointmentTable.status,
           depositPaidCents: AppointmentTable.depositPaidCents,
           usesClubBenefit: AppointmentTable.usesClubBenefit,
+          reminder2hSentAt: AppointmentTable.reminder2hSentAt,
+          reminder24hSentAt: AppointmentTable.reminder24hSentAt,
         })
         .from(AppointmentTable)
         .innerJoin(
@@ -1150,6 +1162,8 @@ export class DrizzleAiBookingContextProvider
           depositPaidCents,
           usesClubBenefit: row.usesClubBenefit,
           depositRefundEligible,
+          reminderSentAt:
+            (row.reminder2hSentAt ?? row.reminder24hSentAt)?.toISOString() ?? null,
         };
       }),
       recentClosedAppointments,
@@ -2307,6 +2321,24 @@ export class DrizzleAiBookingContextProvider
           ...formatLocalSlot(updated.startsAt),
           status: updated.status,
           collaboratorId: updated.collaboratorId,
+        };
+      },
+
+      confirmAppointment: async ({ appointmentId }) => {
+        await requireCustomerAppointment(appointmentId);
+        const updated = await this.updateAppointmentStatusUseCase.execute({
+          actor: aiActor,
+          actorSource: "WHATSAPP_AI",
+          appointmentId,
+          status: "CONFIRMED",
+        });
+
+        return {
+          id: updated.id,
+          status: updated.status,
+          startsAt: updated.startsAt,
+          ...formatLocalSlot(updated.startsAt),
+          serviceName: updated.serviceNameSnapshot,
         };
       },
 

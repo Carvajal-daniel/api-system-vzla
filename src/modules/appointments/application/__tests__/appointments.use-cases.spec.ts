@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActorContext } from "../../../../shared/auth/actor-context.js";
 import { ScheduleBlock } from "../../domain/entities/schedule-block.entity.js";
 import {
@@ -740,5 +740,35 @@ describe("Appointments & Availability Use Cases", () => {
       now: afterEnd,
     });
     expect(completed.status).toBe("COMPLETED");
+  });
+
+  it("triggers onAppointmentCreatedHook asynchronously after persisting a booking without blocking on hook failure", async () => {
+    const onCreated = vi.fn().mockRejectedValue(new Error("transient reminder error"));
+    const createWithHook = new CreateAppointmentUseCase(
+      lookupRepo,
+      blocksRepo,
+      appointmentsRepo,
+      onCreated,
+    );
+
+    const startsAt = localDateTimeToUtc(2026, 11, 25, 9, 0, tzBrazil);
+    const created = await createWithHook.executeInternal({
+      actor: ownerA,
+      serviceId: "service-cut",
+      collaboratorId: "collab-a1",
+      startsAt,
+      clientName: "Cliente Imediato",
+      clientPhone: "+5511987654321",
+      now,
+    });
+
+    expect(created.id).toBeTruthy();
+    expect(onCreated).toHaveBeenCalledTimes(1);
+    expect(onCreated).toHaveBeenCalledWith({
+      companyId: "company-a",
+      appointmentId: created.id,
+      startsAt,
+      now,
+    });
   });
 });

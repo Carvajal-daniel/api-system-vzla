@@ -23,6 +23,16 @@ function toDomain(row: WorkScheduleRow): WorkScheduleEntity {
 }
 
 export class DrizzleWorkSchedulesRepository implements WorkSchedulesRepository {
+  async findByCompany(companyId: string): Promise<WorkScheduleEntity[]> {
+    const rows = await db
+      .select()
+      .from(WorkScheduleTable)
+      .where(eq(WorkScheduleTable.companyId, companyId))
+      .orderBy(asc(WorkScheduleTable.collaboratorId), asc(WorkScheduleTable.dayOfWeek));
+
+    return rows.map(toDomain);
+  }
+
   async findByCollaboratorInCompany(
     collaboratorId: string,
     companyId: string,

@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { db } from "../../../../../shared/database/database.js";
 import { AppointmentTable } from "../../../../appointments/infra/database/schema/appointments-schema.js";
 import { SubscriptionPlanTable } from "../../../../appointments/infra/database/schema/subscription-plans-schema.js";
@@ -198,6 +198,22 @@ export async function readExecutiveDashboard(params: {
           and(
             eq(PaymentChargeTable.companyId, params.companyId),
             eq(PaymentChargeTable.referenceType, "APPOINTMENT_DEPOSIT"),
+            // Filtra cobranças de sinal pela janela do período direto no SQL para evitar varrer todo o histórico.
+            or(
+              and(
+                gte(PaymentChargeTable.paidAt, fromUtc),
+                lte(PaymentChargeTable.paidAt, toUtc),
+              ),
+              and(
+                isNull(PaymentChargeTable.paidAt),
+                gte(PaymentChargeTable.expiresAt, fromUtc),
+                lte(PaymentChargeTable.expiresAt, toUtc),
+              ),
+              and(
+                isNull(PaymentChargeTable.paidAt),
+                isNull(PaymentChargeTable.expiresAt),
+              ),
+            ),
           ),
         ),
       db

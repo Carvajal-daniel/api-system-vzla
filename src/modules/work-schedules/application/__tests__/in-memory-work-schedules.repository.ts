@@ -20,6 +20,17 @@ export class InMemoryWorkSchedulesRepository implements WorkSchedulesRepository 
     });
   }
 
+  async findByCompany(companyId: string): Promise<WorkScheduleEntity[]> {
+    return this.items
+      .filter((item) => item.companyId === companyId)
+      .sort(
+        (a, b) =>
+          a.collaboratorId.localeCompare(b.collaboratorId) ||
+          a.dayOfWeek - b.dayOfWeek,
+      )
+      .map((item) => this.clone(item));
+  }
+
   async findByCollaboratorInCompany(
     collaboratorId: string,
     companyId: string,

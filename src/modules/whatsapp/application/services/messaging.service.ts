@@ -13,12 +13,26 @@ export class MessagingServiceError extends DomainError {
     super(message, code, reasonCode);
   }
 }
+import { isEvolutionApiConfigured } from "../../../../shared/config/env.js";
 import { db } from "../../../../shared/database/database.js";
 import { normalizePhoneE164 } from "../../../../shared/utils/phone-e164.js";
 import {
   EVOLUTION_SAFETY_LIMITS,
   getPlanFeatures,
 } from "../../../billing/domain/services/plan-features.js";
+
+function defaultEvolutionDelayMs(): number {
+  if (process.env.NODE_ENV === "test" || process.env.VITEST === "true") {
+    return 0;
+  }
+  const min = EVOLUTION_SAFETY_LIMITS.minDelayMs;
+  const max = EVOLUTION_SAFETY_LIMITS.maxDelayMs;
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import {
   WhatsAppMessage,
@@ -134,9 +148,15 @@ export class DrizzleMessagingSafetyCounters implements MessagingSafetyCounters {
 /**
  * Ponto único de saída de mensagens WhatsApp do sistema (Regra de Ouro do WhatsApp).
  * Resolve o canal ativo da empresa (Evolution API ou API Oficial Datafy/YCloud), valida limites do plano,
- * aplica trava anti-ban na Evolution, valida janela de 24h na API Oficial, grava no Inbox interno e audita o disparo.
+ * aplica cadência técnica natural na Evolution (sem teto horário/diário para atendimento operacional),
+ * valida janela de 24h na API Oficial, grava no Inbox interno e audita o disparo.
  */
 export class MessagingService {
+  private readonly lastEvolutionDispatchAt = new Map<string, number>();
+  private readonly evolutionQueue = new Map<string, Promise<void>>();
+  private readonly resolveEvolutionDelayMs: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+
   constructor(
     private readonly channelsRepository: TenantWhatsAppChannelsRepository,
     private readonly connectionRepository: CompanyWhatsAppConnectionRepository,
@@ -144,7 +164,51 @@ export class MessagingService {
     private readonly messagesRepository: WhatsAppMessagesRepository,
     private readonly gateway: WhatsAppGatewayPort,
     private readonly counters: MessagingSafetyCounters = new DrizzleMessagingSafetyCounters(),
-  ) {}
+    options?: {
+      evolutionDelayMs?: (() => number) | number;
+      sleepFn?: (ms: number) => Promise<void>;
+    },
+  ) {
+    this.resolveEvolutionDelayMs =
+      typeof options?.evolutionDelayMs === "number"
+        ? () => options.evolutionDelayMs as number
+        : options?.evolutionDelayMs ?? defaultEvolutionDelayMs;
+    this.sleepFn = options?.sleepFn ?? defaultSleep;
+  }
+
+  // Serializa e espaça discretamente envios consecutivos na Evolution API por tenant (800–1500ms) sem rejeitar envios.
+  private async runWithEvolutionPacing<T>(
+    companyId: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.evolutionQueue.get(companyId) ?? Promise.resolve();
+    let release!: () => void;
+    const currentLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = previous.then(() => currentLock);
+    this.evolutionQueue.set(companyId, nextChain);
+
+    await previous;
+    try {
+      const targetGapMs = Math.max(0, this.resolveEvolutionDelayMs());
+      const lastSentAt = this.lastEvolutionDispatchAt.get(companyId);
+      if (targetGapMs > 0 && lastSentAt !== undefined) {
+        const elapsed = Date.now() - lastSentAt;
+        if (elapsed < targetGapMs) {
+          await this.sleepFn(targetGapMs - elapsed);
+        }
+      }
+      const result = await task();
+      this.lastEvolutionDispatchAt.set(companyId, Date.now());
+      return result;
+    } finally {
+      release();
+      if (this.evolutionQueue.get(companyId) === nextChain) {
+        this.evolutionQueue.delete(companyId);
+      }
+    }
+  }
 
   public async dispatch(
     input: DispatchWhatsAppMessageInput,
@@ -204,35 +268,7 @@ export class MessagingService {
       }
     }
 
-    // Trava de segurança na Evolution API: máx. 20/hora e 80/dia para evitar banimento.
-    if (activeProvider === "EVOLUTION") {
-      const [lastHourCount, lastDayCount] = await Promise.all([
-        this.counters.countOutboundSince(
-          input.companyId,
-          new Date(now.getTime() - 60 * 60 * 1000),
-        ),
-        this.counters.countOutboundSince(
-          input.companyId,
-          new Date(now.getTime() - 24 * 60 * 60 * 1000),
-        ),
-      ]);
-
-      if (lastHourCount >= EVOLUTION_SAFETY_LIMITS.maxPerHour) {
-        throw new MessagingServiceError(
-          `Limite de segurança da Evolution API atingido (${EVOLUTION_SAFETY_LIMITS.maxPerHour} envios/hora). Aguarde antes de enviar novas mensagens ou utilize a API Oficial.`,
-          "UNPROCESSABLE_ENTITY",
-          "EVOLUTION_HOURLY_LIMIT_REACHED",
-        );
-      }
-
-      if (lastDayCount >= EVOLUTION_SAFETY_LIMITS.maxPerDay) {
-        throw new MessagingServiceError(
-          `Limite diário de segurança da Evolution API atingido (${EVOLUTION_SAFETY_LIMITS.maxPerDay} envios/dia). Utilize a API Oficial para alto volume.`,
-          "UNPROCESSABLE_ENTITY",
-          "EVOLUTION_DAILY_LIMIT_REACHED",
-        );
-      }
-    }
+    // Envio operacional via Evolution API é livre de teto horário/diário; campanhas em massa permanecem bloqueadas acima.
 
     // Localiza ou cria conversa no Inbox interno antes do envio para validar janela de 24h quando API Oficial.
     const existingConversation =
@@ -267,19 +303,25 @@ export class MessagingService {
     (input.templateVariables ?? []).forEach((val, idx) => {
       templateVarsRecord[String(idx + 1)] = val;
     });
-    const sendResult = input.templateName
-      ? await this.gateway.sendTemplate({
-          tenantId: input.companyId,
-          to: normalizedPhone,
-          templateName: input.templateName,
-          variables: templateVarsRecord,
-        })
-      : await this.gateway.sendText({
-          tenantId: input.companyId,
-          to: normalizedPhone,
-          text: trimmedContent,
-          purpose: gatewayPurpose,
-        });
+    const dispatchViaGateway = () =>
+      input.templateName
+        ? this.gateway.sendTemplate({
+            tenantId: input.companyId,
+            to: normalizedPhone,
+            templateName: input.templateName,
+            variables: templateVarsRecord,
+          })
+        : this.gateway.sendText({
+            tenantId: input.companyId,
+            to: normalizedPhone,
+            text: trimmedContent,
+            purpose: gatewayPurpose,
+          });
+
+    const sendResult =
+      activeProvider === "EVOLUTION"
+        ? await this.runWithEvolutionPacing(input.companyId, dispatchViaGateway)
+        : await dispatchViaGateway();
 
     const senderType =
       input.senderType ?? (purpose === "AI_REPLY" ? "AI_AGENT" : "OWNER");
@@ -328,7 +370,7 @@ export class MessagingService {
   private async resolveActiveProvider(
     companyId: string,
     purpose: MessagingPurpose,
-  ): Promise<TenantWhatsAppChannelProvider | null> {
+  ): Promise<TenantWhatsAppChannelProvider | "MOCK" | null> {
     const connectedChannels =
       await this.channelsRepository.listConnectedByTenant(companyId);
 
@@ -349,15 +391,21 @@ export class MessagingService {
 
     // Fallback para tabela legada company_whatsapp_connections.
     const legacy = await this.connectionRepository.findByCompanyId(companyId);
-    if (!legacy) {
-      return null;
+    if (legacy) {
+      if (legacy.datafyEnabled && legacy.datafyStatus === "CONNECTED") {
+        return "META_OFFICIAL";
+      }
+      if (legacy.evolutionStatus === "CONNECTED") {
+        return "EVOLUTION";
+      }
     }
-    if (legacy.datafyEnabled && legacy.datafyStatus === "CONNECTED") {
-      return "META_OFFICIAL";
+
+    // Em ambiente de simulação/local (sem Evolution API configurada e fora de produção),
+    // permite disparo no Inbox via adaptador MOCK para não bloquear testes e lembretes locais.
+    if (!isEvolutionApiConfigured() && process.env.NODE_ENV !== "production") {
+      return "MOCK";
     }
-    if (legacy.evolutionStatus === "CONNECTED") {
-      return "EVOLUTION";
-    }
+
     return null;
   }
 }

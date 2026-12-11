@@ -55,6 +55,7 @@ describe("AppointmentStatus State Machine", () => {
     expect(pending.blocksAvailability()).toBe(true);
     expect(pending.transitionTo("CONFIRMED").value).toBe("CONFIRMED");
     expect(pending.transitionTo("CANCELED").value).toBe("CANCELED");
+    expect(pending.transitionTo("NO_SHOW").value).toBe("NO_SHOW");
 
     const confirmed = AppointmentStatus.create("CONFIRMED");
     expect(confirmed.blocksAvailability()).toBe(true);
@@ -66,9 +67,6 @@ describe("AppointmentStatus State Machine", () => {
   it("rejects invalid direct transitions and any transition from terminal states", () => {
     const pending = AppointmentStatus.create("PENDING");
     expect(() => pending.transitionTo("COMPLETED")).toThrow(
-      InvalidAppointmentStatusTransitionError,
-    );
-    expect(() => pending.transitionTo("NO_SHOW")).toThrow(
       InvalidAppointmentStatusTransitionError,
     );
 

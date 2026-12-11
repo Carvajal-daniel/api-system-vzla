@@ -31,12 +31,12 @@ export const AI_SESSION_WINDOW_MS = AI_SESSION_WINDOW_HOURS * 60 * 60 * 1000;
 // Carência operacional em caso de inadimplência antes de pausar recursos Pro/Scale (sem apagar dados).
 export const BILLING_GRACE_PERIOD_DAYS = 5;
 
-// Limites de proteção contra banimento na Evolution API (protocolo WhatsApp Web não oficial).
+// Cadência técnica natural na Evolution API (sem bloqueio por cota horária ou diária para atendimento operacional).
 export const EVOLUTION_SAFETY_LIMITS = Object.freeze({
-  maxPerHour: 20,
-  maxPerDay: 80,
-  minDelaySeconds: 15,
-  maxDelaySeconds: 45,
+  maxPerHour: null as number | null,
+  maxPerDay: null as number | null,
+  minDelayMs: 800,
+  maxDelayMs: 1500,
 });
 
 // Fonte única de verdade da matriz de recursos por plano no backend.

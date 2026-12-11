@@ -15,6 +15,7 @@ import { registerAppointmentRemindersScheduler } from "../../modules/whatsapp/in
 import { registerClientReturnRemindersScheduler } from "../../modules/whatsapp/infra/scheduler/client-return-reminders-scheduler.js";
 import { registerWhatsAppOutboxScheduler } from "../../modules/whatsapp/infra/scheduler/whatsapp-outbox-scheduler.js";
 import { registerDepositExpirationScheduler } from "../../modules/payments/infra/scheduler/deposit-expiration-scheduler.js";
+import { registerUnconfirmedAppointmentsScheduler } from "../../modules/appointments/infra/scheduler/unconfirmed-appointments-scheduler.js";
 import { app } from "./App.js";
 
 const PORT = Number(process.env.PORT || 3908);
@@ -26,6 +27,7 @@ export async function start() {
     registerClientReturnRemindersScheduler(app);
     registerWhatsAppOutboxScheduler(app);
     registerDepositExpirationScheduler(app);
+    registerUnconfirmedAppointmentsScheduler(app);
     const jobsWorker = registerScheduledJobsWorker(app);
 
     const tenantChannelsRepo = new DrizzleTenantWhatsAppChannelsRepository();

@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { ListCollaboratorWorkSchedulesUseCase } from "../../../application/use-cases/list-collaborator-work-schedules.use-case.js";
+import type { ListCompanyWorkSchedulesUseCase } from "../../../application/use-cases/list-company-work-schedules.use-case.js";
 import type { ListOwnWorkSchedulesUseCase } from "../../../application/use-cases/list-own-work-schedules.use-case.js";
 import type { UpsertCollaboratorWorkSchedulesUseCase } from "../../../application/use-cases/upsert-collaborator-work-schedules.use-case.js";
 import {
@@ -10,6 +11,7 @@ import {
 export interface WorkSchedulesControllerDeps {
   upsertCollaboratorWorkSchedulesUseCase: UpsertCollaboratorWorkSchedulesUseCase;
   listCollaboratorWorkSchedulesUseCase: ListCollaboratorWorkSchedulesUseCase;
+  listCompanyWorkSchedulesUseCase: ListCompanyWorkSchedulesUseCase;
   listOwnWorkSchedulesUseCase: ListOwnWorkSchedulesUseCase;
 }
 
@@ -43,6 +45,15 @@ export class WorkSchedulesController {
       collaboratorId,
     );
 
+    return reply.status(200).send({ schedules });
+  }
+
+  async listByCompany(request: FastifyRequest, reply: FastifyReply) {
+    if (!request.actor) {
+      return reply.status(401).send({ message: "Authentication required." });
+    }
+
+    const schedules = await this.deps.listCompanyWorkSchedulesUseCase.execute(request.actor);
     return reply.status(200).send({ schedules });
   }
 

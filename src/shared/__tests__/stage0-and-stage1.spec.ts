@@ -36,10 +36,10 @@ describe("Etapa 0 — planFeatures matrix", () => {
     expect(AI_SESSION_WINDOW_HOURS).toBe(24);
     expect(BILLING_GRACE_PERIOD_DAYS).toBe(5);
     expect(EVOLUTION_SAFETY_LIMITS).toEqual({
-      maxPerHour: 20,
-      maxPerDay: 80,
-      minDelaySeconds: 15,
-      maxDelaySeconds: 45,
+      maxPerHour: null,
+      maxPerDay: null,
+      minDelayMs: 800,
+      maxDelayMs: 1500,
     });
 
     expect(normalizePlanKey("ESSENTIAL")).toBe("STARTER");
@@ -180,24 +180,24 @@ describe("Etapa 0 — MessagingService", () => {
     });
   });
 
-  it("enforces Evolution API hourly safety limit (20/h)", async () => {
-    const { service } = makeService({
+  it("allows operational Evolution API sends beyond 20/h and 80/day without hourly or daily caps", async () => {
+    const { service, sentMessages } = makeService({
       provider: "EVOLUTION",
       plan: "PRO",
       hourlyCount: 20,
+      dailyCount: 80,
     });
-    await expect(
-      service.dispatch({
-        companyId,
-        to: "85921842910",
-        content: "Lembrete de horário",
-        originModule: "AGENDA",
-        purpose: "REMINDER",
-      }),
-    ).rejects.toMatchObject({
-      code: "UNPROCESSABLE_ENTITY",
-      reasonCode: "EVOLUTION_HOURLY_LIMIT_REACHED",
+    const result = await service.dispatch({
+      companyId,
+      to: "85921842910",
+      content: "Lembrete de horário",
+      originModule: "AGENDA",
+      purpose: "REMINDER",
     });
+
+    expect(result.provider).toBe("EVOLUTION");
+    expect(result.normalizedPhone).toBe("+5585921842910");
+    expect(sentMessages).toHaveLength(1);
   });
 
   it("dispatches individual message via Evolution, normalizes E.164 and persists audit metadata", async () => {

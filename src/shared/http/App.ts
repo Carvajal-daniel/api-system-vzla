@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { join } from "node:path";
 import fastify from "fastify";
+import fastifyCompress from "@fastify/compress";
 import fastifyCors from "@fastify/cors";
 import fastifyMultipart from "@fastify/multipart";
 import fastifyStatic from "@fastify/static";
@@ -40,6 +41,11 @@ const app = fastify({
   logger: true,
 });
 
+// Compressão HTTP (gzip/brotli) para payloads JSON maiores sem alterar cache/segurança das rotas.
+app.register(fastifyCompress, {
+  threshold: 1024,
+});
+
 // Habilita CORS controlado por variável de ambiente para consumo seguro pelo frontend web.
 app.register(fastifyCors, {
   origin: getCorsOrigins() ? getCorsOrigins() : true,
@@ -59,6 +65,7 @@ app.register(fastifyMultipart, {
 app.register(fastifyStatic, {
   root: join(process.cwd(), "uploads"),
   prefix: "/uploads/",
+  maxAge: "7d",
   decorateReply: false,
 });
 

@@ -4,6 +4,7 @@ import { evaluateDepositCancellationOutcome } from "../../../payments/domain/dep
 import { evaluateDepositReplacement } from "../../../payments/domain/deposit-replacement.service.js";
 import {
   extractActiveBookingDraft,
+  extractPendingReminderConfirmation,
   mapConversationStateToPendingQuestion,
   resolveConversationState,
   type ActiveBookingDraft,
@@ -91,6 +92,51 @@ function parseNumericChoice(text: string): number | null {
   }
   const match = /^(?:op[cç][aã]o\s*)?([1-9])$/i.exec(cleaned);
   return match ? Number(match[1]) : null;
+}
+
+// Interpreta respostas diretas ao lembrete automático de presença ("1/Confirmar" ou "2/Cancelar").
+function parseReminderReplyIntent(text: string): "CONFIRM" | "CANCEL" | null {
+  const cleaned = normalizeSearch(text)
+    .replace(/\uFE0F?\u20E3/g, "")
+    .replace(/[!.,?;:]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+
+  if (
+    /^(?:1|opcao 1|1\s*[-–.]?\s*confirmar|confirmar|confirmo|confirmado|sim|ok|pode confirmar|sim[, ]+confirmar|sim[, ]+confirmo|vou sim|estarei la)$/.test(
+      cleaned,
+    )
+  ) {
+    return "CONFIRM";
+  }
+
+  if (
+    /^(?:2|opcao 2|2\s*[-–.]?\s*cancelar|cancelar|cancelo|nao vou|nao vou poder|nao vou poder ir|nao posso|nao consigo ir|desmarcar)$/.test(
+      cleaned,
+    )
+  ) {
+    return "CANCEL";
+  }
+
+  return null;
+}
+
+// Reconhece pedido explícito do cliente para confirmar um agendamento pendente existente a qualquer momento,
+// independentemente de haver lembrete salvo ou fluxo antigo (ex.: manter/substituir) na sessão.
+function isExplicitConfirmAppointmentIntent(text: string): boolean {
+  const cleaned = normalizeSearch(text)
+    .replace(/\uFE0F?\u20E3/g, "")
+    .replace(/[!.,?;:]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return false;
+
+  return /^(?:(?:eu\s+)?(?:quero|gostaria\s+de|preciso|vou|pode)\s+)?(?:confirmar|confirmo)(?:\s+(?:o\s+|a\s+)?(?:meu\s+|minha\s+)?(?:agendamento|horario|presenca|consulta|atendimento|reserva))?$/.test(
+    cleaned,
+  ) || /^(?:sim[, ]+)?(?:confirmar|confirmo)(?:\s+(?:o\s+|a\s+)?(?:meu\s+|minha\s+)?(?:agendamento|horario|presenca))?$/.test(
+    cleaned,
+  );
 }
 
 function isPaymentConfirmationOrCheckMessage(message: string): boolean {
@@ -518,6 +564,258 @@ export class DeterministicReceptionistService {
     // 1. Precedência #1: Cliente bloqueado -> aciona transbordo e responde sem expor motivo interno.
     if (segment === "BLOCKED_CLIENT" || customerCtx?.isBlocked) {
       return triggerHumanHandoff("Cliente bloqueado no cadastro da empresa.", "BLOCKED");
+    }
+
+    // 1.5 Precedência máxima pós-lembrete e confirmação direta de agendamento pendente.
+    const pendingReminder = extractPendingReminderConfirmation(conversation.sessionContext);
+    const upcomingAppointments = customerCtx?.upcomingAppointments ?? [];
+    const pendingFutureAppointments = upcomingAppointments
+      .filter(
+        (appt) =>
+          (appt.status === "PENDING" || appt.status === "PENDING_PAYMENT") &&
+          Date.parse(appt.startsAt) > now.getTime(),
+      )
+      .sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
+    const reminderReplyIntent = parseReminderReplyIntent(latestClientMessage);
+    const explicitConfirmIntent = isExplicitConfirmAppointmentIntent(latestClientMessage);
+
+    const clearPendingConfirmationFlow = async () => {
+      const nextCtx: Record<string, unknown> = { ...(conversation.sessionContext ?? {}) };
+      delete nextCtx.pendingReminderConfirmation;
+      delete nextCtx.pendingConfirmAppointmentIds;
+      delete nextCtx.replacingAppointmentId;
+      delete nextCtx.previousDepositPaidCents;
+      nextCtx.conversationState = "IDLE";
+      nextCtx.activeDraft = null;
+      await saveSession({
+        pendingQuestion: null,
+        sessionContext: nextCtx,
+        offTopicStrikeCount: 0,
+        misunderstandingCount: 0,
+      });
+    };
+
+    const confirmPendingTarget = async (
+      target: (typeof upcomingAppointments)[number],
+      sourceSummary: string,
+    ): Promise<DeterministicTurnOutput> => {
+      const localParts = getLocalDateTimeParts(new Date(target.startsAt), company.timezone);
+      const [, month = "01", day = "01"] = (target.localDate || localParts.dateString).split("-");
+      const formattedDate = `${day}/${month}`;
+      const formattedTime =
+        target.localTime ||
+        `${String(localParts.hour).padStart(2, "0")}:${String(localParts.minute).padStart(2, "0")}`;
+
+      try {
+        const confirmed = await tools.confirmAppointment!({
+          appointmentId: target.appointmentId,
+        });
+        actions.push({
+          tool: "confirmar_agendamento",
+          input: { appointmentId: target.appointmentId },
+          ok: true,
+          summary: sourceSummary,
+          data: confirmed,
+        });
+        await clearPendingConfirmationFlow();
+        const replyText = `Presença confirmada! ✅ Te esperamos no dia *${formattedDate}* às *${formattedTime}* com *${target.collaboratorName}* (${target.serviceName}).`;
+        return {
+          replyText,
+          provider: "DETERMINISTIC",
+          actions,
+          converted: true,
+          updatedConversation: conversation,
+        };
+      } catch (error) {
+        actions.push({
+          tool: "confirmar_agendamento",
+          input: { appointmentId: target.appointmentId },
+          ok: false,
+          summary: error instanceof Error ? error.message : "Erro ao confirmar agendamento.",
+        });
+        await clearPendingConfirmationFlow();
+        return {
+          replyText:
+            "Não foi possível confirmar esse horário automaticamente (ele pode já ter sido alterado ou ter passado do prazo). Se precisar, posso verificar um novo horário para você!",
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+    };
+
+    // 1.5a Escolha numérica quando o cliente tinha múltiplos agendamentos PENDING listados para confirmação.
+    const pendingConfirmIds = Array.isArray(conversation.sessionContext?.pendingConfirmAppointmentIds)
+      ? (conversation.sessionContext?.pendingConfirmAppointmentIds as unknown[]).filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        )
+      : [];
+    const earlyNumericChoice = parseNumericChoice(latestClientMessage);
+    if (pendingConfirmIds.length > 0 && earlyNumericChoice !== null && tools.confirmAppointment) {
+      const chosenId = pendingConfirmIds[earlyNumericChoice - 1];
+      const chosenTarget = chosenId
+        ? pendingFutureAppointments.find((appt) => appt.appointmentId === chosenId) ?? null
+        : null;
+      if (chosenTarget) {
+        return confirmPendingTarget(
+          chosenTarget,
+          `Agendamento ${chosenTarget.appointmentId} confirmado pelo cliente após escolha na lista.`,
+        );
+      }
+    }
+
+    let reminderTarget = pendingReminder
+      ? pendingFutureAppointments.find(
+          (appt) => appt.appointmentId === pendingReminder.appointmentId,
+        ) ?? null
+      : null;
+
+    const clearPendingReminderFromSession = async () => {
+      if (
+        !pendingReminder &&
+        pendingConfirmIds.length === 0 &&
+        conversation.pendingQuestion !== "REMINDER_CONFIRMATION" &&
+        currentState !== "AWAITING_REMINDER_CONFIRMATION"
+      ) {
+        return;
+      }
+      await clearPendingConfirmationFlow();
+    };
+
+    // Se havia lembrete salvo na sessão, mas o agendamento já foi confirmado/cancelado ou expirou, limpa o estado.
+    if (pendingReminder && !reminderTarget) {
+      await clearPendingReminderFromSession();
+    }
+
+    // Fallback: mesmo sem flag na sessão (ex.: lembrete enviado antes deste ajuste),
+    // se não há outro fluxo ativo e existe agendamento PENDING futuro com lembrete enviado, intercepta 1/Confirmar ou 2/Cancelar.
+    if (
+      !reminderTarget &&
+      reminderReplyIntent !== null &&
+      (conversation.pendingQuestion === null ||
+        conversation.pendingQuestion === "REMINDER_CONFIRMATION" ||
+        conversation.pendingQuestion === "MENU")
+    ) {
+      reminderTarget =
+        pendingFutureAppointments.find((appt) => Boolean(appt.reminderSentAt)) ?? null;
+    }
+
+    if (reminderTarget && reminderReplyIntent !== null) {
+      const localParts = getLocalDateTimeParts(new Date(reminderTarget.startsAt), company.timezone);
+      const [, month = "01", day = "01"] = (reminderTarget.localDate || localParts.dateString).split("-");
+      const formattedDate = `${day}/${month}`;
+      const formattedTime =
+        reminderTarget.localTime ||
+        `${String(localParts.hour).padStart(2, "0")}:${String(localParts.minute).padStart(2, "0")}`;
+
+      if (reminderReplyIntent === "CONFIRM" && tools.confirmAppointment) {
+        return confirmPendingTarget(
+          reminderTarget,
+          `Agendamento ${reminderTarget.appointmentId} confirmado pelo cliente em resposta ao lembrete.`,
+        );
+      }
+
+      if (reminderReplyIntent === "CANCEL") {
+        try {
+          const canceled = await tools.cancelAppointment({
+            appointmentId: reminderTarget.appointmentId,
+            cancellationReason: "Cancelado pelo cliente em resposta ao lembrete via WhatsApp",
+          });
+          actions.push({
+            tool: "cancelar_agendamento",
+            input: { appointmentId: reminderTarget.appointmentId },
+            ok: true,
+            summary: `Agendamento ${reminderTarget.appointmentId} cancelado pelo cliente em resposta ao lembrete.`,
+            data: canceled,
+          });
+          await clearPendingReminderFromSession();
+
+          let depositNotice = "";
+          if (canceled.depositResolution?.outcome === "REFUNDED") {
+            depositNotice = " O sinal pago será estornado conforme a política do estabelecimento.";
+          } else if (canceled.depositResolution?.outcome === "RETAINED") {
+            depositNotice =
+              " Como o cancelamento ocorreu fora do prazo de antecedência, o sinal pago permanece retido conforme a política do estabelecimento.";
+          }
+
+          const replyText = `Agendamento do dia *${formattedDate}* às *${formattedTime}* com *${reminderTarget.collaboratorName}* cancelado.${depositNotice} Quando quiser remarcar, é só me chamar por aqui!`;
+          return {
+            replyText,
+            provider: "DETERMINISTIC",
+            actions,
+            converted: false,
+            updatedConversation: conversation,
+          };
+        } catch (error) {
+          actions.push({
+            tool: "cancelar_agendamento",
+            input: { appointmentId: reminderTarget.appointmentId },
+            ok: false,
+            summary: error instanceof Error ? error.message : "Erro ao cancelar agendamento.",
+          });
+          await clearPendingReminderFromSession();
+          return {
+            replyText:
+              "Não foi possível cancelar esse horário automaticamente. Se precisar de ajuda, posso transferir para a nossa equipe.",
+            provider: "DETERMINISTIC",
+            actions,
+            converted: false,
+            updatedConversation: conversation,
+          };
+        }
+      }
+    }
+
+    // 1.6 Confirmação direta de agendamento pendente a qualquer momento ("confirmar", "confirmo", "confirmar meu horário"...).
+    // Sobrepõe fluxos antigos (ex.: manter/substituir) quando há agendamento PENDING/PENDING_PAYMENT futuro.
+    if (explicitConfirmIntent && pendingFutureAppointments.length > 0 && tools.confirmAppointment) {
+      if (pendingFutureAppointments.length === 1) {
+        const singleTarget = pendingFutureAppointments[0]!;
+        return confirmPendingTarget(
+          singleTarget,
+          `Agendamento ${singleTarget.appointmentId} confirmado diretamente pelo cliente via WhatsApp.`,
+        );
+      }
+
+      const nextCtx: Record<string, unknown> = { ...(conversation.sessionContext ?? {}) };
+      delete nextCtx.pendingReminderConfirmation;
+      delete nextCtx.replacingAppointmentId;
+      delete nextCtx.previousDepositPaidCents;
+      nextCtx.conversationState = "AWAITING_REMINDER_CONFIRMATION";
+      nextCtx.activeDraft = null;
+      nextCtx.pendingConfirmAppointmentIds = pendingFutureAppointments.map((a) => a.appointmentId);
+
+      await saveSession({
+        pendingQuestion: "REMINDER_CONFIRMATION",
+        sessionContext: nextCtx,
+        offTopicStrikeCount: 0,
+        misunderstandingCount: 0,
+      });
+
+      const lines = pendingFutureAppointments.map((appt, index) => {
+        const localParts = getLocalDateTimeParts(new Date(appt.startsAt), company.timezone);
+        const [, month = "01", day = "01"] = (appt.localDate || localParts.dateString).split("-");
+        const formattedDate = `${day}/${month}`;
+        const formattedTime =
+          appt.localTime ||
+          `${String(localParts.hour).padStart(2, "0")}:${String(localParts.minute).padStart(2, "0")}`;
+        return `${index + 1}. *${formattedDate}* às *${formattedTime}* — ${appt.serviceName} com *${appt.collaboratorName}*`;
+      });
+
+      return {
+        replyText: [
+          "Encontrei mais de um agendamento aguardando confirmação. Qual deles você deseja confirmar?",
+          "",
+          ...lines,
+          "",
+          "Responda com o número da opção desejada.",
+        ].join("\n"),
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
     }
 
     // 2. Blindagem de escopo e controle de desvios (offTopicStrikeCount)

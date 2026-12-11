@@ -66,6 +66,16 @@ export class AppointmentCompletionRequiresConfirmationError extends DomainError 
   }
 }
 
+export class AppointmentConfirmationExpiredError extends DomainError {
+  constructor() {
+    super(
+      "Não é possível confirmar um agendamento cujo horário já passou.",
+      "CONFLICT",
+      "APPOINTMENT_CONFIRMATION_EXPIRED",
+    );
+  }
+}
+
 export class AppointmentStartedLockedError extends DomainError {
   constructor(
     message = "Não é possível alterar um atendimento que já iniciou. Apenas o administrador (OWNER) pode realizar override com motivo obrigatório.",
