@@ -78,6 +78,20 @@ export interface OnAppointmentDepositConfirmedHook {
   }): Promise<unknown>;
 }
 
+export interface OnAppointmentNoShowNotificationHook {
+  notifyNoShow(input: {
+    companyId: string;
+    appointmentId: string;
+    clientName: string;
+    clientPhone: string;
+    serviceName: string;
+    startsAt: Date;
+    depositOutcome?: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE" | null | undefined;
+    depositAmountCents?: number | undefined;
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 export class UpdateAppointmentStatusUseCase {
   constructor(
     private readonly appointmentsRepository: AppointmentsRepository,
@@ -87,6 +101,7 @@ export class UpdateAppointmentStatusUseCase {
     private readonly depositPolicyHook?: OnAppointmentDepositPolicyHook,
     private readonly ownerCancellationAlertHook?: OnOwnerAppointmentCanceledHook,
     private readonly depositConfirmedHook?: OnAppointmentDepositConfirmedHook,
+    private readonly noShowNotificationHook?: OnAppointmentNoShowNotificationHook,
   ) {}
 
   async execute(
@@ -229,6 +244,25 @@ export class UpdateAppointmentStatusUseCase {
         }
       } catch {
         // Isola falhas no processamento do sinal para nunca reverter a transição de status já persistida.
+      }
+    }
+
+    // Disparo automático e idempotente de WhatsApp/IA quando o agendamento é marcado como NO_SHOW (Faltou).
+    if (input.status === "NO_SHOW" && this.noShowNotificationHook) {
+      try {
+        await this.noShowNotificationHook.notifyNoShow({
+          companyId: actor.companyId,
+          appointmentId: appointment.id,
+          clientName: appointment.clientName,
+          clientPhone: appointment.clientPhone,
+          serviceName: appointment.serviceNameSnapshot,
+          startsAt,
+          depositOutcome: depositResolution?.outcome ?? null,
+          depositAmountCents: depositResolution?.amountCents,
+          now,
+        });
+      } catch {
+        // Isola falhas de notificação para nunca reverter a marcação de falta já persistida.
       }
     }
 

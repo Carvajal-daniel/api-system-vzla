@@ -6,6 +6,7 @@ import { WaitlistUseCase } from "../../../operations/application/waitlist.use-ca
 import { DepositCancellationService } from "../../../payments/infra/database/deposit-cancellation.service.js";
 import { ExpireUnconfirmedAppointmentsUseCase } from "../../application/use-cases/expire-unconfirmed-appointments.use-case.js";
 import { DrizzleUnconfirmedExpirationRepository } from "../database/repositories/drizzle-unconfirmed-expiration.repository.js";
+import { NoShowNotificationService } from "../notifications/no-show-notification.service.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 
@@ -36,6 +37,7 @@ export function registerUnconfirmedAppointmentsScheduler(
       new WhatsAppOperationsNotificationAdapter(),
     ),
     new LoyaltyService(),
+    new NoShowNotificationService(),
   );
 
   let running = false;

@@ -67,6 +67,20 @@ export interface UnconfirmedLoyaltyReleaseHook {
   ): Promise<number>;
 }
 
+export interface UnconfirmedNoShowNotificationHook {
+  notifyNoShow(input: {
+    companyId: string;
+    appointmentId: string;
+    clientName: string;
+    clientPhone: string;
+    serviceName: string;
+    startsAt: Date;
+    depositOutcome?: "REFUNDED" | "RETAINED" | "CANCELED_PENDING" | "NONE" | null | undefined;
+    depositAmountCents?: number | undefined;
+    now?: Date | undefined;
+  }): Promise<unknown>;
+}
+
 export type UnconfirmedExpirationReason = "DEADLINE_EXPIRED" | "START_TIME_PASSED";
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-000000000000";
@@ -149,6 +163,7 @@ export class ExpireUnconfirmedAppointmentsUseCase {
     private readonly depositRetentionPort?: UnconfirmedDepositRetentionPort,
     private readonly waitlistHook?: UnconfirmedWaitlistHook,
     private readonly loyaltyReleaseHook?: UnconfirmedLoyaltyReleaseHook,
+    private readonly noShowNotificationHook?: UnconfirmedNoShowNotificationHook,
   ) {}
 
   public async execute(input: {
@@ -223,6 +238,25 @@ export class ExpireUnconfirmedAppointmentsUseCase {
           );
         } catch {
           // Isola falhas na devolução de fidelidade.
+        }
+      }
+
+      if (this.noShowNotificationHook) {
+        try {
+          await this.noShowNotificationHook.notifyNoShow({
+            companyId: candidate.companyId,
+            appointmentId: candidate.id,
+            clientName: candidate.clientName,
+            clientPhone: candidate.clientPhone,
+            serviceName: candidate.serviceNameSnapshot,
+            startsAt: candidate.startsAt,
+            depositOutcome: depositResolution?.outcome ?? null,
+            depositAmountCents:
+              depositResolution?.amountCents ?? candidate.depositPaidCents,
+            now,
+          });
+        } catch {
+          // Isola falhas na notificação de falta para nunca abortar o processamento em lote.
         }
       }
 

@@ -27,6 +27,7 @@ import { PostVisitSurveyV2Service } from "../../../../operations/application/pos
 import { LoyaltyService } from "../../../../loyalty/application/loyalty.service.js";
 import { DepositCancellationService } from "../../../../payments/infra/database/deposit-cancellation.service.js";
 import { DepositConfirmationNotificationService } from "../../../../payments/infra/database/deposit-confirmation-notifier.js";
+import { NoShowNotificationService } from "../../notifications/no-show-notification.service.js";
 import { DrizzleOperationsRepository } from "../../../../operations/infra/database/repositories/drizzle-operations.repository.js";
 import { WhatsAppOperationsNotificationAdapter } from "../../../../operations/infra/notifications/whatsapp-operations-notification.adapter.js";
 import type { AppointmentsRepository } from "../../../domain/repositories/appointments.repository.js";
@@ -133,6 +134,7 @@ export function makeAppointmentsControllers(
   const postVisitSurveyV2Service = new PostVisitSurveyV2Service();
   const depositCancellationService = new DepositCancellationService();
   const depositConfirmationNotificationService = new DepositConfirmationNotificationService();
+  const noShowNotificationService = new NoShowNotificationService();
   const proactiveOwnerAlerts = new ProactiveOwnerAlertsUseCase();
   const expireUnconfirmedHook =
     deps.expireUnconfirmedHook ??
@@ -143,6 +145,7 @@ export function makeAppointmentsControllers(
           depositCancellationService,
           waitlistHook,
           loyaltyService,
+          noShowNotificationService,
         ));
 
   const appointmentsController = new AppointmentsController(
@@ -169,6 +172,7 @@ export function makeAppointmentsControllers(
       depositCancellationService,
       proactiveOwnerAlerts,
       depositConfirmationNotificationService,
+      noShowNotificationService,
     ),
     new RescheduleAppointmentUseCase(
       lookupRepository,

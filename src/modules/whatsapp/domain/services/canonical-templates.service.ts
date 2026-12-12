@@ -38,6 +38,8 @@ export const CANONICAL_TEMPLATE_KEYS = [
   "CONTEXTUAL_SLOTS",
   "ASK_CPF",
   "INVALID_CPF",
+  "NO_SHOW_WITH_DEPOSIT",
+  "NO_SHOW_WITHOUT_DEPOSIT",
 ] as const;
 
 export type CanonicalTemplateKey = (typeof CANONICAL_TEMPLATE_KEYS)[number];
@@ -695,6 +697,35 @@ export function renderCanonicalTemplate(
 
     case "INVALID_CPF": {
       raw = `${nomePrefixComma}o CPF informado não é válido. Por favor, confira e envie novamente os *11 dígitos do seu CPF* (ex: 12345678901) para eu gerar o Pix e confirmar sua reserva.`;
+      break;
+    }
+
+    case "NO_SHOW_WITH_DEPOSIT": {
+      const servicoLabel = vars.servico ? ` de *${vars.servico}*` : "";
+      const dataHoraLabel = vars.dataHora ? ` (${vars.dataHora})` : "";
+      const valorSinalPart = vars.valorSinal ? ` de *${vars.valorSinal}*` : "";
+      const bookingLine = portal
+        ? `\n\nQuando quiser marcar um novo horário, é só responder por aqui ou agendar diretamente pelo nosso link: ${portal}`
+        : "\n\nQuando quiser marcar um novo horário, é só me chamar por aqui que encontro a melhor opção para você.";
+      raw = [
+        `${header} Sentimos muito que você não conseguiu comparecer ao seu atendimento${servicoLabel}${dataHoraLabel} na *${casa}*.`,
+        "",
+        `Conforme a nossa política de reserva, em caso de não comparecimento *não há direito à devolução ou reembolso do valor pago de sinal${valorSinalPart}*.${bookingLine}`,
+      ].join("\n");
+      break;
+    }
+
+    case "NO_SHOW_WITHOUT_DEPOSIT": {
+      const servicoLabel = vars.servico ? ` de *${vars.servico}*` : "";
+      const dataHoraLabel = vars.dataHora ? ` (${vars.dataHora})` : "";
+      const bookingLine = portal
+        ? `\n\nSe quiser reagendar um novo horário, é só responder por aqui ou escolher direto pelo nosso link: ${portal}`
+        : "\n\nSe quiser reagendar um novo horário, é só me chamar por aqui que terei o maior prazer em te ajudar!";
+      raw = [
+        `${header} Sentimos muito que você não conseguiu comparecer ao seu atendimento${servicoLabel}${dataHoraLabel} na *${casa}*.`,
+        "",
+        `Espero que esteja tudo bem com você!${bookingLine}`,
+      ].join("\n");
       break;
     }
   }
