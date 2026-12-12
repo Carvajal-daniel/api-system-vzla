@@ -102,11 +102,33 @@ export const defaults: Settings = {
 const legacyPalettes: Readonly<Record<string, string>> = {
   cobalt: "royal", rose: "ruby", velvet: "violet", obsidian: "matte", petrol: "teal",
 };
+export const sidebarPaletteValues = [
+  "oceanBlue",
+  "lavender",
+  "terracotta",
+  "graphite",
+  "navy",
+  "minimalLight",
+] as const;
+
+const legacySidebarPalettes: Readonly<Record<string, (typeof sidebarPaletteValues)[number]>> = {
+  default: "minimalLight",
+  snow: "minimalLight",
+  petrol: "oceanBlue",
+  indigoNight: "navy",
+  forest: "terracotta",
+};
+
 export const appearanceSchema = z.object({
   mode: z.enum(["light", "dark"]),
   locale: z.enum(["pt-BR", "es"]),
   palette: z.preprocess((value) => typeof value === "string" && Object.hasOwn(legacyPalettes, value) ? legacyPalettes[value] : value,
-    z.enum(["royal", "ruby", "emerald", "violet", "matte", "cyan", "gold", "terracotta", "teal", "indigo", "graphite"])),
+    z.enum(["royal", "ruby", "emerald", "violet", "lavender", "matte", "cyan", "gold", "terracotta", "teal", "indigo", "graphite", "ocean", "amber"])),
+  // Paleta independente da barra lateral + barra superior; normaliza valores legados sem migração SQL.
+  sidebarPalette: z.preprocess(
+    (value) => (typeof value === "string" && Object.hasOwn(legacySidebarPalettes, value) ? legacySidebarPalettes[value] : value),
+    z.enum(sidebarPaletteValues).optional().default("minimalLight"),
+  ),
 });
 
 const clientFieldsPatch = publicClientFields.partial().catchall(mode).refine((fields) =>
