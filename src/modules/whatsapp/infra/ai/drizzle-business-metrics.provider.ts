@@ -5,12 +5,17 @@ import { ClientTable } from "../../../clients/infra/database/schema/clients-sche
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
 import {
   FinancialDocumentTable,
-  ReceiptTable,
 } from "../../../finance/infra/database/schema/collections-schema.js";
 import {
   FinanceOrderItemTable,
   FinanceOrderTable,
 } from "../../../finance/infra/database/schema/orders-schema.js";
+import {
+  dateKeyUtc,
+  localDateKey,
+  localDayStartUtc,
+  readCanonicalPeriodRevenue,
+} from "../../../analytics/infra/database/canonical-revenue.repository.js";
 import type {
   BusinessMetricsProviderPort,
   BusinessMetricsSnapshot,
@@ -33,34 +38,33 @@ export class DrizzleBusinessMetricsProvider
     companyId: string,
     now = new Date(),
   ): Promise<BusinessMetricsSnapshot> {
-    const startOfToday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-      0,
-      0,
-      0,
-      0,
+    const companyRow = await db
+      .select({
+        name: CompanyTable.name,
+        timezone: CompanyTable.timezone,
+        currency: CompanyTable.currency,
+      })
+      .from(CompanyTable)
+      .where(eq(CompanyTable.id, companyId))
+      .limit(1);
+    const timezone = companyRow[0]?.timezone ?? "America/Sao_Paulo";
+    const currency = companyRow[0]?.currency ?? "BRL";
+
+    // Calcula limites de hoje/mês no fuso horário real da empresa.
+    const todayDateStr = localDateKey(now, timezone);
+    const monthStartDateStr = `${todayDateStr.slice(0, 7)}-01`;
+    const tomorrowDateStr = dateKeyUtc(
+      new Date(Date.parse(`${todayDateStr}T00:00:00Z`) + 86_400_000),
     );
-    const startOfTomorrow = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate() + 1,
-      0,
-      0,
-      0,
-      0,
-    );
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    const todayDateStr = formatDateOnly(now);
-    const monthStartDateStr = formatDateOnly(startOfMonth);
+    const startOfToday = localDayStartUtc(todayDateStr, timezone);
+    const startOfTomorrow = localDayStartUtc(tomorrowDateStr, timezone);
+    const startOfMonth = localDayStartUtc(monthStartDateStr, timezone);
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
     const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
     const [
-      companyRow,
-      orderRevenueRows,
-      receiptRevenueRows,
+      canonicalMonthRevenue,
+      openOrdersRows,
       appointmentRows,
       pendingDocCommissions,
       pendingOrderItemCommissions,
@@ -68,27 +72,17 @@ export class DrizzleBusinessMetricsProvider
       whatsappConversations,
       whatsappInsights,
     ] = await Promise.all([
-      db
-        .select({ name: CompanyTable.name })
-        .from(CompanyTable)
-        .where(eq(CompanyTable.id, companyId))
-        .limit(1),
+      readCanonicalPeriodRevenue(companyId, monthStartDateStr, todayDateStr, {
+        timezone,
+        currency,
+      }),
       db
         .select({
-          todayPaidCents: sql<number>`COALESCE(SUM(CASE WHEN ${FinanceOrderTable.orderDate} = ${todayDateStr} THEN ${FinanceOrderTable.paidCents} ELSE 0 END), 0)::int`,
-          monthPaidCents: sql<number>`COALESCE(SUM(CASE WHEN ${FinanceOrderTable.orderDate} >= ${monthStartDateStr} THEN ${FinanceOrderTable.paidCents} ELSE 0 END), 0)::int`,
           openOrdersCount: sql<number>`COUNT(*) FILTER (WHERE ${FinanceOrderTable.status} = 'OPEN')::int`,
           openOrdersTotalCents: sql<number>`COALESCE(SUM(CASE WHEN ${FinanceOrderTable.status} = 'OPEN' THEN ${FinanceOrderTable.totalCents} ELSE 0 END), 0)::int`,
         })
         .from(FinanceOrderTable)
         .where(eq(FinanceOrderTable.companyId, companyId)),
-      db
-        .select({
-          todayReceiptsCents: sql<number>`COALESCE(SUM(CASE WHEN ${ReceiptTable.effectiveOn} = ${todayDateStr} AND ${ReceiptTable.reversesReceiptId} IS NULL THEN ${ReceiptTable.amountInCents} ELSE 0 END), 0)::int`,
-          monthReceiptsCents: sql<number>`COALESCE(SUM(CASE WHEN ${ReceiptTable.effectiveOn} >= ${monthStartDateStr} AND ${ReceiptTable.reversesReceiptId} IS NULL THEN ${ReceiptTable.amountInCents} ELSE 0 END), 0)::int`,
-        })
-        .from(ReceiptTable)
-        .where(eq(ReceiptTable.companyId, companyId)),
       db
         .select({
           todayTotal: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfToday} AND ${AppointmentTable.startsAt} < ${startOfTomorrow} AND ${AppointmentTable.status} != 'CANCELED')::int`,
@@ -155,18 +149,17 @@ export class DrizzleBusinessMetricsProvider
         .where(eq(AiConversationInsightsTable.companyId, companyId)),
     ]);
 
-    const orderRev = orderRevenueRows[0];
-    const receiptRev = receiptRevenueRows[0];
+    const orderRev = openOrdersRows[0];
     const apptStats = appointmentRows[0];
     const docComm = pendingDocCommissions[0];
     const itemComm = pendingOrderItemCommissions[0];
     const clientStats = clientStatsRows[0];
 
-    // Soma receitas de comandas + recebimentos diretos de agendamentos sem duplicar (usa maior ou soma limpa)
+    // Reutiliza a regra canônica única do Painel Financeiro (serviços + produtos + Clube + sinais retidos).
     const todayCents =
-      (orderRev?.todayPaidCents ?? 0) + (receiptRev?.todayReceiptsCents ?? 0);
-    const monthCents =
-      (orderRev?.monthPaidCents ?? 0) + (receiptRev?.monthReceiptsCents ?? 0);
+      canonicalMonthRevenue.daily.find((d) => d.date === todayDateStr)
+        ?.totalInCents ?? 0;
+    const monthCents = canonicalMonthRevenue.totalInCents;
 
     const totalConversations30d = whatsappConversations.length;
     const convertedConversations30d = whatsappConversations.filter(

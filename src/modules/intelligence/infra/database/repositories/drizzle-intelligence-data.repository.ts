@@ -9,6 +9,11 @@ import { CollaboratorReviewTable } from "../../../../Collaborators/infra/databas
 import { CollaboratorTable } from "../../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
 import { CompanySettingsTable } from "../../../../Company/infra/database/schema/company-settings-schema.js";
+import {
+  dateKeyUtc,
+  localDateKey,
+  readCanonicalPeriodRevenue,
+} from "../../../../analytics/infra/database/canonical-revenue.repository.js";
 import { ReceiptTable } from "../../../../finance/infra/database/schema/collections-schema.js";
 import {
   FinanceOrderItemTable,
@@ -733,40 +738,23 @@ export class DrizzleIntelligenceDataRepository
     tenantId: string,
     now: Date,
   ): Promise<FinanceWeeklyComparison> {
-    const sevenDaysAgo = new Date(now.getTime() - 7 * DAY_MS);
-    const fourteenDaysAgo = new Date(now.getTime() - 14 * DAY_MS);
-    const todayStr = formatDateOnly(now);
-    const sevenDaysAgoStr = formatDateOnly(sevenDaysAgo);
-    const fourteenDaysAgoStr = formatDateOnly(fourteenDaysAgo);
+    const [company] = await db
+      .select({ timezone: CompanyTable.timezone, currency: CompanyTable.currency })
+      .from(CompanyTable)
+      .where(eq(CompanyTable.id, tenantId))
+      .limit(1);
+    const timezone = company?.timezone ?? "America/Sao_Paulo";
+    const currency = company?.currency ?? "BRL";
+    const todayStr = localDateKey(now, timezone);
+    const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
+    const sevenDaysAgoStr = dateKeyUtc(new Date(todayMs - 7 * DAY_MS));
+    const fourteenDaysAgoStr = dateKeyUtc(new Date(todayMs - 14 * DAY_MS));
 
-    const [orders, receipts, expenses] = await Promise.all([
-      db
-        .select({
-          orderDate: FinanceOrderTable.orderDate,
-          paidCents: FinanceOrderTable.paidCents,
-        })
-        .from(FinanceOrderTable)
-        .where(
-          and(
-            eq(FinanceOrderTable.companyId, tenantId),
-            gte(FinanceOrderTable.orderDate, fourteenDaysAgoStr),
-            lte(FinanceOrderTable.orderDate, todayStr),
-          ),
-        ),
-      db
-        .select({
-          effectiveOn: ReceiptTable.effectiveOn,
-          amountInCents: ReceiptTable.amountInCents,
-        })
-        .from(ReceiptTable)
-        .where(
-          and(
-            eq(ReceiptTable.companyId, tenantId),
-            isNull(ReceiptTable.reversesReceiptId),
-            gte(ReceiptTable.effectiveOn, fourteenDaysAgoStr),
-            lte(ReceiptTable.effectiveOn, todayStr),
-          ),
-        ),
+    const [canonicalRevenue, expenses] = await Promise.all([
+      readCanonicalPeriodRevenue(tenantId, fourteenDaysAgoStr, todayStr, {
+        timezone,
+        currency,
+      }),
       db
         .select({
           pendingCents: sql<number>`COALESCE(SUM(${ExpenseTable.amountCents}), 0)::int`,
@@ -786,35 +774,20 @@ export class DrizzleIntelligenceDataRepository
     let previousWeekOrdersCount = 0;
     const revenueByDayOfWeek = new Map<number, number>();
 
-    for (const order of orders) {
-      const isCurrent = order.orderDate >= sevenDaysAgoStr;
+    for (const day of canonicalRevenue.daily) {
+      if (day.totalInCents <= 0) continue;
+      const isCurrent = day.date >= sevenDaysAgoStr;
       if (isCurrent) {
-        currentWeekRevenueCents += order.paidCents;
-        if (order.paidCents > 0) currentWeekOrdersCount += 1;
+        currentWeekRevenueCents += day.totalInCents;
+        currentWeekOrdersCount += day.paidCount;
       } else {
-        previousWeekRevenueCents += order.paidCents;
-        if (order.paidCents > 0) previousWeekOrdersCount += 1;
+        previousWeekRevenueCents += day.totalInCents;
+        previousWeekOrdersCount += day.paidCount;
       }
-      const dow = new Date(`${order.orderDate}T12:00:00Z`).getUTCDay();
+      const dow = new Date(`${day.date}T12:00:00Z`).getUTCDay();
       revenueByDayOfWeek.set(
         dow,
-        (revenueByDayOfWeek.get(dow) ?? 0) + order.paidCents,
-      );
-    }
-
-    for (const receipt of receipts) {
-      const isCurrent = receipt.effectiveOn >= sevenDaysAgoStr;
-      if (isCurrent) {
-        currentWeekRevenueCents += receipt.amountInCents;
-        if (receipt.amountInCents > 0) currentWeekOrdersCount += 1;
-      } else {
-        previousWeekRevenueCents += receipt.amountInCents;
-        if (receipt.amountInCents > 0) previousWeekOrdersCount += 1;
-      }
-      const dow = new Date(`${receipt.effectiveOn}T12:00:00Z`).getUTCDay();
-      revenueByDayOfWeek.set(
-        dow,
-        (revenueByDayOfWeek.get(dow) ?? 0) + receipt.amountInCents,
+        (revenueByDayOfWeek.get(dow) ?? 0) + day.totalInCents,
       );
     }
 

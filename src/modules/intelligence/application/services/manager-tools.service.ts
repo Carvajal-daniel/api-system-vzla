@@ -20,6 +20,8 @@ import { SubscriptionPlanTable } from "../../../appointments/infra/database/sche
 import { CreateScheduleBlockUseCase } from "../../../appointments/application/use-cases/create-schedule-block.use-case.js";
 import { UpdateAppointmentStatusUseCase } from "../../../appointments/application/use-cases/update-appointment-status.use-case.js";
 import { DrizzleAppointmentsRepository } from "../../../appointments/infra/database/repositories/drizzle-appointments.repository.js";
+import { readCanonicalPeriodRevenue } from "../../../analytics/infra/database/canonical-revenue.repository.js";
+import { readRevenueBreakdown } from "../../../analytics/infra/database/financial-breakdowns.repository.js";
 import { DrizzleScheduleBlocksRepository } from "../../../appointments/infra/database/repositories/drizzle-schedule-blocks.repository.js";
 import { DrizzleSchedulingContextLookupRepository } from "../../../appointments/infra/database/repositories/drizzle-scheduling-context-lookup.repository.js";
 import { PlanQuotaGuardUseCase } from "../../../billing/application/use-cases/plan-quota-guard.use-case.js";
@@ -696,12 +698,9 @@ export class ManagerToolsService {
 
     const [
       todayAppointments,
-      prevAppointments,
-      todayOrders,
-      prevOrders,
-      todayReceipts,
-      prevReceipts,
-      todayOrderPayments,
+      todayRevenue,
+      prevWeekRevenue,
+      todayBreakdown,
     ] = await Promise.all([
       db
         .select({
@@ -723,147 +722,17 @@ export class ManagerToolsService {
             lt(AppointmentTable.startsAt, targetBounds.endUtc),
           ),
         ),
-      db
-        .select({
-          id: AppointmentTable.id,
-          priceCents: AppointmentTable.servicePriceInCentsSnapshot,
-          usesClub: AppointmentTable.usesClubBenefit,
-          status: AppointmentTable.status,
-        })
-        .from(AppointmentTable)
-        .where(
-          and(
-            eq(AppointmentTable.companyId, companyId),
-            gte(AppointmentTable.startsAt, prevBounds.startUtc),
-            lt(AppointmentTable.startsAt, prevBounds.endUtc),
-          ),
-        ),
-      db
-        .select({
-          id: FinanceOrderTable.id,
-          appointmentId: FinanceOrderTable.appointmentId,
-          totalCents: FinanceOrderTable.totalCents,
-          paidCents: FinanceOrderTable.paidCents,
-        })
-        .from(FinanceOrderTable)
-        .where(
-          and(
-            eq(FinanceOrderTable.companyId, companyId),
-            eq(FinanceOrderTable.status, "CLOSED"),
-            eq(FinanceOrderTable.orderDate, targetDate),
-          ),
-        ),
-      db
-        .select({
-          id: FinanceOrderTable.id,
-          appointmentId: FinanceOrderTable.appointmentId,
-          totalCents: FinanceOrderTable.totalCents,
-        })
-        .from(FinanceOrderTable)
-        .where(
-          and(
-            eq(FinanceOrderTable.companyId, companyId),
-            eq(FinanceOrderTable.status, "CLOSED"),
-            eq(FinanceOrderTable.orderDate, prevWeekDate),
-          ),
-        ),
-      db
-        .select({
-          amountInCents: ReceiptTable.amountInCents,
-          method: ReceiptTable.method,
-          reversesReceiptId: ReceiptTable.reversesReceiptId,
-        })
-        .from(ReceiptTable)
-        .where(
-          and(
-            eq(ReceiptTable.companyId, companyId),
-            eq(ReceiptTable.effectiveOn, targetDate),
-          ),
-        ),
-      db
-        .select({
-          amountInCents: ReceiptTable.amountInCents,
-          reversesReceiptId: ReceiptTable.reversesReceiptId,
-        })
-        .from(ReceiptTable)
-        .where(
-          and(
-            eq(ReceiptTable.companyId, companyId),
-            eq(ReceiptTable.effectiveOn, prevWeekDate),
-          ),
-        ),
-      db
-        .select({
-          method: FinanceOrderPaymentTable.method,
-          amountCents: FinanceOrderPaymentTable.amountCents,
-        })
-        .from(FinanceOrderPaymentTable)
-        .innerJoin(
-          FinanceOrderTable,
-          and(
-            eq(FinanceOrderTable.companyId, FinanceOrderPaymentTable.companyId),
-            eq(FinanceOrderTable.id, FinanceOrderPaymentTable.orderId),
-          ),
-        )
-        .where(
-          and(
-            eq(FinanceOrderPaymentTable.companyId, companyId),
-            eq(FinanceOrderTable.status, "CLOSED"),
-            eq(FinanceOrderTable.orderDate, targetDate),
-          ),
-        ),
+      readCanonicalPeriodRevenue(companyId, targetDate, targetDate, {
+        timezone: company.timezone,
+      }),
+      readCanonicalPeriodRevenue(companyId, prevWeekDate, prevWeekDate, {
+        timezone: company.timezone,
+      }),
+      readRevenueBreakdown(companyId, targetDate, targetDate),
     ]);
 
-    const todayOrderApptIds = new Set(
-      todayOrders.map((o) => o.appointmentId).filter(Boolean),
-    );
-    const prevOrderApptIds = new Set(
-      prevOrders.map((o) => o.appointmentId).filter(Boolean),
-    );
-
-    const todayReceiptsNet = todayReceipts.reduce(
-      (sum, r) => sum + (r.reversesReceiptId ? -r.amountInCents : r.amountInCents),
-      0,
-    );
-    const prevReceiptsNet = prevReceipts.reduce(
-      (sum, r) => sum + (r.reversesReceiptId ? -r.amountInCents : r.amountInCents),
-      0,
-    );
-
-    const todayOrdersRevenue = todayOrders.reduce(
-      (sum, o) => sum + o.totalCents,
-      0,
-    );
-    const todayCompletedWithoutOrder = todayAppointments
-      .filter(
-        (a) =>
-          a.status === "COMPLETED" &&
-          !a.usesClub &&
-          !todayOrderApptIds.has(a.id),
-      )
-      .reduce((sum, a) => sum + a.priceCents, 0);
-
-    const realizedRevenueCents =
-      todayOrdersRevenue +
-      Math.max(0, todayReceiptsNet) +
-      (todayReceiptsNet === 0 ? todayCompletedWithoutOrder : 0);
-
-    const prevOrdersRevenue = prevOrders.reduce(
-      (sum, o) => sum + o.totalCents,
-      0,
-    );
-    const prevCompletedWithoutOrder = prevAppointments
-      .filter(
-        (a) =>
-          a.status === "COMPLETED" &&
-          !a.usesClub &&
-          !prevOrderApptIds.has(a.id),
-      )
-      .reduce((sum, a) => sum + a.priceCents, 0);
-    const previousWeekRevenueCents =
-      prevOrdersRevenue +
-      Math.max(0, prevReceiptsNet) +
-      (prevReceiptsNet === 0 ? prevCompletedWithoutOrder : 0);
+    const realizedRevenueCents = todayRevenue.totalInCents;
+    const previousWeekRevenueCents = prevWeekRevenue.totalInCents;
 
     const completed = todayAppointments.filter((a) => a.status === "COMPLETED");
     const confirmed = todayAppointments.filter((a) => a.status === "CONFIRMED");
@@ -880,7 +749,7 @@ export class ManagerToolsService {
       .filter((a) => !a.usesClub)
       .reduce((sum, a) => sum + a.priceCents, 0);
 
-    const ticketDenominator = Math.max(completed.length, todayOrders.length);
+    const ticketDenominator = Math.max(completed.length, todayRevenue.paidCount);
     const averageTicketCents =
       ticketDenominator > 0
         ? Math.round(realizedRevenueCents / ticketDenominator)
@@ -904,19 +773,9 @@ export class ManagerToolsService {
           : 0;
 
     const paymentBreakdownCents = { pix: 0, card: 0, cash: 0, other: 0 };
-    for (const p of todayOrderPayments) {
-      paymentBreakdownCents[classifyPaymentBucket(p.method)] += p.amountCents;
+    for (const entry of todayBreakdown.byPaymentMethod) {
+      paymentBreakdownCents[classifyPaymentBucket(entry.key)] += entry.amountCents;
     }
-    for (const r of todayReceipts) {
-      const bucket = classifyPaymentBucket(r.method);
-      paymentBreakdownCents[bucket] += r.reversesReceiptId
-        ? -r.amountInCents
-        : r.amountInCents;
-    }
-    paymentBreakdownCents.pix = Math.max(0, paymentBreakdownCents.pix);
-    paymentBreakdownCents.card = Math.max(0, paymentBreakdownCents.card);
-    paymentBreakdownCents.cash = Math.max(0, paymentBreakdownCents.cash);
-    paymentBreakdownCents.other = Math.max(0, paymentBreakdownCents.other);
 
     const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000);
     const pendingAppointmentsPastDue = confirmed
@@ -1527,29 +1386,16 @@ export class ManagerToolsService {
     const sinceUtc = getLocalDayUtcBounds(startDate, company.timezone).startUtc;
 
     const [
-      closedOrders,
+      canonicalPeriodRevenue,
       orderItems,
-      receipts,
       completedAppts,
       expenses,
       deductions,
       collaborators,
     ] = await Promise.all([
-      db
-        .select({
-          id: FinanceOrderTable.id,
-          appointmentId: FinanceOrderTable.appointmentId,
-          totalCents: FinanceOrderTable.totalCents,
-        })
-        .from(FinanceOrderTable)
-        .where(
-          and(
-            eq(FinanceOrderTable.companyId, companyId),
-            eq(FinanceOrderTable.status, "CLOSED"),
-            gte(FinanceOrderTable.orderDate, startDate),
-            lte(FinanceOrderTable.orderDate, todayKey),
-          ),
-        ),
+      readCanonicalPeriodRevenue(companyId, startDate, todayKey, {
+        timezone: company.timezone,
+      }),
       db
         .select({
           collaboratorId: FinanceOrderItemTable.collaboratorId,
@@ -1570,19 +1416,6 @@ export class ManagerToolsService {
             eq(FinanceOrderTable.status, "CLOSED"),
             gte(FinanceOrderTable.orderDate, startDate),
             lte(FinanceOrderTable.orderDate, todayKey),
-          ),
-        ),
-      db
-        .select({
-          amountInCents: ReceiptTable.amountInCents,
-          reversesReceiptId: ReceiptTable.reversesReceiptId,
-        })
-        .from(ReceiptTable)
-        .where(
-          and(
-            eq(ReceiptTable.companyId, companyId),
-            gte(ReceiptTable.effectiveOn, startDate),
-            lte(ReceiptTable.effectiveOn, todayKey),
           ),
         ),
       db
@@ -1610,6 +1443,7 @@ export class ManagerToolsService {
           dueDate: ExpenseTable.dueDate,
           paidAt: ExpenseTable.paidAt,
           status: ExpenseTable.status,
+          externalSourceType: ExpenseTable.externalSourceType,
         })
         .from(ExpenseTable)
         .where(eq(ExpenseTable.companyId, companyId)),
@@ -1637,34 +1471,18 @@ export class ManagerToolsService {
         .where(eq(CollaboratorTable.companyId, companyId)),
     ]);
 
-    const orderApptIds = new Set(
-      closedOrders.map((o) => o.appointmentId).filter(Boolean),
-    );
-    const receiptsNetCents = receipts.reduce(
-      (sum, r) => sum + (r.reversesReceiptId ? -r.amountInCents : r.amountInCents),
-      0,
-    );
-    const ordersRevenueCents = closedOrders.reduce(
-      (sum, o) => sum + o.totalCents,
-      0,
-    );
+    const orderApptIds = canonicalPeriodRevenue.appointmentIdsWithOrders;
     const completedWithoutOrder = completedAppts.filter(
       (a) => !a.usesClub && !orderApptIds.has(a.id),
     );
-    const completedWithoutOrderCents = completedWithoutOrder.reduce(
-      (sum, a) => sum + a.priceCents,
-      0,
-    );
-    const grossRevenueCents =
-      ordersRevenueCents +
-      Math.max(0, receiptsNetCents) +
-      (receiptsNetCents === 0 ? completedWithoutOrderCents : 0);
+    const grossRevenueCents = canonicalPeriodRevenue.totalInCents;
 
     let paidExpensesCents = 0;
     const upcomingExpenses7d: FinancialAndCommissionsSummaryResult["upcomingExpenses7d"] =
       [];
 
     for (const exp of expenses) {
+      if (exp.externalSourceType === "COMMISSION_SETTLEMENT") continue;
       if (exp.status === "PAID") {
         const paidKey = exp.paidAt
           ? getLocalDateTimeParts(exp.paidAt, company.timezone).dateString

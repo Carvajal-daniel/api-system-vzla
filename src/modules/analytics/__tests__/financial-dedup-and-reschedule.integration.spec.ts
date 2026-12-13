@@ -16,6 +16,10 @@ import {
   ExpenseTable,
 } from "../../finance/infra/database/schema/outflows-schema.js";
 import {
+  FinancialDocumentTable,
+  ReceiptTable,
+} from "../../finance/infra/database/schema/collections-schema.js";
+import {
   FinanceOrderItemTable,
   FinanceOrderPaymentTable,
   FinanceOrderTable,
@@ -30,6 +34,7 @@ import { listCashMovements } from "../../finance/infra/database/repositories/cas
 import { DrizzleAppointmentsRepository } from "../../appointments/infra/database/repositories/drizzle-appointments.repository.js";
 import { toAppointmentOutputDTO } from "../../appointments/application/dtos/appointment.dtos.js";
 import { DrizzleBusinessMetricsProvider } from "../../whatsapp/infra/ai/drizzle-business-metrics.provider.js";
+import { DrizzleIntelligenceDataRepository } from "../../intelligence/infra/database/repositories/drizzle-intelligence-data.repository.js";
 import { ManagerToolsService } from "../../intelligence/application/services/manager-tools.service.js";
 import { readExecutiveSummary } from "../infra/database/executive-summary.repository.js";
 import {
@@ -113,6 +118,8 @@ describeWithLocalDb("Real-DB SQL tests: deduplicação financeira e métricas de
       await db.delete(FinanceOrderPaymentTable).where(eq(FinanceOrderPaymentTable.companyId, companyId));
       await db.delete(FinanceOrderItemTable).where(eq(FinanceOrderItemTable.companyId, companyId));
       await db.delete(FinanceOrderTable).where(eq(FinanceOrderTable.companyId, companyId));
+      await db.delete(ReceiptTable).where(eq(ReceiptTable.companyId, companyId));
+      await db.delete(FinancialDocumentTable).where(eq(FinancialDocumentTable.companyId, companyId));
       await db.delete(PaymentChargeTable).where(eq(PaymentChargeTable.companyId, companyId));
       await db.delete(ExpenseTable).where(eq(ExpenseTable.companyId, companyId));
       await db.delete(CommissionSettlementTable).where(eq(CommissionSettlementTable.companyId, companyId));
@@ -755,5 +762,444 @@ describeWithLocalDb("Real-DB SQL tests: deduplicação financeira e métricas de
       resetActorStatusVerifier();
       await app.close();
     }
+  });
+
+  it("5) Regra única de faturamento oficial (serviços + produto sem comanda + Clube + sinal retido) idêntica entre executive-summary, Business Copilot, Intelligence e Manager Tools", async () => {
+    const { companyId, collaboratorId, serviceId, clientId } = await seedTenant();
+    // Fixa "hoje" como 2026-05-10 15:00 local SP (18:00 UTC)
+    const now = new Date("2026-05-10T18:00:00.000Z");
+    const today = "2026-05-10";
+
+    // 1) Serviço concluído (R$ 100,00) com comanda CLOSED + recibo em receipts (NÃO pode dobrar para R$ 200,00!)
+    const apptId = randomUUID();
+    await db.insert(AppointmentTable).values({
+      id: apptId,
+      companyId,
+      collaboratorId,
+      serviceId,
+      clientName: "Cliente Serviço",
+      clientPhone: "11966661111",
+      startsAt: new Date("2026-05-10T14:00:00.000Z"),
+      endsAt: new Date("2026-05-10T14:30:00.000Z"),
+      status: "COMPLETED",
+      completedAt: new Date("2026-05-10T14:30:00.000Z"),
+      serviceNameSnapshot: "Corte Masculino",
+      servicePriceInCentsSnapshot: 10_000,
+      serviceDurationMinutesSnapshot: 30,
+      commissionPercentageSnapshot: 40,
+    });
+    const orderId = randomUUID();
+    await db.insert(FinanceOrderTable).values({
+      id: orderId,
+      companyId,
+      code: "CMD-100",
+      appointmentId: apptId,
+      orderDate: today,
+      status: "CLOSED",
+      subtotalCents: 10_000,
+      discountCents: 0,
+      totalCents: 10_000,
+      paidCents: 10_000,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(FinanceOrderItemTable).values({
+      companyId,
+      orderId,
+      itemType: "SERVICE",
+      name: "Corte Masculino",
+      collaboratorId,
+      quantity: 1,
+      unitPriceCents: 10_000,
+      subtotalCents: 10_000,
+    });
+    await db.insert(FinanceOrderPaymentTable).values({
+      companyId,
+      orderId,
+      method: "PIX",
+      amountCents: 10_000,
+      paidAt: now,
+    });
+    const docId = randomUUID();
+    await db.insert(FinancialDocumentTable).values({
+      id: docId,
+      companyId,
+      appointmentId: apptId,
+      currency: "BRL",
+      netInCents: 10_000,
+      generatedCommissionInCents: 4_000,
+    });
+    await db.insert(ReceiptTable).values({
+      companyId,
+      documentId: docId,
+      method: "PIX",
+      amountInCents: 10_000,
+      effectiveOn: today,
+      recordedAt: now,
+      recordedBy: companyId,
+      requestKey: randomUUID(),
+      position: 1,
+    });
+
+    // 2) Venda avulsa de produto SEM comanda (R$ 35,00 em CASH) -> DEVE entrar no faturamento oficial
+    const itemId = randomUUID();
+    await db.insert(InventoryItemTable).values({
+      id: itemId,
+      companyId,
+      name: "Óleo para Barba",
+      category: "RESALE_PRODUCT",
+      unit: "UN",
+      currentStock: 10,
+      minStock: 2,
+      costPriceCents: 1_500,
+      salePriceCents: 3_500,
+    });
+    await db.insert(InventoryMovementTable).values({
+      companyId,
+      itemId,
+      movementType: "SALE_OUT",
+      quantity: 1,
+      stockDelta: -1,
+      unitCostCents: 1_500,
+      unitSaleCents: 3_500,
+      totalAmountCents: 3_500,
+      paymentMethod: "CASH",
+      notes: "Venda direta no balcão",
+      occurredAt: now,
+    });
+
+    // 3) Assinatura do Clube VIP (R$ 99,00) + comanda sintética PAY-*
+    const subChargeId = randomUUID();
+    await db.insert(PaymentChargeTable).values({
+      id: subChargeId,
+      companyId,
+      clientId,
+      paymentProvider: "SANDBOX",
+      txid: `tx-${subChargeId.slice(0, 12)}`,
+      expiresAt: new Date(now.getTime() + 900_000),
+      referenceType: "SUBSCRIPTION",
+      referenceId: randomUUID(),
+      amountCents: 9_900,
+      status: "CONFIRMED",
+      method: "PIX_DYNAMIC",
+      paidAt: now,
+    });
+    const subOrderId = randomUUID();
+    await db.insert(FinanceOrderTable).values({
+      id: subOrderId,
+      companyId,
+      code: `PAY-${subChargeId.slice(0, 8).toUpperCase()}`,
+      orderDate: today,
+      status: "CLOSED",
+      subtotalCents: 9_900,
+      discountCents: 0,
+      totalCents: 9_900,
+      paidCents: 9_900,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(FinanceOrderPaymentTable).values({
+      companyId,
+      orderId: subOrderId,
+      method: "PIX",
+      amountCents: 9_900,
+      paidAt: now,
+    });
+
+    // 4) Sinal RETIDO (R$ 30,00) + comanda sintética PAY-* -> conta 1x
+    const retainedChargeId = randomUUID();
+    const retainedApptId = randomUUID();
+    await db.insert(AppointmentTable).values({
+      id: retainedApptId,
+      companyId,
+      collaboratorId,
+      serviceId,
+      clientName: "Cliente NoShow",
+      clientPhone: "11966662222",
+      startsAt: new Date("2026-05-10T15:00:00.000Z"),
+      endsAt: new Date("2026-05-10T15:30:00.000Z"),
+      status: "NO_SHOW",
+      depositPaidCents: 3_000,
+      serviceNameSnapshot: "Corte Masculino",
+      servicePriceInCentsSnapshot: 10_000,
+      serviceDurationMinutesSnapshot: 30,
+      commissionPercentageSnapshot: 40,
+    });
+    await db.insert(PaymentChargeTable).values({
+      id: retainedChargeId,
+      companyId,
+      clientId,
+      paymentProvider: "SANDBOX",
+      txid: `tx-${retainedChargeId.slice(0, 12)}`,
+      expiresAt: new Date(now.getTime() + 900_000),
+      referenceType: "APPOINTMENT_DEPOSIT",
+      referenceId: retainedApptId,
+      amountCents: 3_000,
+      status: "RETAINED",
+      method: "PIX_DYNAMIC",
+      paidAt: now,
+    });
+    const retainedOrderId = randomUUID();
+    await db.insert(FinanceOrderTable).values({
+      id: retainedOrderId,
+      companyId,
+      code: `PAY-${retainedChargeId.slice(0, 8).toUpperCase()}`,
+      appointmentId: retainedApptId,
+      orderDate: today,
+      status: "CLOSED",
+      subtotalCents: 3_000,
+      discountCents: 0,
+      totalCents: 3_000,
+      paidCents: 3_000,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(FinanceOrderPaymentTable).values({
+      companyId,
+      orderId: retainedOrderId,
+      method: "PIX",
+      amountCents: 3_000,
+      paidAt: now,
+    });
+
+    // 5) Sinal de atendimento futuro ainda não realizado (R$ 25,00) + PAY-* -> FORA do faturamento oficial
+    const pendingChargeId = randomUUID();
+    const futureApptId = randomUUID();
+    await db.insert(AppointmentTable).values({
+      id: futureApptId,
+      companyId,
+      collaboratorId,
+      serviceId,
+      clientName: "Cliente Futuro",
+      clientPhone: "11966663333",
+      startsAt: new Date("2026-05-12T15:00:00.000Z"),
+      endsAt: new Date("2026-05-12T15:30:00.000Z"),
+      status: "CONFIRMED",
+      depositPaidCents: 2_500,
+      serviceNameSnapshot: "Corte Masculino",
+      servicePriceInCentsSnapshot: 10_000,
+      serviceDurationMinutesSnapshot: 30,
+      commissionPercentageSnapshot: 40,
+    });
+    await db.insert(PaymentChargeTable).values({
+      id: pendingChargeId,
+      companyId,
+      clientId,
+      paymentProvider: "SANDBOX",
+      txid: `tx-${pendingChargeId.slice(0, 12)}`,
+      expiresAt: new Date(now.getTime() + 900_000),
+      referenceType: "APPOINTMENT_DEPOSIT",
+      referenceId: futureApptId,
+      amountCents: 2_500,
+      status: "CONFIRMED",
+      method: "PIX_DYNAMIC",
+      paidAt: now,
+    });
+    const pendingOrderId = randomUUID();
+    await db.insert(FinanceOrderTable).values({
+      id: pendingOrderId,
+      companyId,
+      code: `PAY-${pendingChargeId.slice(0, 8).toUpperCase()}`,
+      appointmentId: futureApptId,
+      orderDate: today,
+      status: "CLOSED",
+      subtotalCents: 2_500,
+      discountCents: 0,
+      totalCents: 2_500,
+      paidCents: 2_500,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(FinanceOrderPaymentTable).values({
+      companyId,
+      orderId: pendingOrderId,
+      method: "PIX",
+      amountCents: 2_500,
+      paidAt: now,
+    });
+
+    // 6) Comissão liquidada espelhada em expenses (R$ 50,00) + despesa comum (R$ 30,00)
+    const settlementId = randomUUID();
+    await db.insert(CommissionSettlementTable).values({
+      id: settlementId,
+      companyId,
+      collaboratorId,
+      periodStart: "2026-05-01",
+      periodEnd: today,
+      amountCents: 5_000,
+      paymentMethod: "PIX",
+      paidAt: now,
+      recordedBy: companyId,
+    });
+    await db.insert(ExpenseTable).values({
+      companyId,
+      description: "Liquidação de comissão",
+      category: "OTHER",
+      expenseType: "VARIABLE",
+      amountCents: 5_000,
+      quantity: 1,
+      unitAmountCents: 5_000,
+      dueDate: today,
+      paidAt: now,
+      paymentMethod: "PIX",
+      status: "PAID",
+      isRecurring: false,
+      externalSourceType: "COMMISSION_SETTLEMENT",
+      externalSourceId: settlementId,
+    });
+    await db.insert(ExpenseTable).values({
+      companyId,
+      description: "Internet",
+      category: "UTILITIES",
+      expenseType: "FIXED",
+      amountCents: 3_000,
+      quantity: 1,
+      unitAmountCents: 3_000,
+      dueDate: today,
+      paidAt: now,
+      paymentMethod: "PIX",
+      status: "PAID",
+      isRecurring: false,
+    });
+
+    // Faturamento oficial = 10.000 (serviço) + 3.500 (produto sem comanda) + 9.900 (Clube) + 3.000 (sinal retido) = 26.400
+    const EXPECTED_OFFICIAL_REVENUE = 26_400;
+
+    // A) Executive Summary
+    const execSummary = await readExecutiveSummary(companyId, today, today);
+    expect(execSummary.revenue.totalInCents).toBe(EXPECTED_OFFICIAL_REVENUE);
+    expect(execSummary.revenue.pixSignalsInCents).toBe(2_500);
+
+    // B) Business Copilot
+    const copilotMetrics = await new DrizzleBusinessMetricsProvider().getSnapshot(companyId, now);
+    expect(copilotMetrics.revenue.todayCents).toBe(EXPECTED_OFFICIAL_REVENUE);
+    expect(copilotMetrics.revenue.monthCents).toBe(EXPECTED_OFFICIAL_REVENUE);
+
+    // C) Intelligence (weekly comparison)
+    const intelSnapshot = await new DrizzleIntelligenceDataRepository().getProactiveScanMetrics(companyId, now);
+    expect(intelSnapshot.finance.currentWeekRevenueCents).toBe(EXPECTED_OFFICIAL_REVENUE);
+
+    // D) Manager Tools (getDailySummary + getFinancialAndCommissionsSummary)
+    const managerTools = new ManagerToolsService();
+    const dailySummary = await managerTools.getDailySummary(companyId, today);
+    expect(dailySummary.realizedRevenueCents).toBe(EXPECTED_OFFICIAL_REVENUE);
+    // paymentBreakdownCents deve bater com readRevenueBreakdown (sem dobrar receipts nem PAY-*)
+    const breakdown = await readRevenueBreakdown(companyId, today, today);
+    const expectedPix = breakdown.byPaymentMethod.find((m) => m.key === "PIX")?.amountCents ?? 0;
+    const expectedCash = breakdown.byPaymentMethod.find((m) => m.key === "CASH")?.amountCents ?? 0;
+    expect(dailySummary.paymentBreakdownCents.pix).toBe(expectedPix);
+    expect(dailySummary.paymentBreakdownCents.cash).toBe(expectedCash);
+
+    const financialSummary = await managerTools.getFinancialAndCommissionsSummary(companyId, "today", now);
+    expect(financialSummary.grossRevenueCents).toBe(EXPECTED_OFFICIAL_REVENUE);
+    expect(financialSummary.paidExpensesCents).toBe(3_000);
+  });
+
+  it("6) Limites de dia no fuso da empresa (America/Sao_Paulo, UTC-3): 22:30 local (01:30Z) cai no dia anterior e 00:05 local (03:05Z) cai no dia seguinte", async () => {
+    const { companyId, collaboratorId, serviceId, clientId } = await seedTenant();
+
+    // 2026-05-10 22:30 BRT = 2026-05-11T01:30:00.000Z -> deve pertencer a 2026-05-10!
+    const lateDay10Utc = new Date("2026-05-11T01:30:00.000Z");
+    // 2026-05-11 00:05 BRT = 2026-05-11T03:05:00.000Z -> deve pertencer a 2026-05-11!
+    const earlyDay11Utc = new Date("2026-05-11T03:05:00.000Z");
+
+    const itemId = randomUUID();
+    await db.insert(InventoryItemTable).values({
+      id: itemId,
+      companyId,
+      name: "Shampoo",
+      category: "RESALE_PRODUCT",
+      unit: "UN",
+      currentStock: 10,
+      minStock: 2,
+      costPriceCents: 1_000,
+      salePriceCents: 4_000,
+    });
+
+    // Dia 10 (22:30 BRT / 01:30Z do dia 11): serviço R$ 100 + produto avulso R$ 40 + Clube R$ 99 = R$ 239 (23.900)
+    await db.insert(AppointmentTable).values({
+      companyId,
+      collaboratorId,
+      serviceId,
+      clientName: "Cliente 22h30 BRT",
+      clientPhone: "11977771111",
+      startsAt: lateDay10Utc,
+      endsAt: new Date(lateDay10Utc.getTime() + 30 * 60_000),
+      status: "COMPLETED",
+      completedAt: new Date(lateDay10Utc.getTime() + 30 * 60_000),
+      serviceNameSnapshot: "Corte Masculino",
+      servicePriceInCentsSnapshot: 10_000,
+      serviceDurationMinutesSnapshot: 30,
+      commissionPercentageSnapshot: 40,
+    });
+    await db.insert(InventoryMovementTable).values({
+      companyId,
+      itemId,
+      movementType: "SALE_OUT",
+      quantity: 1,
+      stockDelta: -1,
+      unitCostCents: 1_000,
+      unitSaleCents: 4_000,
+      totalAmountCents: 4_000,
+      paymentMethod: "CASH",
+      occurredAt: lateDay10Utc,
+    });
+    const chargeDay10 = randomUUID();
+    await db.insert(PaymentChargeTable).values({
+      id: chargeDay10,
+      companyId,
+      clientId,
+      paymentProvider: "SANDBOX",
+      txid: `tx-${chargeDay10.slice(0, 12)}`,
+      expiresAt: new Date(lateDay10Utc.getTime() + 900_000),
+      referenceType: "SUBSCRIPTION",
+      referenceId: randomUUID(),
+      amountCents: 9_900,
+      status: "CONFIRMED",
+      method: "PIX_DYNAMIC",
+      paidAt: lateDay10Utc,
+    });
+
+    // Dia 11 (00:05 BRT / 03:05Z do dia 11): serviço R$ 80 + produto avulso R$ 50 = R$ 130 (13.000)
+    await db.insert(AppointmentTable).values({
+      companyId,
+      collaboratorId,
+      serviceId,
+      clientName: "Cliente 00h05 BRT",
+      clientPhone: "11977772222",
+      startsAt: earlyDay11Utc,
+      endsAt: new Date(earlyDay11Utc.getTime() + 30 * 60_000),
+      status: "COMPLETED",
+      completedAt: new Date(earlyDay11Utc.getTime() + 30 * 60_000),
+      serviceNameSnapshot: "Corte Masculino",
+      servicePriceInCentsSnapshot: 8_000,
+      serviceDurationMinutesSnapshot: 30,
+      commissionPercentageSnapshot: 40,
+    });
+    await db.insert(InventoryMovementTable).values({
+      companyId,
+      itemId,
+      movementType: "SALE_OUT",
+      quantity: 1,
+      stockDelta: -1,
+      unitCostCents: 1_000,
+      unitSaleCents: 5_000,
+      totalAmountCents: 5_000,
+      paymentMethod: "PIX",
+      occurredAt: earlyDay11Utc,
+    });
+
+    const summaryDay10 = await readExecutiveSummary(companyId, "2026-05-10", "2026-05-10");
+    expect(summaryDay10.revenue.totalInCents).toBe(23_900);
+
+    const summaryDay11 = await readExecutiveSummary(companyId, "2026-05-11", "2026-05-11");
+    expect(summaryDay11.revenue.totalInCents).toBe(13_000);
+
+    // Business Copilot às 23:00 BRT do dia 10 (2026-05-11T02:00:00Z) deve considerar "hoje" = 2026-05-10!
+    const copilotAt23BrtDay10 = await new DrizzleBusinessMetricsProvider().getSnapshot(
+      companyId,
+      new Date("2026-05-11T02:00:00.000Z"),
+    );
+    expect(copilotAt23BrtDay10.revenue.todayCents).toBe(23_900);
   });
 });
