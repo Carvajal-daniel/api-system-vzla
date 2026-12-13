@@ -5,6 +5,10 @@ import type {
   BusinessCopilotPort,
 } from "../../application/ports/business-copilot.port.js";
 import type { BusinessMetricsSnapshot } from "../../application/ports/business-metrics-provider.port.js";
+import {
+  COPILOT_MONEY_COPY_RULE,
+  formatCopilotMoneyPayload,
+} from "../../../intelligence/application/services/copilot-money-format.js";
 import { fetchGeminiGenerateContentWithFallback } from "./gemini-request-with-fallback.js";
 
 function formatCurrencyBrl(cents: number): string {
@@ -134,13 +138,18 @@ export function buildLocalBusinessCopilotReply(
 }
 
 function buildMetricsSystemPrompt(metrics: BusinessMetricsSnapshot): string {
+  const formattedMetrics = formatCopilotMoneyPayload(
+    metrics,
+    metrics.currency || "BRL",
+  );
   return [
     `Você é o Assistente de Gestão da empresa "${metrics.companyName}".`,
     "Responda em português do Brasil de forma objetiva, consultiva e baseada EXCLUSIVAMENTE nas métricas reais abaixo.",
     "Nunca invente números. Se um dado for zero, informe com clareza e sugira ações práticas.",
+    COPILOT_MONEY_COPY_RULE,
     "",
     "MÉTRICAS REAIS DA EMPRESA (isoladas por tenant):",
-    JSON.stringify(metrics, null, 2),
+    JSON.stringify(formattedMetrics, null, 2),
   ].join("\n");
 }
 

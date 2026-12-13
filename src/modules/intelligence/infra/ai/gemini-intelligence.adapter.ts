@@ -1,6 +1,10 @@
 import { getAiEnv } from "../../../../shared/config/env.js";
 import { fetchGeminiGenerateContentWithFallback } from "../../../whatsapp/infra/ai/gemini-request-with-fallback.js";
 import { buildLocalBusinessCopilotReply } from "../../../whatsapp/infra/ai/business-copilot.adapter.js";
+import {
+  COPILOT_MONEY_COPY_RULE,
+  formatCopilotMoneyPayload,
+} from "../../application/services/copilot-money-format.js";
 import type {
   AiTextGenerationResult,
   AiUsageTokens,
@@ -425,11 +429,13 @@ export class GeminiIntelligenceAdapter implements IntelligenceAiPort {
       };
     }
 
+    const formattedModuleMetrics = formatCopilotMoneyPayload(payload.metrics);
     const prompt = [
       `Analise os KPIs agregados do módulo ${payload.module} da empresa "${payload.companyName}" (${payload.referenceDate}).`,
       "Nunca invente números; use apenas o JSON fornecido.",
+      COPILOT_MONEY_COPY_RULE,
       'Retorne APENAS JSON válido no formato: {"headline": "...", "insights": [{"title": "...", "detail": "...", "severity": "INFO|OPPORTUNITY|WARNING"}], "recommendedAction": "..."}',
-      JSON.stringify(payload.metrics),
+      JSON.stringify(formattedModuleMetrics),
     ].join("\n");
 
     try {
@@ -505,16 +511,26 @@ export class GeminiIntelligenceAdapter implements IntelligenceAiPort {
     input: CopilotStreamAiInput,
   ): AsyncGenerator<CopilotStreamEvent> {
     const aiEnv = getAiEnv();
+    const currency = input.globalMetrics.currency || "BRL";
+    const formattedGlobalMetrics = formatCopilotMoneyPayload(
+      input.globalMetrics,
+      currency,
+    );
+    const formattedModuleMetrics = input.moduleMetrics
+      ? formatCopilotMoneyPayload(input.moduleMetrics.metrics, currency)
+      : null;
+
     const systemInstruction = [
       `Você é o Assistente de Gestão da empresa "${input.globalMetrics.companyName}".`,
       "Responda em português do Brasil de forma objetiva, prática e baseada EXCLUSIVAMENTE nos dados reais do tenant abaixo.",
+      COPILOT_MONEY_COPY_RULE,
       input.currentModule
         ? `O dono está visualizando agora o módulo: ${input.currentModule}. Priorize os indicadores desse módulo na sua resposta.`
         : "",
       "KPIS GLOBAIS DO TENANT:",
-      JSON.stringify(input.globalMetrics),
+      JSON.stringify(formattedGlobalMetrics),
       input.moduleMetrics
-        ? `KPIS DETALHADOS DO MÓDULO ${input.moduleMetrics.module}:\n${JSON.stringify(input.moduleMetrics.metrics)}`
+        ? `KPIS DETALHADOS DO MÓDULO ${input.moduleMetrics.module}:\n${JSON.stringify(formattedModuleMetrics)}`
         : "",
     ]
       .filter(Boolean)

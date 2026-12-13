@@ -75,6 +75,7 @@ const displayCodes: Record<string, [string, string]> = {
   TRANSFERRED: ["Transferido", "Transferido"],
   VIP_RISK: ["Assinantes que não voltaram", "Suscriptores que no han regresado"],
   RESTOCK: ["Reposição", "Reposición"],
+  UUID: ["cadastro", "registro"],
 };
 
 const technicalCodes = /\b(?:[A-Z]+(?:_[A-Z0-9]+)+|[A-Z]{3,})\b/g;

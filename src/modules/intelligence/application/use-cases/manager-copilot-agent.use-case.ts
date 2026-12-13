@@ -16,9 +16,15 @@ import {
   ManagerToolsService,
   normalizeExpenseCategory,
   normalizeExpensePaymentMethod,
+  type CopilotPeriodInput,
 } from "../services/manager-tools.service.js";
 import { expenseCategoryLabel, humanizeCopilotText, paymentLabel, type CopilotLanguage } from "../services/copilot-language.js";
 import { campaignChannelGuidance, requestsUnsegmentedCampaign } from "../services/copilot-campaign-policy.js";
+import {
+  COPILOT_MONEY_COPY_RULE,
+  formatCopilotBrl,
+  formatCopilotMoneyPayload,
+} from "../services/copilot-money-format.js";
 
 export interface CopilotMultimodalAudio {
   base64: string;
@@ -85,7 +91,220 @@ const NEGATIVE_PATTERNS =
 const EXPLICIT_PENDING_PAYMENT_PATTERN =
   /\b(?:pendente|pendiente|a\s+pagar|a\s+prazo|a\s+plazo|fiado|boleto|n[aã]o\s+paguei|ainda\s+n[aã]o\s+paguei|no\s+pagu[eé]|todav[ií]a\s+no\s+pagu[eé]|vou\s+pagar|voy\s+a\s+pagar|depois\s+pago|deixa\s+pendente|dejar(?:la)?\s+pendiente|em\s+aberto|faturado|vencimento|vencimiento)\b/i;
 
-const MANAGER_TOOL_DECLARATIONS = [
+// Parâmetros compartilhados por todas as tools de consulta por período do Copiloto.
+function buildPeriodToolProperties(periodDescription: string) {
+  return {
+    period: {
+      type: "STRING",
+      enum: ["current_month", "previous_month", "7d", "30d", "90d"],
+      description: periodDescription,
+    },
+    month: {
+      type: "STRING",
+      description:
+        "Mês calendário específico no formato YYYY-MM (ex.: '2026-11' quando o dono pedir 'mês 11', 'só mês 11' ou 'novembro'). Cobre do dia 01 ao último dia daquele mês. Tem precedência sobre period.",
+    },
+    startDate: {
+      type: "STRING",
+      description:
+        "Data inicial explícita opcional no formato YYYY-MM-DD (ex.: '2026-11-01') quando o dono pedir um intervalo específico de datas.",
+    },
+    endDate: {
+      type: "STRING",
+      description:
+        "Data final explícita opcional no formato YYYY-MM-DD (ex.: '2026-11-15') quando o dono pedir um intervalo específico de datas.",
+    },
+  };
+}
+
+function extractToolPeriodInput(
+  args: Record<string, unknown>,
+): CopilotPeriodInput {
+  const period =
+    typeof args["period"] === "string" && args["period"].trim()
+      ? args["period"].trim()
+      : undefined;
+  const month =
+    typeof args["month"] === "string" && args["month"].trim()
+      ? args["month"].trim()
+      : undefined;
+  const startDate =
+    typeof args["startDate"] === "string" && args["startDate"].trim()
+      ? args["startDate"].trim()
+      : undefined;
+  const endDate =
+    typeof args["endDate"] === "string" && args["endDate"].trim()
+      ? args["endDate"].trim()
+      : undefined;
+
+  if (!period && !month && !startDate && !endDate) {
+    return undefined;
+  }
+  if (!month && !startDate && !endDate && period) {
+    return period;
+  }
+  return { period, month, startDate, endDate };
+}
+
+const MONTH_NAME_TO_NUMBER: Record<string, number> = {
+  janeiro: 1,
+  enero: 1,
+  fevereiro: 2,
+  febrero: 2,
+  marco: 3,
+  marzo: 3,
+  abril: 4,
+  maio: 5,
+  mayo: 5,
+  junho: 6,
+  junio: 6,
+  julho: 7,
+  julio: 7,
+  agosto: 8,
+  setembro: 9,
+  septiembre: 9,
+  outubro: 10,
+  octubre: 10,
+  novembro: 11,
+  noviembre: 11,
+  dezembro: 12,
+  diciembre: 12,
+};
+
+function inferYearForMonth(
+  targetMonth: number,
+  currentYear: number,
+  currentMonth: number,
+  explicitYear?: number,
+): number {
+  if (explicitYear && explicitYear >= 2000 && explicitYear <= 2100) {
+    return explicitYear;
+  }
+  return targetMonth > currentMonth ? currentYear - 1 : currentYear;
+}
+
+// Extrai período explícito em linguagem natural no fallback determinístico,
+// preservando mês passado, mês específico (número ou nome) e intervalos de datas
+// sem jamais substituí-los por '30d'.
+export function extractDeterministicCopilotPeriod(
+  text: string,
+  now: Date,
+  timezone: string,
+): CopilotPeriodInput {
+  const localDate = getLocalDateTimeParts(now, timezone).dateString;
+  const currentYear = Number(localDate.slice(0, 4));
+  const currentMonth = Number(localDate.slice(5, 7));
+
+  const normalized = text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+
+  // 1. Intervalo explícito ISO (YYYY-MM-DD ... YYYY-MM-DD)
+  const isoDates = Array.from(normalized.matchAll(/\b(\d{4}-\d{2}-\d{2})\b/g)).map(
+    (m) => m[1]!,
+  );
+  if (isoDates.length >= 2) {
+    return { startDate: isoDates[0], endDate: isoDates[1] };
+  }
+
+  // 2. Intervalo explícito BR (DD/MM[/YYYY] ... DD/MM[/YYYY])
+  const brDates = Array.from(
+    normalized.matchAll(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?\b/g),
+  );
+  if (brDates.length >= 2) {
+    const toIso = (match: RegExpMatchArray): string | null => {
+      const day = Number(match[1]);
+      const month = Number(match[2]);
+      const explicitYear = match[3] ? Number(match[3]) : undefined;
+      if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+      const year = inferYearForMonth(month, currentYear, currentMonth, explicitYear);
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    };
+    const startDate = toIso(brDates[0]!);
+    const endDate = toIso(brDates[1]!);
+    if (startDate && endDate) {
+      return { startDate, endDate };
+    }
+  }
+
+  // 3. Mês passado / mês anterior
+  if (
+    /\b(?:mes\s+passado|mes\s+anterior|ultimo\s+mes|mes\s+pasado|last\s+month|previous_month)\b/.test(
+      normalized,
+    )
+  ) {
+    return "previous_month";
+  }
+
+  // 4. Mês/ano explícito em YYYY-MM
+  const isoMonthMatch = /\b(20\d{2})-(0?[1-9]|1[0-2])\b/.exec(normalized);
+  if (isoMonthMatch) {
+    return {
+      month: `${isoMonthMatch[1]}-${String(Number(isoMonthMatch[2])).padStart(2, "0")}`,
+    };
+  }
+
+  // 5. "mês 11", "só mês 11", "mês 11/2026", "mês 11 de 2026"
+  const numericMonthMatch =
+    /\bmes\s+(?:numero\s+)?(0?[1-9]|1[0-2])(?:\s*(?:\/|de)\s*(20\d{2}))?\b/.exec(
+      normalized,
+    );
+  if (numericMonthMatch) {
+    const monthNum = Number(numericMonthMatch[1]);
+    const explicitYear = numericMonthMatch[2]
+      ? Number(numericMonthMatch[2])
+      : undefined;
+    const year = inferYearForMonth(
+      monthNum,
+      currentYear,
+      currentMonth,
+      explicitYear,
+    );
+    return { month: `${year}-${String(monthNum).padStart(2, "0")}` };
+  }
+
+  // 6. Nome do mês em português ou espanhol (ex.: "novembro", "novembro/2026", "noviembre de 2026")
+  const monthNamePattern = new RegExp(
+    `\\b(${Object.keys(MONTH_NAME_TO_NUMBER).join("|")})(?:\\s*(?:\\/|de)?\\s*(20\\d{2}))?\\b`,
+  );
+  const namedMonthMatch = monthNamePattern.exec(normalized);
+  if (namedMonthMatch) {
+    const monthNum = MONTH_NAME_TO_NUMBER[namedMonthMatch[1]!];
+    if (monthNum) {
+      const explicitYear = namedMonthMatch[2]
+        ? Number(namedMonthMatch[2])
+        : undefined;
+      const year = inferYearForMonth(
+        monthNum,
+        currentYear,
+        currentMonth,
+        explicitYear,
+      );
+      return { month: `${year}-${String(monthNum).padStart(2, "0")}` };
+    }
+  }
+
+  // 7. Mês atual / deste mês
+  if (/\b(?:deste|este|neste|do|no)\s+mes\b|\bmes\s+atual\b/.test(normalized)) {
+    return "current_month";
+  }
+
+  // 8. Janelas móveis explícitas
+  if (/\b(?:7\s*dias|ultima\s+semana|semana)\b/.test(normalized)) {
+    return "7d";
+  }
+  if (/\b(?:90\s*dias|trimestre)\b/.test(normalized)) {
+    return "90d";
+  }
+  if (/\b(?:30\s*dias)\b/.test(normalized)) {
+    return "30d";
+  }
+
+  return undefined;
+}
+
+export const MANAGER_TOOL_DECLARATIONS = [
   {
     name: "registerStockPurchaseBatch",
     description: "Prepara uma compra de fornecedor com entradas no estoque e uma despesa consolidada. Consulte getInventoryStatus antes. Só chame após saber: (1) itens e quantidades, (2) valor total ou custos unitários, (3) se já foi paga (e o meio) ou se o dono disse explicitamente que ficou pendente — PROIBIDO assumir PENDING por padrão, e (4) para cada produto novo fora do catálogo, se é revenda (com preço de venda) ou insumo interno.",
@@ -154,41 +373,46 @@ const MANAGER_TOOL_DECLARATIONS = [
   {
     name: "getTopClientsAndRisk",
     description:
-      "Retorna os clientes com maior faturamento no período e assinantes ativos do Clube VIP sem agendar há mais de 20 dias (risco de cancelamento).",
+      "Retorna os clientes com maior faturamento no período (suporta mês atual, mês passado, mês específico YYYY-MM, intervalo startDate/endDate ou últimos 7/30/90 dias) e assinantes ativos do Clube VIP sem agendar há mais de 20 dias (risco de cancelamento).",
     parameters: {
       type: "OBJECT",
-      properties: {
-        period: {
-          type: "STRING",
-          description: "Período: '7d', '30d' (padrão) ou '90d'.",
-        },
-      },
+      properties: buildPeriodToolProperties(
+        "Período: 'current_month' (mês atual: dia 01 até hoje), 'previous_month' ('mês passado' / 'mês anterior': dia 01 ao último dia do mês calendário anterior), '7d' (últimos 7 dias), '30d' (últimos 30 dias — apenas quando pedido ou sem período informado) ou '90d' (últimos 90 dias). Para mês específico use month='YYYY-MM'; para datas específicas use startDate/endDate.",
+      ),
     },
   },
   {
     name: "getTeamPerformance",
     description:
-      "Retorna o desempenho real de cada profissional ativo em relação à meta mensal cadastrada, faturamento, atendimentos e avaliações.",
+      "Retorna o desempenho real de cada profissional ativo no período (mês atual, mês passado, mês específico YYYY-MM, intervalo startDate/endDate ou últimos 7/30/90 dias), incluindo meta mensal, faturamento, atendimentos e avaliações.",
     parameters: {
       type: "OBJECT",
-      properties: {
-        period: {
-          type: "STRING",
-          description: "Período: '7d', '30d' (padrão) ou '90d'.",
-        },
-      },
+      properties: buildPeriodToolProperties(
+        "Período: 'current_month' (mês atual: dia 01 até hoje), 'previous_month' ('mês passado' / 'mês anterior': dia 01 ao último dia do mês calendário anterior), '7d' (últimos 7 dias), '30d' (últimos 30 dias — apenas quando pedido ou sem período informado) ou '90d' (últimos 90 dias). Para mês específico use month='YYYY-MM'; para datas específicas use startDate/endDate.",
+      ),
     },
   },
   {
     name: "getFinancialAndCommissionsSummary",
     description:
-      "Retorna faturamento bruto, despesas pagas, despesas a vencer nos próximos 7 dias, comissões acumuladas detalhadas por profissional no período e lucro líquido estimado.",
+      "Retorna faturamento bruto canônico, entradas detalhadas por meio de pagamento (Pix, Dinheiro, Cartão, Transferência) e por origem, despesas pagas, saldo de caixa, contas a receber / fiado em aberto (openReceivables), despesas a vencer nos próximos 7 dias, comissões pendentes a pagar por profissional (totalCommissions e netCommission/pendingCommission, já descontando vales ativos e excluindo comissões já liquidadas, idêntico à tela Gestão de Comissões; totalPaidCommissions e paidCommission mostram quanto já foi liquidado no período) e lucro líquido estimado. Suporta mês atual, mês passado, qualquer mês específico (month='YYYY-MM') ou intervalo de datas (startDate/endDate).",
+    parameters: {
+      type: "OBJECT",
+      properties: buildPeriodToolProperties(
+        "Período: 'current_month' para 'deste mês' / 'mês atual' / 'este mês' / 'no mês' ou para perguntas sobre 'comissões a pagar' sem período especificado (dia 01 até hoje, mesmo padrão da tela Gestão de Comissões); 'previous_month' para 'mês passado' / 'mês anterior' (dia 01 ao último dia do mês calendário anterior); '7d' (últimos 7 dias); '30d' (últimos 30 dias — apenas quando pedido ou sem período informado em outras consultas); ou '90d' (últimos 90 dias). Para mês específico (ex.: 'mês 11', 'novembro') use month='YYYY-MM'; para datas específicas use startDate/endDate.",
+      ),
+    },
+  },
+  {
+    name: "searchClientsForContact",
+    description:
+      "Busca clientes cadastrados por nome ou telefone (ou lista clientes com agendamentos hoje/futuros) retornando clientId, nome, telefone e próximos horários. SEMPRE chame esta ferramenta antes de sendApprovedWhatsAppMessage quando o dono pedir para enviar mensagem individual a um cliente pelo nome.",
     parameters: {
       type: "OBJECT",
       properties: {
-        period: {
+        query: {
           type: "STRING",
-          description: "Período: '7d', '30d' (padrão) ou '90d'.",
+          description: "Nome parcial ou telefone do cliente (opcional; se omitido, lista clientes cadastrados).",
         },
       },
     },
@@ -214,15 +438,12 @@ const MANAGER_TOOL_DECLARATIONS = [
   {
     name: "getServicesPerformance",
     description:
-      "Retorna ranking de serviços mais realizados, faturamento por serviço e serviços ativos sem procura recente no período.",
+      "Retorna ranking de serviços mais realizados, faturamento por serviço e serviços ativos sem procura no período (suporta mês atual, mês passado, mês específico YYYY-MM, intervalo startDate/endDate ou últimos 7/30/90 dias).",
     parameters: {
       type: "OBJECT",
-      properties: {
-        period: {
-          type: "STRING",
-          description: "Período: '7d', '30d' (padrão) ou '90d'.",
-        },
-      },
+      properties: buildPeriodToolProperties(
+        "Período: 'current_month' (mês atual: dia 01 até hoje), 'previous_month' ('mês passado' / 'mês anterior': dia 01 ao último dia do mês calendário anterior), '7d' (últimos 7 dias), '30d' (últimos 30 dias — apenas quando pedido ou sem período informado) ou '90d' (últimos 90 dias). Para mês específico use month='YYYY-MM'; para datas específicas use startDate/endDate.",
+      ),
     },
   },
   {
@@ -456,10 +677,7 @@ const MANAGER_TOOL_DECLARATIONS = [
 ];
 
 function formatBrl(cents: number): string {
-  return (cents / 100).toLocaleString("pt-BR", {
-    style: "currency",
-    currency: "BRL",
-  });
+  return formatCopilotBrl(cents, "BRL");
 }
 
 function formatExecutionSummary(
@@ -673,6 +891,7 @@ export class ManagerCopilotAgentUseCase {
         companyName: CompanyTable.companyName,
         name: CompanyTable.name,
         timezone: CompanyTable.timezone,
+        currency: CompanyTable.currency,
       })
       .from(CompanyTable)
       .where(eq(CompanyTable.id, input.companyId))
@@ -681,6 +900,7 @@ export class ManagerCopilotAgentUseCase {
     const companyName =
       companyRow?.companyName || companyRow?.name || "Sua Empresa";
     const timezone = companyRow?.timezone || "America/Sao_Paulo";
+    const companyCurrency = companyRow?.currency || "BRL";
     const localClock = getLocalDateTimeParts(now, timezone);
     const collaborators = await this.managerTools.listActiveCollaborators(
       input.companyId,
@@ -718,7 +938,7 @@ export class ManagerCopilotAgentUseCase {
 
     const systemInstruction = [
       `Você é o Gerente Proativo e Assistente Executivo de "${companyName}".`,
-      `Data/hora local atual: ${localClock.dateString} ${String(localClock.hour).padStart(2, "0")}:${String(localClock.minute).padStart(2, "0")} (${timezone}).`,
+      `Data/hora local atual: ${new Intl.DateTimeFormat("pt-BR", { weekday: "long", timeZone: "UTC" }).format(new Date(`${localClock.dateString}T12:00:00Z`))}, ${localClock.dateString} ${String(localClock.hour).padStart(2, "0")}:${String(localClock.minute).padStart(2, "0")} (${timezone}).`,
       `Canal atual: ${input.channel}. ${input.currentModule ? `Módulo em foco: ${input.currentModule}.` : ""}`,
       `Colaboradores ativos (use o UUID exato em barberId ao bloquear agenda ou filtrar):\n${collaborators.map((c) => `- ${c.name}: id="${c.id}"`).join("\n") || "Nenhum colaborador cadastrado."}`,
       latestPending
@@ -728,13 +948,15 @@ export class ManagerCopilotAgentUseCase {
       "1. Nunca invente números, nomes, faturamento, estoque, comissões, assinantes ou horários: sempre consulte as tools de leitura (Agenda, Financeiro/Comissões, Estoque, Clube VIP, Serviços e Equipe) antes de responder.",
       "2. Para QUALQUER ação de escrita ou envio (bloqueios de agenda, WhatsApp para cliente ou profissional, lançamento de despesa, ajuste de estoque, alteração de preço de serviço ou resolução de agendamento), SEMPRE use as tools de ação — elas salvam um rascunho pendente e retornam PENDING_CONFIRMATION para você pedir confirmação ao gestor.",
       "3. Seja direto, executivo e objetivo (ideal para leitura rápida no WhatsApp e no painel).",
-      `4. Responda no idioma do dono (português do Brasil ou espanhol). Idioma da interface quando disponível: ${input.language ?? "inferir pela conversa ou áudio"}. Nas respostas e cartões use nomes e rótulos naturais, nunca IDs, nomes de ferramentas, enums ou códigos do banco.`,
+      `4. Responda no idioma do dono (português do Brasil ou espanhol). Idioma da interface quando disponível: ${input.language ?? "inferir pela conversa ou áudio"}. Nas respostas e cartões use nomes e rótulos naturais, NUNCA exponha IDs internos, "UUID", nomes de ferramentas, enums ou códigos do banco. Quando o dono pedir para enviar mensagem individual a um cliente pelo nome, chame searchClientsForContact primeiro para obter o cadastro. Ao mencionar datas, use o campo weekday retornado pelas ferramentas para nunca errar o dia da semana.`,
       "5. Comandas são exclusivamente vendas ao cliente final e dão baixa automática de venda no estoque. Compras de fornecedor são entradas pelo fluxo registerStockPurchaseBatch, que gera uma única despesa. Nunca use createQuickExpense ou adjustProductStock no lugar desse fluxo.",
       "6. Para compra em lote (texto ou áudio), estruture cada item e quantidade. Antes de propor qualquer ação ou card de confirmação, confirme: (a) os itens e quantidades, (b) o total informado ou o custo unitário de todos os itens, (c) se já foi paga (com o meio: Pix, dinheiro, cartão ou transferência) ou se ficou pendente — É PROIBIDO ASSUMIR 'pendente' (PENDING) por padrão quando o dono não informou; pergunte objetivamente: 'Essa compra já foi paga (Pix, dinheiro ou cartão) ou ficou pendente?', e (d) para qualquer PRODUTO NOVO que não deu match com catalogItems, pergunte se é para revenda (e qual será o preço de venda ao cliente) ou insumo interno (ex.: 'O produto X é para revenda ou uso interno? Se for revenda, por quanto vai vender?'). Pergunte apenas os dados que faltam. Não invente ou rateie custos, categoria, preço de venda, quantidade, data ou fornecedor. Se faltar algo em um áudio, inclua na pergunta um resumo curto dos itens e dos dados que já ouviu para retomar no turno seguinte.",
       "Para identificar os itens de uma compra, consulte getInventoryStatus e use catalogItems, inclusive para produtos com estoque normal. Envie o ID do produto existente quando o nome, variação, medida ou SKU identificar um único cadastro. Preserve os nomes, as variações e as medidas ditos pelo dono em name. Se houver várias opções compatíveis, pergunte qual foi comprada, citando os nomes e, se necessário, o SKU, e aguarde a resposta. Só proponha um produto novo quando não houver cadastro correspondente E após saber category (RESALE_PRODUCT ou INTERNAL_SUPPLY) e salePrice (se RESALE_PRODUCT).",
       "Em compras por texto ou áudio, separe unitCost (custo unitário do fornecedor) de salePrice (preço unitário de revenda ao cliente). Para 'paguei R$ 21 cada e quero vender por R$ 45', envie unitCost: 21 e salePrice: 45 no mesmo item. O total da compra só considera o custo. Para produto novo de revenda, salePrice é obrigatório; para item existente, inclua salePrice somente se o dono quiser definir ou atualizar a revenda. Mostre os preços informados e a reposição ou novo cadastro no resumo da confirmação.",
       "7. Somente marque paymentStatus como PENDING se o dono disser EXPLICITAMENTE 'não paguei ainda', 'a prazo', 'fiado', 'pendente', 'a pagar' ou informar boleto/vencimento sem declaração de quitação; omita o meio e use vencimento somente se informado. Se o dono não mencionou se pagou nem se ficou pendente, NÃO assuma PENDING: pergunte antes de gerar o card de confirmação. 'Já paguei' requer identificar como (Pix, cartão, dinheiro ou transferência). Se disser só 'cartão', use CARD; não invente crédito ou débito. Use somente uma proposta de compra por turno.",
       "8. Bloqueie promoções gerais e pedidos para toda a base por WhatsApp, inclusive por áudio. Indique Instagram para promoções abertas. Para WhatsApp, ofereça somente microcampanhas segmentadas de fila de espera, retorno de clientes sumidos ou reposição. Nunca contorne a regra usando várias mensagens individuais.",
+      `9. ${COPILOT_MONEY_COPY_RULE}`,
+      "10. PERÍODOS DE CONSULTA (VALE PARA TODAS AS TOOLS DE PERÍODO — financeiro, comissões, faturamento, despesas, equipe/ranking, serviços e clientes): (a) Para 'deste mês', 'este mês', 'mês atual', 'no mês' ou 'comissões a pagar' sem período especificado, passe period='current_month' (dia 01 do mês corrente até hoje no fuso da empresa). (b) Para 'mês passado', 'mês anterior' ou 'último mês', SEMPRE passe period='previous_month' (dia 01 ao último dia do mês calendário anterior). (c) Para um mês específico (ex.: 'mês 11', 'só mês 11', 'novembro', 'outubro/2026'), SEMPRE passe month='YYYY-MM' (ex.: month='2026-11'; se o ano não for dito e o mês pedido for maior que o mês atual, use o ano anterior). (d) Para datas específicas (ex.: 'de 01/11 a 15/11'), SEMPRE passe startDate='YYYY-MM-DD' e endDate='YYYY-MM-DD'. (e) Use '7d', '30d' ou '90d' APENAS quando o dono realmente pedir 'últimos X dias' (ou quando nenhum período for especificado em consultas gerais). (f) É PROIBIDO substituir 'mês passado', um mês específico ('mês 11', 'novembro', etc.) ou um intervalo de datas por '30d'. (g) Sempre informe na resposta o período exato (periodLabel / startDate a endDate) retornado pela ferramenta. Se o período consultado retornar R$ 0,00 ou nenhum movimento, informe R$ 0,00 com as datas exatas consultadas — NUNCA invente limitações do sistema nem diga que o sistema não consulta meses específicos.",
     ].join("\n\n");
 
     const contents: GeminiContent[] = history.slice(-8).map((item) => ({
@@ -874,7 +1096,10 @@ export class ManagerCopilotAgentUseCase {
                   typeof args["date"] === "string" ? args["date"] : undefined,
                   now,
                 );
-                responseObj = { ok: true, summary: res };
+                responseObj = {
+                  ok: true,
+                  summary: formatCopilotMoneyPayload(res, companyCurrency),
+                };
                 break;
               }
               case "getScheduleGaps": {
@@ -892,35 +1117,47 @@ export class ManagerCopilotAgentUseCase {
               case "getTopClientsAndRisk": {
                 const res = await this.managerTools.getTopClientsAndRisk(
                   input.companyId,
-                  typeof args["period"] === "string"
-                    ? args["period"]
-                    : undefined,
+                  extractToolPeriodInput(args),
                   now,
                 );
-                responseObj = { ok: true, data: res };
+                responseObj = {
+                  ok: true,
+                  data: formatCopilotMoneyPayload(res, companyCurrency),
+                };
                 break;
               }
               case "getTeamPerformance": {
                 const res = await this.managerTools.getTeamPerformance(
                   input.companyId,
-                  typeof args["period"] === "string"
-                    ? args["period"]
-                    : undefined,
+                  extractToolPeriodInput(args),
                   now,
                 );
-                responseObj = { ok: true, team: res };
+                responseObj = {
+                  ok: true,
+                  team: formatCopilotMoneyPayload(res, companyCurrency),
+                };
                 break;
               }
               case "getFinancialAndCommissionsSummary": {
                 const res =
                   await this.managerTools.getFinancialAndCommissionsSummary(
                     input.companyId,
-                    typeof args["period"] === "string"
-                      ? args["period"]
-                      : undefined,
+                    extractToolPeriodInput(args),
                     now,
                   );
-                responseObj = { ok: true, financial: res };
+                responseObj = {
+                  ok: true,
+                  financial: formatCopilotMoneyPayload(res, companyCurrency),
+                };
+                break;
+              }
+              case "searchClientsForContact": {
+                const res = await this.managerTools.searchClientsForContact(
+                  input.companyId,
+                  typeof args["query"] === "string" ? args["query"] : undefined,
+                  now,
+                );
+                responseObj = { ok: true, data: res };
                 break;
               }
               case "getInventoryStatus": {
@@ -928,7 +1165,13 @@ export class ManagerCopilotAgentUseCase {
                   input.companyId,
                   now,
                 );
-                responseObj = { ok: true, inventory: inventoryStatus };
+                responseObj = {
+                  ok: true,
+                  inventory: formatCopilotMoneyPayload(
+                    inventoryStatus,
+                    companyCurrency,
+                  ),
+                };
                 break;
               }
               case "getClubSubscriptionsSummary": {
@@ -936,18 +1179,22 @@ export class ManagerCopilotAgentUseCase {
                   input.companyId,
                   now,
                 );
-                responseObj = { ok: true, club: res };
+                responseObj = {
+                  ok: true,
+                  club: formatCopilotMoneyPayload(res, companyCurrency),
+                };
                 break;
               }
               case "getServicesPerformance": {
                 const res = await this.managerTools.getServicesPerformance(
                   input.companyId,
-                  typeof args["period"] === "string"
-                    ? args["period"]
-                    : undefined,
+                  extractToolPeriodInput(args),
                   now,
                 );
-                responseObj = { ok: true, services: res };
+                responseObj = {
+                  ok: true,
+                  services: formatCopilotMoneyPayload(res, companyCurrency),
+                };
                 break;
               }
               case "blockTimeSlot": {
@@ -1434,6 +1681,12 @@ export class ManagerCopilotAgentUseCase {
     }
 
     const lower = params.text.toLowerCase();
+    const explicitPeriod = extractDeterministicCopilotPeriod(
+      params.text,
+      params.now,
+      params.timezone,
+    );
+    const fallbackPeriod: CopilotPeriodInput = explicitPeriod ?? "30d";
 
     if (/bloque/i.test(lower)) {
       const matchedCollab =
@@ -1479,10 +1732,10 @@ export class ManagerCopilotAgentUseCase {
       };
     }
 
-    if (/equipe|barbeiro|meta|profissional/i.test(lower)) {
+    if (/equipe|barbeiro|meta|profissional|ranking\s+(?:da\s+equipe|de\s+barbeiros|de\s+profissionais)/i.test(lower)) {
       const team = await this.managerTools.getTeamPerformance(
         params.companyId,
-        "30d",
+        fallbackPeriod,
         params.now,
       );
       const lines = team.members.slice(0, 5).map((m) => {
@@ -1493,7 +1746,7 @@ export class ManagerCopilotAgentUseCase {
         return `• *${m.collaboratorName}*: ${formatBrl(m.revenueCents)} · ${m.completedAppointments} atend.${goalTxt}`;
       });
       return {
-        replyText: `Desempenho da equipe (${params.companyName} — 30d):\n\n${lines.join("\n") || "Nenhum atendimento concluído no período."}`,
+        replyText: `Desempenho da equipe (${params.companyName} — ${team.periodLabel ?? `${team.periodDays}d`}):\n\n${lines.join("\n") || "Nenhum atendimento concluído no período."}`,
         pendingAction: null,
         executedAction: null,
         canceledAction: null,
@@ -1523,24 +1776,32 @@ export class ManagerCopilotAgentUseCase {
       };
     }
 
-    if (/comiss|despes|lucro|contas\s+a\s+vencer|financeiro/i.test(lower)) {
+    if (/comiss|despes|lucro|contas\s+a\s+vencer|financeiro|faturamento/i.test(lower)) {
+      // Só assume current_month para comissões quando o dono não pediu outro período explícito
+      // (mês passado, mês específico, intervalo de datas ou 7d/30d/90d).
+      const effectivePeriod: CopilotPeriodInput =
+        explicitPeriod ?? (/comiss/i.test(lower) ? "current_month" : "30d");
       const fin = await this.managerTools.getFinancialAndCommissionsSummary(
         params.companyId,
-        "30d",
+        effectivePeriod,
         params.now,
       );
       const commLines = fin.commissionsByCollaborator
-        .slice(0, 5)
-        .map(
-          (c) =>
-            `  - ${c.collaboratorName}: ${formatBrl(c.netCommissionCents)} (pendente: ${formatBrl(c.pendingCommissionCents)})`,
-        );
+        .filter((c) => c.netCommissionCents > 0)
+        .slice(0, 10)
+        .map((c) => {
+          const dedNote =
+            c.deductionsCents > 0
+              ? ` (vales ativos: -${formatBrl(c.deductionsCents)})`
+              : "";
+          return `  - ${c.collaboratorName}: ${formatBrl(c.netCommissionCents)}${dedNote}`;
+        });
       return {
         replyText: [
-          `Financeiro & Comissões (${params.companyName} · ${fin.periodDays}d):`,
+          `Financeiro & Comissões (${params.companyName} · ${fin.periodLabel ?? `${fin.periodDays}d`}):`,
           `• Faturamento bruto: *${formatBrl(fin.grossRevenueCents)}*`,
           `• Despesas pagas: *${formatBrl(fin.paidExpensesCents)}* · A vencer (7d): *${formatBrl(fin.upcomingExpenses7dCents)}* (${fin.upcomingExpenses7d.length})`,
-          `• Comissões acumuladas: *${formatBrl(fin.totalCommissionsCents)}*`,
+          `• Comissões a pagar: *${formatBrl(fin.totalCommissionsCents)}*`,
           ...commLines,
           `• Lucro líquido estimado: *${formatBrl(fin.estimatedNetProfitCents)}*`,
         ].join("\n"),
@@ -1579,7 +1840,7 @@ export class ManagerCopilotAgentUseCase {
     if (/servi[cç]o|servi[cç]os|cat[aá]logo/i.test(lower)) {
       const svc = await this.managerTools.getServicesPerformance(
         params.companyId,
-        "30d",
+        fallbackPeriod,
         params.now,
       );
       const topLines = svc.topServices
@@ -1590,9 +1851,33 @@ export class ManagerCopilotAgentUseCase {
         );
       return {
         replyText: [
-          `Desempenho de Serviços (${params.companyName} · ${svc.periodDays}d):`,
+          `Desempenho de Serviços (${params.companyName} · ${svc.periodLabel ?? `${svc.periodDays}d`}):`,
           ...(topLines.length > 0 ? topLines : ["• Nenhum serviço concluído no período."]),
-          `• Serviços ativos sem procura recente: ${svc.servicesWithoutDemand.length}`,
+          `• Serviços ativos sem procura no período: ${svc.servicesWithoutDemand.length}`,
+        ].join("\n"),
+        pendingAction: null,
+        executedAction: null,
+        canceledAction: null,
+        usage: { model: "local-analytics", promptTokens: 0, completionTokens: 0 },
+      };
+    }
+
+    if (/top\s+clientes|melhores\s+clientes|clientes\s+que\s+mais/i.test(lower)) {
+      const clients = await this.managerTools.getTopClientsAndRisk(
+        params.companyId,
+        fallbackPeriod,
+        params.now,
+      );
+      const topLines = clients.topClients
+        .slice(0, 5)
+        .map(
+          (c) =>
+            `  - ${c.clientName}: ${formatBrl(c.revenueCents)} (${c.visitsCount} visita(s))`,
+        );
+      return {
+        replyText: [
+          `Top Clientes (${params.companyName} · ${clients.periodLabel ?? `${clients.periodDays}d`}):`,
+          ...(topLines.length > 0 ? topLines : ["• Nenhum movimento de clientes no período."]),
         ].join("\n"),
         pendingAction: null,
         executedAction: null,

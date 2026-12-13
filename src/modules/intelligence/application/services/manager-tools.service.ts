@@ -38,14 +38,12 @@ import type { PaymentMethod } from "../../../finance/domain/collections.js";
 import { DrizzleCollectionsRepository } from "../../../finance/infra/database/repositories/drizzle-collections.repository.js";
 import { ReceiptTable } from "../../../finance/infra/database/schema/collections-schema.js";
 import {
-  FinanceOrderItemTable,
   FinanceOrderPaymentTable,
   FinanceOrderTable,
 } from "../../../finance/infra/database/schema/orders-schema.js";
-import {
-  CommissionDeductionTable,
-  ExpenseTable,
-} from "../../../finance/infra/database/schema/outflows-schema.js";
+import { ExpenseTable } from "../../../finance/infra/database/schema/outflows-schema.js";
+import type { OutflowsRepository } from "../../../finance/application/outflows.use-cases.js";
+import { DrizzleOutflowsRepository } from "../../../finance/infra/database/repositories/drizzle-outflows.repository.js";
 import { COPILOT_STOCK_PURCHASE_SOURCE, type ExpenseCategory } from "../../../finance/domain/outflows.js";
 import { DrizzleInventoryRepository } from "../../../inventory/infra/database/drizzle-inventory.repository.js";
 import {
@@ -172,8 +170,40 @@ export interface ScheduleGapsResult {
   }>;
 }
 
+export type CopilotPeriodKey =
+  | "current_month"
+  | "previous_month"
+  | "specific_month"
+  | "custom_range"
+  | "7d"
+  | "30d"
+  | "90d";
+
+export interface CopilotPeriodInputObject {
+  period?: string | undefined;
+  month?: string | undefined;
+  startDate?: string | undefined;
+  endDate?: string | undefined;
+}
+
+export type CopilotPeriodInput = string | CopilotPeriodInputObject | undefined;
+
+export interface ResolvedCopilotPeriod {
+  periodKey: CopilotPeriodKey;
+  periodLabel: string;
+  startDate: string;
+  endDate: string;
+  periodDays: number;
+  sinceUtc: Date;
+  untilUtc: Date;
+}
+
 export interface TopClientsAndRiskResult {
   companyId: string;
+  periodKey?: CopilotPeriodKey;
+  periodLabel?: string;
+  startDate?: string;
+  endDate?: string;
   periodDays: number;
   topClients: Array<{
     clientId: string;
@@ -207,6 +237,10 @@ export interface TeamPerformanceMember {
 
 export interface TeamPerformanceResult {
   companyId: string;
+  periodKey?: CopilotPeriodKey;
+  periodLabel?: string;
+  startDate?: string;
+  endDate?: string;
   periodDays: number;
   members: TeamPerformanceMember[];
 }
@@ -214,11 +248,35 @@ export interface TeamPerformanceResult {
 export interface FinancialAndCommissionsSummaryResult {
   companyId: string;
   timezone: string;
+  periodKey?: CopilotPeriodKey;
+  periodLabel?: string;
   periodDays: number;
   startDate: string;
   endDate: string;
   grossRevenueCents: number;
   paidExpensesCents: number;
+  cashBalanceCents?: number;
+  revenueByPaymentMethod?: Array<{
+    method: string;
+    amountCents: number;
+    percentage: number;
+    count: number;
+  }>;
+  revenueByOrigin?: Array<{
+    origin: string;
+    amountCents: number;
+    percentage: number;
+    count: number;
+  }>;
+  openReceivablesTotalCents?: number;
+  openReceivablesCount?: number;
+  openReceivables?: Array<{
+    orderCode: string;
+    clientName: string;
+    clientPhone: string | null;
+    openCents: number;
+    orderDate: string;
+  }>;
   upcomingExpenses7dCents: number;
   upcomingExpenses7d: Array<{
     id: string;
@@ -229,6 +287,7 @@ export interface FinancialAndCommissionsSummaryResult {
     status: string;
   }>;
   totalCommissionsCents: number;
+  totalPaidCommissionsCents?: number;
   commissionsByCollaborator: Array<{
     collaboratorId: string;
     collaboratorName: string;
@@ -236,6 +295,7 @@ export interface FinancialAndCommissionsSummaryResult {
     deductionsCents: number;
     netCommissionCents: number;
     pendingCommissionCents: number;
+    paidCommissionCents?: number;
   }>;
   estimatedNetProfitCents: number;
 }
@@ -292,6 +352,10 @@ export interface ClubSubscriptionsSummaryResult {
 
 export interface ServicesPerformanceResult {
   companyId: string;
+  periodKey?: CopilotPeriodKey;
+  periodLabel?: string;
+  startDate?: string;
+  endDate?: string;
   periodDays: number;
   totalServicesCount: number;
   topServices: Array<{
@@ -381,15 +445,236 @@ function classifyPaymentBucket(
   return "other";
 }
 
-function periodToDays(period?: string): number {
-  const normalized = (period ?? "30d").trim().toLowerCase();
+function formatBrDayMonth(dateKey: string): string {
+  const [, month, day] = dateKey.split("-");
+  return `${day}/${month}`;
+}
+
+function formatBrFullDate(dateKey: string): string {
+  const [year, month, day] = dateKey.split("-");
+  return `${day}/${month}/${year}`;
+}
+
+const MONTH_NAMES_PT = [
+  "Janeiro",
+  "Fevereiro",
+  "Março",
+  "Abril",
+  "Maio",
+  "Junho",
+  "Julho",
+  "Agosto",
+  "Setembro",
+  "Outubro",
+  "Novembro",
+  "Dezembro",
+] as const;
+
+function isValidIsoDateKey(value: string | undefined): value is string {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) return false;
+  const trimmed = value.trim();
+  const [y, m, d] = trimmed.split("-").map(Number);
+  if (!y || !m || !d || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const probe = new Date(Date.UTC(y, m - 1, d));
+  return (
+    probe.getUTCFullYear() === y &&
+    probe.getUTCMonth() + 1 === m &&
+    probe.getUTCDate() === d
+  );
+}
+
+function parseYearMonthInput(
+  value: string | undefined,
+): { year: number; month: number } | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  const isoMatch = /^(\d{4})-(\d{1,2})$/.exec(trimmed);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12) {
+      return { year, month };
+    }
+    return null;
+  }
+  const brMatch = /^(\d{1,2})\/(\d{4})$/.exec(trimmed);
+  if (brMatch) {
+    const month = Number(brMatch[1]);
+    const year = Number(brMatch[2]);
+    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12) {
+      return { year, month };
+    }
+  }
+  return null;
+}
+
+function diffIsoDaysInclusive(startDate: string, endDate: string): number {
+  const s = parseLocalDateString(startDate);
+  const e = parseLocalDateString(endDate);
+  const startMs = Date.UTC(s.year, s.month - 1, s.day);
+  const endMs = Date.UTC(e.year, e.month - 1, e.day);
+  return Math.max(1, Math.round((endMs - startMs) / DAY_MS) + 1);
+}
+
+function buildCalendarMonthPeriod(
+  year: number,
+  month: number,
+  periodKey: "previous_month" | "specific_month",
+  timezone: string,
+): ResolvedCopilotPeriod {
+  const mm = String(month).padStart(2, "0");
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const startDate = `${year}-${mm}-01`;
+  const endDate = `${year}-${mm}-${String(lastDay).padStart(2, "0")}`;
+  const sinceUtc = getLocalDayUtcBounds(startDate, timezone).startUtc;
+  const untilUtc = getLocalDayUtcBounds(endDate, timezone).endUtc;
+  const prefix =
+    periodKey === "previous_month"
+      ? "Mês passado"
+      : `${MONTH_NAMES_PT[month - 1]}/${year}`;
+  return {
+    periodKey,
+    periodLabel: `${prefix} (${formatBrFullDate(startDate)} a ${formatBrFullDate(endDate)})`,
+    startDate,
+    endDate,
+    periodDays: lastDay,
+    sinceUtc,
+    untilUtc,
+  };
+}
+
+// Resolve o período solicitado no fuso horário real da empresa, suportando
+// mês atual, mês anterior, mês calendário específico (YYYY-MM), intervalo
+// explícito (startDate/endDate) e janelas móveis (7d/30d/90d).
+export function resolveCopilotPeriod(
+  input: CopilotPeriodInput,
+  now: Date,
+  timezone: string,
+): ResolvedCopilotPeriod {
+  const periodObj: CopilotPeriodInputObject =
+    typeof input === "string" ? { period: input } : (input ?? {});
+  const todayKey = getLocalDateTimeParts(now, timezone).dateString;
+
+  // 1. Intervalo explícito (startDate / endDate em YYYY-MM-DD)
+  const validStart = isValidIsoDateKey(periodObj.startDate)
+    ? periodObj.startDate.trim()
+    : undefined;
+  const validEnd = isValidIsoDateKey(periodObj.endDate)
+    ? periodObj.endDate.trim()
+    : undefined;
+  if (validStart || validEnd) {
+    let startDate = validStart ?? validEnd!;
+    let endDate =
+      validEnd ?? (startDate <= todayKey ? todayKey : startDate);
+    if (startDate > endDate) {
+      [startDate, endDate] = [endDate, startDate];
+    }
+    const sinceUtc = getLocalDayUtcBounds(startDate, timezone).startUtc;
+    const untilUtc = getLocalDayUtcBounds(endDate, timezone).endUtc;
+    return {
+      periodKey: "custom_range",
+      periodLabel: `Período (${formatBrFullDate(startDate)} a ${formatBrFullDate(endDate)})`,
+      startDate,
+      endDate,
+      periodDays: diffIsoDaysInclusive(startDate, endDate),
+      sinceUtc,
+      untilUtc,
+    };
+  }
+
+  // 2. Mês/ano específico (parâmetro month="YYYY-MM" ou period="YYYY-MM")
+  const parsedMonth =
+    parseYearMonthInput(periodObj.month) ??
+    parseYearMonthInput(periodObj.period);
+  if (parsedMonth) {
+    return buildCalendarMonthPeriod(
+      parsedMonth.year,
+      parsedMonth.month,
+      "specific_month",
+      timezone,
+    );
+  }
+
+  const normalized = normalizeTextKey(periodObj.period ?? "30d").replace(
+    /[\s-]+/g,
+    "_",
+  );
+
+  // 3. Mês anterior / mês passado (01 ao último dia do mês calendário anterior)
+  if (
+    normalized === "previous_month" ||
+    normalized === "last_month" ||
+    normalized === "prev_month" ||
+    normalized === "mes_passado" ||
+    normalized === "mes_anterior" ||
+    normalized === "ultimo_mes" ||
+    normalized === "mes_pasado"
+  ) {
+    const { year, month } = parseLocalDateString(todayKey);
+    const prevYear = month === 1 ? year - 1 : year;
+    const prevMonth = month === 1 ? 12 : month - 1;
+    return buildCalendarMonthPeriod(
+      prevYear,
+      prevMonth,
+      "previous_month",
+      timezone,
+    );
+  }
+
+  // 4. Mês atual (dia 01 do mês corrente até hoje no fuso da empresa)
+  if (
+    normalized === "current_month" ||
+    normalized === "this_month" ||
+    normalized === "month" ||
+    normalized === "mtd" ||
+    normalized === "mes" ||
+    normalized === "mes_atual" ||
+    normalized === "deste_mes" ||
+    normalized === "este_mes" ||
+    normalized === "no_mes"
+  ) {
+    const startDate = `${todayKey.slice(0, 7)}-01`;
+    const periodDays = Math.max(1, Number(todayKey.slice(8, 10)));
+    const sinceUtc = getLocalDayUtcBounds(startDate, timezone).startUtc;
+    const untilUtc = getLocalDayUtcBounds(todayKey, timezone).endUtc;
+    return {
+      periodKey: "current_month",
+      periodLabel: `Mês atual (${formatBrDayMonth(startDate)} a ${formatBrDayMonth(todayKey)})`,
+      startDate,
+      endDate: todayKey,
+      periodDays,
+      sinceUtc,
+      untilUtc,
+    };
+  }
+
+  // 5. Janelas móveis (7d, 30d, 90d)
+  let periodKey: CopilotPeriodKey = "30d";
+  let days = 30;
   if (normalized === "7d" || normalized === "week" || normalized === "semana") {
-    return 7;
+    periodKey = "7d";
+    days = 7;
+  } else if (
+    normalized === "90d" ||
+    normalized === "quarter" ||
+    normalized === "trimestre"
+  ) {
+    periodKey = "90d";
+    days = 90;
   }
-  if (normalized === "90d" || normalized === "quarter") {
-    return 90;
-  }
-  return 30;
+
+  const startDate = addDaysToDateKey(todayKey, -(days - 1));
+  const sinceUtc = getLocalDayUtcBounds(startDate, timezone).startUtc;
+  const untilUtc = getLocalDayUtcBounds(todayKey, timezone).endUtc;
+  return {
+    periodKey,
+    periodLabel: `Últimos ${days} dias (${formatBrDayMonth(startDate)} a ${formatBrDayMonth(todayKey)})`,
+    startDate,
+    endDate: todayKey,
+    periodDays: days,
+    sinceUtc,
+    untilUtc,
+  };
 }
 
 const UUID_REGEX =
@@ -613,6 +898,7 @@ export class ManagerToolsService {
     private readonly intelligenceDataRepository: DrizzleIntelligenceDataRepository = new DrizzleIntelligenceDataRepository(),
     private readonly whatsappGateway?: WhatsAppGatewayPort,
     private readonly planQuotaGuard?: PlanQuotaGuardUseCase,
+    private readonly outflowsRepository: Pick<OutflowsRepository, "commissions"> = new DrizzleOutflowsRepository(),
   ) {}
 
   private getGateway(): WhatsAppGatewayPort {
@@ -996,13 +1282,18 @@ export class ManagerToolsService {
         }
 
         if (freeSlots.length > 0) {
+          const weekdayPt = new Intl.DateTimeFormat("pt-BR", {
+            weekday: "long",
+            timeZone: "UTC",
+          }).format(new Date(`${targetDate}T12:00:00Z`));
           gaps.push({
             date: targetDate,
+            weekday: weekdayPt,
             collaboratorId: collab.id,
             collaboratorName: collab.name,
             freeSlots,
             totalFreeMinutes: freeSlots.length * 60,
-          });
+          } as any);
         }
       }
     }
@@ -1044,12 +1335,18 @@ export class ManagerToolsService {
 
   public async getTopClientsAndRisk(
     companyId: string,
-    period?: string,
+    period?: CopilotPeriodInput,
     now: Date = new Date(),
   ): Promise<TopClientsAndRiskResult> {
-    const days = periodToDays(period);
-    const since = new Date(now.getTime() - days * DAY_MS);
+    const company = await this.getCompanyContext(companyId);
+    const resolved = resolveCopilotPeriod(period, now, company.timezone);
+    const days = resolved.periodDays;
+    const since = resolved.sinceUtc;
+    const until = resolved.untilUtc;
     const twentyDaysAgo = new Date(now.getTime() - 20 * DAY_MS);
+    const apptLookback = new Date(
+      Math.min(since.getTime(), now.getTime() - 120 * DAY_MS),
+    );
 
     const [clients, closedOrders, completedAppts, vipSubscriptions] =
       await Promise.all([
@@ -1075,6 +1372,7 @@ export class ManagerToolsService {
               eq(FinanceOrderTable.companyId, companyId),
               eq(FinanceOrderTable.status, "CLOSED"),
               gte(FinanceOrderTable.updatedAt, since),
+              lt(FinanceOrderTable.updatedAt, until),
             ),
           ),
         db
@@ -1092,7 +1390,7 @@ export class ManagerToolsService {
           .where(
             and(
               eq(AppointmentTable.companyId, companyId),
-              gte(AppointmentTable.startsAt, new Date(now.getTime() - 120 * DAY_MS)),
+              gte(AppointmentTable.startsAt, apptLookback),
             ),
           ),
         db
@@ -1163,7 +1461,13 @@ export class ManagerToolsService {
     }
 
     for (const appt of completedAppts) {
-      if (appt.status !== "COMPLETED" || appt.startsAt < since) continue;
+      if (
+        appt.status !== "COMPLETED" ||
+        appt.startsAt < since ||
+        appt.startsAt >= until
+      ) {
+        continue;
+      }
       const key = normalizeDigits(appt.clientPhone);
       const client = clientByPhone.get(key);
       if (!client) continue;
@@ -1228,6 +1532,10 @@ export class ManagerToolsService {
 
     return {
       companyId,
+      periodKey: resolved.periodKey,
+      periodLabel: resolved.periodLabel,
+      startDate: resolved.startDate,
+      endDate: resolved.endDate,
       periodDays: days,
       topClients,
       vipAtRisk,
@@ -1236,11 +1544,14 @@ export class ManagerToolsService {
 
   public async getTeamPerformance(
     companyId: string,
-    period?: string,
+    period?: CopilotPeriodInput,
     now: Date = new Date(),
   ): Promise<TeamPerformanceResult> {
-    const days = periodToDays(period);
-    const since = new Date(now.getTime() - days * DAY_MS);
+    const company = await this.getCompanyContext(companyId);
+    const resolved = resolveCopilotPeriod(period, now, company.timezone);
+    const days = resolved.periodDays;
+    const since = resolved.sinceUtc;
+    const until = resolved.untilUtc;
 
     const [collaborators, appts, orders, reviews] = await Promise.all([
       this.listActiveCollaborators(companyId),
@@ -1260,6 +1571,7 @@ export class ManagerToolsService {
           and(
             eq(AppointmentTable.companyId, companyId),
             gte(AppointmentTable.startsAt, since),
+            lt(AppointmentTable.startsAt, until),
           ),
         ),
       db
@@ -1273,6 +1585,7 @@ export class ManagerToolsService {
             eq(FinanceOrderTable.companyId, companyId),
             eq(FinanceOrderTable.status, "CLOSED"),
             gte(FinanceOrderTable.updatedAt, since),
+            lt(FinanceOrderTable.updatedAt, until),
           ),
         ),
       db
@@ -1285,6 +1598,7 @@ export class ManagerToolsService {
           and(
             eq(CollaboratorReviewTable.companyId, companyId),
             gte(CollaboratorReviewTable.createdAt, since),
+            lt(CollaboratorReviewTable.createdAt, until),
           ),
         ),
     ]);
@@ -1368,6 +1682,10 @@ export class ManagerToolsService {
 
     return {
       companyId,
+      periodKey: resolved.periodKey,
+      periodLabel: resolved.periodLabel,
+      startDate: resolved.startDate,
+      endDate: resolved.endDate,
       periodDays: days,
       members,
     };
@@ -1375,63 +1693,42 @@ export class ManagerToolsService {
 
   public async getFinancialAndCommissionsSummary(
     companyId: string,
-    period?: string,
+    period?: CopilotPeriodInput,
     now: Date = new Date(),
   ): Promise<FinancialAndCommissionsSummaryResult> {
     const company = await this.getCompanyContext(companyId);
-    const days = periodToDays(period);
-    const todayKey = getLocalDateTimeParts(now, company.timezone).dateString;
-    const startDate = addDaysToDateKey(todayKey, -(days - 1));
-    const next7Days = addDaysToDateKey(todayKey, 7);
-    const sinceUtc = getLocalDayUtcBounds(startDate, company.timezone).startUtc;
+    const resolved = resolveCopilotPeriod(period, now, company.timezone);
+    const days = resolved.periodDays;
+    const todayKey = resolved.endDate;
+    const startDate = resolved.startDate;
+    const actualTodayKey = getLocalDateTimeParts(now, company.timezone).dateString;
+    const next7Days = addDaysToDateKey(actualTodayKey, 7);
 
     const [
       canonicalPeriodRevenue,
-      orderItems,
-      completedAppts,
+      revenueBreakdown,
+      openOrdersRows,
       expenses,
-      deductions,
-      collaborators,
+      commissionsReport,
     ] = await Promise.all([
       readCanonicalPeriodRevenue(companyId, startDate, todayKey, {
         timezone: company.timezone,
       }),
+      readRevenueBreakdown(companyId, startDate, todayKey),
       db
         .select({
-          collaboratorId: FinanceOrderItemTable.collaboratorId,
-          commissionCents: FinanceOrderItemTable.commissionCents,
-          commissionStatus: FinanceOrderItemTable.commissionStatus,
+          code: FinanceOrderTable.code,
+          clientName: FinanceOrderTable.clientName,
+          clientPhone: FinanceOrderTable.clientPhone,
+          totalCents: FinanceOrderTable.totalCents,
+          paidCents: FinanceOrderTable.paidCents,
+          orderDate: FinanceOrderTable.orderDate,
         })
-        .from(FinanceOrderItemTable)
-        .innerJoin(
-          FinanceOrderTable,
-          and(
-            eq(FinanceOrderTable.companyId, FinanceOrderItemTable.companyId),
-            eq(FinanceOrderTable.id, FinanceOrderItemTable.orderId),
-          ),
-        )
+        .from(FinanceOrderTable)
         .where(
           and(
-            eq(FinanceOrderItemTable.companyId, companyId),
-            eq(FinanceOrderTable.status, "CLOSED"),
-            gte(FinanceOrderTable.orderDate, startDate),
-            lte(FinanceOrderTable.orderDate, todayKey),
-          ),
-        ),
-      db
-        .select({
-          id: AppointmentTable.id,
-          collaboratorId: AppointmentTable.collaboratorId,
-          priceCents: AppointmentTable.servicePriceInCentsSnapshot,
-          usesClub: AppointmentTable.usesClubBenefit,
-        })
-        .from(AppointmentTable)
-        .where(
-          and(
-            eq(AppointmentTable.companyId, companyId),
-            eq(AppointmentTable.status, "COMPLETED"),
-            gte(AppointmentTable.startsAt, sinceUtc),
-            lte(AppointmentTable.startsAt, now),
+            eq(FinanceOrderTable.companyId, companyId),
+            eq(FinanceOrderTable.status, "OPEN"),
           ),
         ),
       db
@@ -1447,34 +1744,14 @@ export class ManagerToolsService {
         })
         .from(ExpenseTable)
         .where(eq(ExpenseTable.companyId, companyId)),
-      db
-        .select({
-          collaboratorId: CommissionDeductionTable.collaboratorId,
-          amountCents: CommissionDeductionTable.amountCents,
-        })
-        .from(CommissionDeductionTable)
-        .where(
-          and(
-            eq(CommissionDeductionTable.companyId, companyId),
-            gte(CommissionDeductionTable.deductedAt, startDate),
-            lte(CommissionDeductionTable.deductedAt, todayKey),
-          ),
-        ),
-      db
-        .select({
-          id: CollaboratorTable.id,
-          name: CollaboratorTable.name,
-          commissionPercentage: CollaboratorTable.commissionPercentage,
-          defaultCommissionRate: CollaboratorTable.defaultCommissionRate,
-        })
-        .from(CollaboratorTable)
-        .where(eq(CollaboratorTable.companyId, companyId)),
+      // Fonte única de verdade idêntica a GET /finance/commissions:
+      // considera apenas comissões pendentes ainda não liquidadas no período e desconta vales ativos.
+      this.outflowsRepository.commissions(companyId, {
+        from: startDate,
+        to: todayKey,
+      }),
     ]);
 
-    const orderApptIds = canonicalPeriodRevenue.appointmentIdsWithOrders;
-    const completedWithoutOrder = completedAppts.filter(
-      (a) => !a.usesClub && !orderApptIds.has(a.id),
-    );
     const grossRevenueCents = canonicalPeriodRevenue.totalInCents;
 
     let paidExpensesCents = 0;
@@ -1511,91 +1788,200 @@ export class ManagerToolsService {
       0,
     );
 
-    const collabMap = new Map(collaborators.map((c) => [c.id, c]));
-    const commAcc = new Map<
-      string,
-      {
-        collaboratorId: string;
-        collaboratorName: string;
-        commissionCents: number;
-        deductionsCents: number;
-        pendingCommissionCents: number;
-      }
-    >();
-
-    const ensureCollab = (collaboratorId: string) => {
-      const existing = commAcc.get(collaboratorId);
-      if (existing) return existing;
-      const meta = collabMap.get(collaboratorId);
-      const created = {
-        collaboratorId,
-        collaboratorName: meta?.name ?? "Profissional",
-        commissionCents: 0,
-        deductionsCents: 0,
-        pendingCommissionCents: 0,
-      };
-      commAcc.set(collaboratorId, created);
-      return created;
-    };
-
-    for (const item of orderItems) {
-      if (!item.collaboratorId || item.commissionCents <= 0) continue;
-      const bucket = ensureCollab(item.collaboratorId);
-      bucket.commissionCents += item.commissionCents;
-      if (item.commissionStatus === "PENDING") {
-        bucket.pendingCommissionCents += item.commissionCents;
-      }
-    }
-
-    // Inclui comissão estimada para atendimentos concluídos sem comanda vinculada.
-    for (const appt of completedWithoutOrder) {
-      const meta = collabMap.get(appt.collaboratorId);
-      const rate = Number(
-        meta?.defaultCommissionRate || meta?.commissionPercentage || 0,
-      );
-      if (rate <= 0) continue;
-      const estimated = Math.round((appt.priceCents * rate) / 100);
-      if (estimated <= 0) continue;
-      const bucket = ensureCollab(appt.collaboratorId);
-      bucket.commissionCents += estimated;
-      bucket.pendingCommissionCents += estimated;
-    }
-
-    for (const ded of deductions) {
-      const bucket = ensureCollab(ded.collaboratorId);
-      bucket.deductionsCents += ded.amountCents;
-    }
-
-    const commissionsByCollaborator = Array.from(commAcc.values())
-      .map((entry) => ({
-        ...entry,
-        netCommissionCents: Math.max(
-          0,
-          entry.commissionCents - entry.deductionsCents,
-        ),
+    // Mapeia diretamente o relatório canônico de comissões a pagar por profissional.
+    const commissionsByCollaborator = commissionsReport.professionals
+      .filter(
+        (person) =>
+          person.netPayableInCents > 0 ||
+          person.payableInCents > 0 ||
+          person.deductionsInCents > 0 ||
+          person.paidInCents > 0,
+      )
+      .map((person) => ({
+        collaboratorId: person.collaboratorId,
+        collaboratorName: person.name,
+        commissionCents: person.payableInCents,
+        deductionsCents: person.deductionsInCents,
+        netCommissionCents: person.netPayableInCents,
+        pendingCommissionCents: person.netPayableInCents,
+        paidCommissionCents: person.paidInCents,
       }))
-      .sort((a, b) => b.commissionCents - a.commissionCents);
+      .sort(
+        (a, b) =>
+          b.netCommissionCents - a.netCommissionCents ||
+          b.commissionCents - a.commissionCents ||
+          a.collaboratorName.localeCompare(b.collaboratorName),
+      );
 
     const totalCommissionsCents = commissionsByCollaborator.reduce(
       (sum, c) => sum + c.netCommissionCents,
       0,
     );
+    const totalPaidCommissionsCents = commissionsByCollaborator.reduce(
+      (sum, c) => sum + c.paidCommissionCents,
+      0,
+    );
+    const openReceivables = openOrdersRows
+      .map((row) => ({
+        orderCode: row.code,
+        clientName: row.clientName?.trim() || "Cliente",
+        clientPhone: row.clientPhone ?? null,
+        openCents: Math.max(0, Number(row.totalCents) - Number(row.paidCents)),
+        orderDate: String(row.orderDate),
+      }))
+      .filter((row) => row.openCents > 0)
+      .sort((a, b) => b.openCents - a.openCents);
+
+    const openReceivablesTotalCents = openReceivables.reduce(
+      (sum, r) => sum + r.openCents,
+      0,
+    );
+
     const estimatedNetProfitCents =
       grossRevenueCents - paidExpensesCents - totalCommissionsCents;
+    const cashBalanceCents = grossRevenueCents - paidExpensesCents;
 
     return {
       companyId,
       timezone: company.timezone,
+      periodKey: resolved.periodKey,
+      periodLabel: resolved.periodLabel,
       periodDays: days,
       startDate,
       endDate: todayKey,
       grossRevenueCents,
       paidExpensesCents,
+      cashBalanceCents,
+      revenueByPaymentMethod: revenueBreakdown.byPaymentMethod.map((item) => ({
+        method: item.key,
+        amountCents: item.amountCents,
+        percentage: item.percentage,
+        count: item.count,
+      })),
+      revenueByOrigin: revenueBreakdown.byOrigin.map((item) => ({
+        origin: item.key,
+        amountCents: item.amountCents,
+        percentage: item.percentage,
+        count: item.count,
+      })),
+      openReceivablesTotalCents,
+      openReceivablesCount: openReceivables.length,
+      openReceivables: openReceivables.slice(0, 20),
       upcomingExpenses7dCents,
       upcomingExpenses7d: upcomingExpenses7d.slice(0, 15),
       totalCommissionsCents,
+      totalPaidCommissionsCents,
       commissionsByCollaborator,
       estimatedNetProfitCents,
+    };
+  }
+
+  // Busca clientes por nome, telefone ou agendamentos recentes/futuros para envio individual de lembrete pelo Copiloto.
+  public async searchClientsForContact(
+    companyId: string,
+    query?: string,
+    now: Date = new Date(),
+  ): Promise<{
+    companyId: string;
+    query: string;
+    clients: Array<{
+      clientId: string;
+      clientName: string;
+      clientPhone: string;
+      upcomingAppointments: Array<{
+        date: string;
+        weekday: string;
+        time: string;
+        serviceName: string;
+        collaboratorName: string;
+        status: string;
+      }>;
+    }>;
+  }> {
+    const company = await this.getCompanyContext(companyId);
+    const term = (query ?? "").trim().toLowerCase();
+    const digitsTerm = term.replace(/\D/g, "");
+    const todayKey = getLocalDateTimeParts(now, company.timezone).dateString;
+    const startOfTodayUtc = localDateTimeToUtc(
+      Number(todayKey.slice(0, 4)),
+      Number(todayKey.slice(5, 7)),
+      Number(todayKey.slice(8, 10)),
+      0,
+      0,
+      company.timezone,
+    );
+
+    const [allClients, upcomingAppts, collabs] = await Promise.all([
+      db
+        .select({
+          id: ClientTable.id,
+          name: ClientTable.name,
+          phone: ClientTable.phone,
+        })
+        .from(ClientTable)
+        .where(eq(ClientTable.companyId, companyId)),
+      db
+        .select({
+          clientName: AppointmentTable.clientName,
+          clientPhone: AppointmentTable.clientPhone,
+          startsAt: AppointmentTable.startsAt,
+          serviceName: AppointmentTable.serviceNameSnapshot,
+          collaboratorId: AppointmentTable.collaboratorId,
+          status: AppointmentTable.status,
+        })
+        .from(AppointmentTable)
+        .where(
+          and(
+            eq(AppointmentTable.companyId, companyId),
+            gte(AppointmentTable.startsAt, startOfTodayUtc),
+            inArray(AppointmentTable.status, ["CONFIRMED", "PENDING", "PENDING_PAYMENT"]),
+          ),
+        ),
+      db
+        .select({ id: CollaboratorTable.id, name: CollaboratorTable.name })
+        .from(CollaboratorTable)
+        .where(eq(CollaboratorTable.companyId, companyId)),
+    ]);
+
+    const collabNameById = new Map(collabs.map((c) => [c.id, c.name]));
+    const matched = allClients.filter((c) => {
+      if (!term) return true;
+      const nameMatch = c.name.toLowerCase().includes(term);
+      const phoneMatch = digitsTerm.length >= 4 && c.phone.replace(/\D/g, "").includes(digitsTerm);
+      return nameMatch || phoneMatch;
+    });
+
+    const normalizePhone = (p: string) => p.replace(/\D/g, "").slice(-10);
+
+    return {
+      companyId,
+      query: query ?? "",
+      clients: matched.slice(0, 15).map((c) => {
+        const key = normalizePhone(c.phone);
+        const appts = upcomingAppts
+          .filter((a) => normalizePhone(a.clientPhone) === key)
+          .map((a) => {
+            const parts = getLocalDateTimeParts(a.startsAt, company.timezone);
+            const weekday = new Intl.DateTimeFormat("pt-BR", {
+              weekday: "long",
+              timeZone: "UTC",
+            }).format(new Date(`${parts.dateString}T12:00:00Z`));
+            return {
+              date: parts.dateString,
+              weekday,
+              time: `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`,
+              serviceName: a.serviceName,
+              collaboratorName: collabNameById.get(a.collaboratorId) ?? "Profissional",
+              status: a.status,
+            };
+          });
+        return {
+          clientId: c.id,
+          clientName: c.name,
+          clientPhone: c.phone,
+          upcomingAppointments: appts,
+        };
+      }),
     };
   }
 
@@ -1744,11 +2130,14 @@ export class ManagerToolsService {
 
   public async getServicesPerformance(
     companyId: string,
-    period?: string,
+    period?: CopilotPeriodInput,
     now: Date = new Date(),
   ): Promise<ServicesPerformanceResult> {
-    const days = periodToDays(period);
-    const since = new Date(now.getTime() - days * DAY_MS);
+    const company = await this.getCompanyContext(companyId);
+    const resolved = resolveCopilotPeriod(period, now, company.timezone);
+    const days = resolved.periodDays;
+    const since = resolved.sinceUtc;
+    const until = resolved.untilUtc;
 
     const [services, completedAppts] = await Promise.all([
       db
@@ -1777,7 +2166,7 @@ export class ManagerToolsService {
             eq(AppointmentTable.companyId, companyId),
             eq(AppointmentTable.status, "COMPLETED"),
             gte(AppointmentTable.startsAt, since),
-            lte(AppointmentTable.startsAt, now),
+            lt(AppointmentTable.startsAt, until),
           ),
         ),
     ]);
@@ -1833,6 +2222,10 @@ export class ManagerToolsService {
 
     return {
       companyId,
+      periodKey: resolved.periodKey,
+      periodLabel: resolved.periodLabel,
+      startDate: resolved.startDate,
+      endDate: resolved.endDate,
       periodDays: days,
       totalServicesCount: services.length,
       topServices,
