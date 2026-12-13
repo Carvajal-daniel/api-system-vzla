@@ -1282,6 +1282,66 @@ export class DeterministicReceptionistService {
     const normMsg = normalizeSearch(latestClientMessage);
     const numericChoice = parseNumericChoice(latestClientMessage);
 
+    // 2.1b Guarda determinística de CPF inválido: rejeita sequências inválidas (ex.: 111.111.111-11) antes do LLM.
+    const standaloneCpfMatch = latestClientMessage.trim().match(/^\s*(\d{3}\.?\d{3}\.?\d{3}-?\d{2})\s*$/);
+    if (standaloneCpfMatch) {
+      const cpfDigits = standaloneCpfMatch[1]!.replace(/\D/g, "");
+      if (cpfDigits.length === 11 && !isValidCpf(cpfDigits)) {
+        return {
+          replyText: renderCanonicalTemplate(
+            "INVALID_CPF",
+            { nome: resolvedName },
+            { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+          ),
+          provider: "DETERMINISTIC",
+          actions,
+          converted: false,
+          updatedConversation: conversation,
+        };
+      }
+    }
+
+    // 2.1c Consulta determinística de status de pagamento Pix pendente sem despejar menu de cliente novo.
+    if (
+      activePendingPayment &&
+      (activePendingPayment.status === "PENDING" || activePendingPayment.status === "PENDING_PAYMENT") &&
+      /(?:ja\s+paguei|paguei|conferir|confirmou|caiu|compensou|verific.*pix|status.*pix|pix.*pago)/i.test(normMsg) &&
+      tools.checkPaymentStatus
+    ) {
+      const statusRes = await tools.checkPaymentStatus({
+        paymentId: activePendingPayment.chargeId,
+      });
+      actions.push({
+        tool: "verificar_status_pagamento",
+        input: { paymentId: activePendingPayment.chargeId },
+        ok: true,
+        summary: `Status do pagamento ${activePendingPayment.chargeId}: ${statusRes.status}`,
+        data: statusRes,
+      });
+      if (statusRes.status === "CONFIRMED") {
+        await saveSession({
+          conversationState: "IDLE",
+          activeDraft: null,
+          pendingQuestion: null,
+          misunderstandingCount: 0,
+        });
+        return {
+          replyText: `✅ Pagamento confirmado${resolvedName ? `, *${resolvedName}*` : ""}! Seu horário está 100% garantido na agenda. Te esperamos na *${company.companyName}*! 💈`,
+          provider: "DETERMINISTIC",
+          actions,
+          converted: true,
+          updatedConversation: conversation,
+        };
+      }
+      return {
+        replyText: `Conferi aqui${resolvedName ? `, *${resolvedName}*` : ""}: o seu Pix ainda aparece como *pendente* no banco. Assim que compensar, eu confirmo seu horário automaticamente por aqui! ⏰`,
+        provider: "DETERMINISTIC",
+        actions,
+        converted: false,
+        updatedConversation: conversation,
+      };
+    }
+
     // 2.2 Troca imediata de método do Clube VIP (Pix pendente -> Cartão): cancela o Pix pendente e envia o link do cartão na hora.
     if (
       activePendingPayment &&
@@ -1674,6 +1734,13 @@ export class DeterministicReceptionistService {
 
       const highlightedPlan = pickHighlightedPlan(company.subscriptionPlans?.plans ?? []);
 
+      const resolvedServicePriceCents =
+        typeof created.servicePriceInCents === "number" && created.servicePriceInCents > 0
+          ? created.servicePriceInCents
+          : slot.priceCents > 0
+            ? slot.priceCents
+            : (company.services.find((s) => s.id === slot.serviceId)?.priceInCents ?? 0);
+
       return {
         replyText: renderCanonicalTemplate(
           "CONFIRMED",
@@ -1682,7 +1749,7 @@ export class DeterministicReceptionistService {
             servico: slot.serviceName,
             profissional: slot.collaboratorName,
             dataHora: whenLabel,
-            valor: formatCurrencyBrl(slot.priceCents),
+            valor: formatCurrencyBrl(resolvedServicePriceCents),
             showClubCoveredLine: Boolean(created.coveredByClub),
             showVipOutOfPlanLine: !created.coveredByClub && segment === "VIP_SUBSCRIBER",
             showRegularValueLine: segment !== "VIP_SUBSCRIBER" && !created.coveredByClub,
@@ -1869,6 +1936,41 @@ export class DeterministicReceptionistService {
             offer: dateOffer,
             templateOverride: "CONTEXTUAL_SLOTS",
             includeGreeting: false,
+          });
+        }
+      }
+
+      // Resolução determinística de hora curta (ex.: "14h", "14:00") mesmo fora dos primeiros 6 slots exibidos.
+      const directHourMatch =
+        slotChoice === null
+          ? latestClientMessage.trim().match(/^([01]?\d|2[0-3])(?::([0-5]\d)|\s*h(?:oras?)?(?:\s*([0-5]\d))?)?$/i)
+          : null;
+      if (directHourMatch && activeDraft?.serviceId && activeDraft?.localDate) {
+        const hh = String(Number(directHourMatch[1])).padStart(2, "0");
+        const mm = String(Number(directHourMatch[2] ?? directHourMatch[3] ?? "0")).padStart(2, "0");
+        const desiredTime = `${hh}:${mm}`;
+        const avail = await tools.checkAvailability({
+          serviceId: activeDraft.serviceId,
+          date: activeDraft.localDate,
+          collaboratorId: activeDraft.collaboratorId ?? undefined,
+        });
+        const matchedSlot = avail.slots.find((s) => s.localTime === desiredTime);
+        if (matchedSlot) {
+          const svc = company.services.find((s) => s.id === activeDraft.serviceId);
+          return executeSlotBooking({
+            slot: {
+              serviceId: activeDraft.serviceId,
+              serviceName: svc?.name ?? activeDraft.serviceName ?? "Atendimento",
+              collaboratorId: matchedSlot.collaboratorId,
+              collaboratorName: matchedSlot.collaboratorName,
+              startAt: matchedSlot.startsAt,
+              localDate: matchedSlot.localDate ?? activeDraft.localDate,
+              localTime: matchedSlot.localTime ?? desiredTime,
+              priceCents: svc?.priceInCents ?? activeDraft.priceCents ?? 0,
+              depositCents: activeDraft.depositCents ?? 0,
+              isCoveredByClub: Boolean(activeDraft.isCoveredByClub),
+            },
+            confirmReplace: activeDraft.confirmReplace === true,
           });
         }
       }
@@ -2296,6 +2398,50 @@ export class DeterministicReceptionistService {
 
       // Garante envio imediato do link de cartão quando gerar_pagamento_clube(CREDIT_CARD) foi executado (nunca "Só um instante!").
       let effectiveReplyText = aiReply.replyText;
+      if (paymentAction?.tool === "criar_agendamento" && paymentAction.ok) {
+        const bookingData = paymentAction.data as {
+          requiresDeposit?: boolean;
+          depositAmountCents?: number;
+          servicePriceInCents?: number;
+          serviceName?: string;
+          collaboratorId?: string;
+          localDate?: string;
+          localTime?: string;
+          payment?: { pixCopyPaste?: string | null; expiresAt?: string | null } | null;
+        } | undefined;
+        if (bookingData?.requiresDeposit === true && bookingData.payment?.pixCopyPaste) {
+          const claimsDepositDisabled = /sinal.*desativad|sem necessidade de pagamento|sem sinal/i.test(effectiveReplyText);
+          const mentionsPixDeposit = /pix|sinal/i.test(effectiveReplyText);
+          if (claimsDepositDisabled || !mentionsPixDeposit) {
+            const limitDate = bookingData.payment.expiresAt
+              ? new Date(bookingData.payment.expiresAt)
+              : new Date(now.getTime() + 15 * 60_000);
+            const limitParts = getLocalDateTimeParts(limitDate, company.timezone);
+            const horaLimite = `${String(limitParts.hour).padStart(2, "0")}:${String(limitParts.minute).padStart(2, "0")}`;
+            const proName =
+              company.collaborators.find((c) => c.id === bookingData.collaboratorId)?.name ??
+              "nossa equipe";
+            effectiveReplyText = renderCanonicalTemplate(
+              "PIX_DEPOSIT",
+              {
+                nome: resolvedName,
+                horaLimite,
+                servico: bookingData.serviceName ?? "Atendimento",
+                valorTotal: formatCurrencyBrl(bookingData.servicePriceInCents ?? 0),
+                profissional: proName,
+                dataHora: formatLocalDateTimeLabel(
+                  bookingData.localDate ?? "",
+                  bookingData.localTime ?? "",
+                  now,
+                  company.timezone,
+                ),
+                valorSinal: formatCurrencyBrl(bookingData.depositAmountCents ?? 0),
+              },
+              { isFirstSessionMessage: false, recentOutboundMessages: outboundMessages },
+            );
+          }
+        }
+      }
       if (paymentAction?.tool === "gerar_pagamento_clube" && paymentAction.ok) {
         const method = String(paymentAction.input?.paymentMethod ?? "").toUpperCase();
         const cardData = paymentAction.data as {
@@ -2355,6 +2501,20 @@ export class DeterministicReceptionistService {
         openDebtCents: customerCtx?.openDebtCents ?? customerCtx?.pendingBalanceCents ?? 0,
       });
 
+      // Guarda anti-alucinação no servidor: proíbe afirmar "Agendamento confirmado" se nenhuma tool de criação/reagendamento teve sucesso no turno.
+      const hasConfirmedBookingAction = aiReply.actions.some(
+        (action) =>
+          (action.tool === "criar_agendamento" || action.tool === "reagendar_agendamento") &&
+          action.ok,
+      );
+      const claimsNewBookingConfirmed =
+        /(?:agendamento confirmado com sucesso|✅\s*agendamento confirmado(?!\s*anteriormente)|seu hor[áa]rio.*est[áa] garantido)/i.test(
+          effectiveReplyText,
+        );
+      const hasExistingUpcoming = (customerCtx?.upcomingAppointments?.length ?? 0) > 0;
+      const hallucinatedBookingConfirmation =
+        claimsNewBookingConfirmed && !hasConfirmedBookingAction && !hasExistingUpcoming;
+
       // Sincroniza offeredSlots/activeDraft sempre que o LLM chamar consultar_horarios_livres.
       const availAction = [...aiReply.actions]
         .reverse()
@@ -2371,6 +2531,11 @@ export class DeterministicReceptionistService {
           date?: string;
           serviceId?: string;
           collaboratorId?: string;
+          blockedCollaborator?: {
+            collaboratorId: string;
+            name: string;
+            reason: string | null;
+          };
           slots?: Array<{
             startsAt: string;
             endsAt: string;
@@ -2459,13 +2624,30 @@ export class DeterministicReceptionistService {
               startsAt: paymentAction.input?.startsAt ? String(paymentAction.input.startsAt) : null,
               localDate: paymentAction.input?.localDate ? String(paymentAction.input.localDate) : null,
               localTime: paymentAction.input?.localTime ? String(paymentAction.input.localTime) : null,
+              priceCents: svc?.priceInCents ?? activeDraft?.priceCents ?? 0,
               replacingAppointmentId: failData.currentAppointment?.id ?? null,
             },
           };
         }
       }
 
-      if (check.valid) {
+      // Garante que o motivo do bloqueio do profissional (blockedCollaborator.reason) seja comunicado ao cliente.
+      const availBlockedCollaborator = (
+        availAction?.data as {
+          blockedCollaborator?: { name: string; reason: string | null };
+        } | undefined
+      )?.blockedCollaborator;
+      const prependBlockedCollaboratorReason = (text: string): string => {
+        if (!availBlockedCollaborator?.reason) return text;
+        const reasonText = availBlockedCollaborator.reason.trim();
+        if (!reasonText) return text;
+        if (normalizeSearch(text).includes(normalizeSearch(reasonText))) {
+          return text;
+        }
+        return `O profissional *${availBlockedCollaborator.name}* não está disponível nesta data (${reasonText}).\n\n${text}`;
+      };
+
+      if (check.valid && !hallucinatedBookingConfirmation) {
         await saveSession({
           misunderstandingCount: 0,
           offTopicStrikeCount: 0,
@@ -2483,7 +2665,7 @@ export class DeterministicReceptionistService {
         });
         return {
           ...aiReply,
-          replyText: effectiveReplyText,
+          replyText: prependBlockedCollaboratorReason(effectiveReplyText),
           ...(secondBubbleText ? { secondBubbleText } : {}),
           updatedConversation: conversation,
         };
@@ -2495,7 +2677,11 @@ export class DeterministicReceptionistService {
       } else {
         await saveSession({ misunderstandingCount: 0 });
       }
-      return renderSafeFallbackReply();
+      const fallbackReply = await renderSafeFallbackReply();
+      return {
+        ...fallbackReply,
+        replyText: prependBlockedCollaboratorReason(fallbackReply.replyText),
+      };
     };
 
     const isPureGreeting = isPureGreetingMessage(latestClientMessage);

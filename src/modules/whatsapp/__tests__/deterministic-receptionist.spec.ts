@@ -10,6 +10,7 @@ import type {
 import type { AiBookingContextProviderPort } from "../application/ports/ai-booking-context-provider.port.js";
 import type { WhatsAppConversationEnricherPort } from "../application/ports/whatsapp-conversation-enricher.port.js";
 import { DeterministicReceptionistService } from "../application/services/deterministic-receptionist.service.js";
+import { selectCompactAvailabilitySlots } from "../infra/ai/ai-booking-tool-definitions.js";
 import { GetWhatsAppConversationMessagesUseCase } from "../application/use-cases/get-whatsapp-conversation-messages.use-case.js";
 import { ListWhatsAppConversationsUseCase } from "../application/use-cases/list-whatsapp-conversations.use-case.js";
 import { ManageWhatsAppConversationAiPauseUseCase } from "../application/use-cases/manage-whatsapp-conversation-ai-pause.use-case.js";
@@ -1859,5 +1860,101 @@ describe("Deterministic Receptionist, Canonical Templates, Scope Shield & Replac
     expect(secondReply.replyText).toContain("Rafael");
     expect(repo.conversation.pendingQuestion).toBeNull();
     expect(repo.conversation.sessionContext?.pendingConfirmAppointmentIds).toBeUndefined();
+  });
+
+  it("preserves afternoon slots in selectCompactAvailabilitySlots by barber, preferredTime, or full-day sampling", () => {
+    const times = [
+      "09:00", "09:30", "10:00", "10:30", "11:00", "11:30",
+      "12:00", "12:30", "13:00", "13:30", "14:00", "14:30",
+      "15:00", "15:30", "16:00", "16:30", "17:00", "17:30",
+      "18:00", "18:30",
+    ];
+    const allSlots = times.flatMap((t) => [
+      { startsAt: `2026-12-14T${t}:00-03:00`, localTime: t, collaboratorId: "col-carlos" },
+      { startsAt: `2026-12-14T${t}:00-03:00`, localTime: t, collaboratorId: "col-pedro" },
+    ]);
+
+    // 1) Filtro por barbeiro mantém o dia inteiro do barbeiro (incluindo 15:00 e 18:30)
+    const byBarber = selectCompactAvailabilitySlots(allSlots, { collaboratorId: "col-carlos", maxSlots: 24 });
+    expect(byBarber).toHaveLength(20);
+    expect(byBarber.some((s) => s.localTime === "15:00" && s.collaboratorId === "col-carlos")).toBe(true);
+    expect(byBarber.some((s) => s.localTime === "18:30" && s.collaboratorId === "col-carlos")).toBe(true);
+
+    // 2) preferredTime centraliza em torno de 15:00 mesmo com 40 slots de 2 barbeiros
+    const centered = selectCompactAvailabilitySlots(allSlots, { preferredTime: "15:00", maxSlots: 16 });
+    expect(centered).toHaveLength(16);
+    expect(centered.some((s) => s.localTime === "15:00")).toBe(true);
+
+    // 3) Sem preferredTime, amostra o dia inteiro (manhã, tarde e noite)
+    const sampled = selectCompactAvailabilitySlots(allSlots, { maxSlots: 16 });
+    expect(sampled).toHaveLength(16);
+    expect(sampled[0]!.localTime).toBe("09:00");
+    expect(sampled[sampled.length - 1]!.localTime).toBe("18:30");
+    expect(sampled.some((s) => s.localTime >= "15:00")).toBe(true);
+  });
+
+  it("includes blockedCollaborator.reason when a collaborator is blocked in consultar_horarios_livres", async () => {
+    const conv = WhatsAppConversation.create({ companyId: TENANT_ID, phone: "+5511999990009" });
+    const repo = new InMemorySessionRepo(conv);
+    const company = makeBaseCompany();
+
+    const aiAgent: AiBookingAgentPort = {
+      generateReply: vi.fn(async () => ({
+        replyText: "Separei estes horários com o *Pedro*:\n1️⃣ *09:00*",
+        provider: "GEMINI" as const,
+        converted: false,
+        actions: [
+          {
+            tool: "consultar_horarios_livres" as const,
+            input: { serviceId: "svc-corte", date: "2026-12-15", collaboratorId: "col-carlos" },
+            ok: true,
+            summary: "1 horário(s) disponível(is) em 2026-12-15.",
+            data: {
+              date: "2026-12-15",
+              serviceId: "svc-corte",
+              collaboratorId: "col-carlos",
+              slotTimes: ["09:00"],
+              blockedCollaborator: {
+                collaboratorId: "col-carlos",
+                name: "Carlos",
+                reason: "Consulta médica",
+                startsAt: "2026-12-15T00:00:00Z",
+                endsAt: "2026-12-15T23:59:59Z",
+              },
+              slots: [
+                {
+                  startsAt: "2026-12-15T12:00:00Z",
+                  endsAt: "2026-12-15T12:30:00Z",
+                  localDate: "2026-12-15",
+                  localTime: "09:00",
+                  collaboratorId: "col-pedro",
+                  collaboratorName: "Pedro",
+                },
+              ],
+            },
+          },
+        ],
+      })),
+    };
+
+    const tools = {
+      computeProactiveSlots: vi.fn(),
+    } as unknown as AiBookingToolExecutor;
+
+    const reply = await service.handleTurn({
+      company,
+      conversation: repo.conversation,
+      client: { id: "cli-9", name: "Bruno", phone: "+5511999990009" },
+      history: [],
+      latestClientMessage: "Quero degradê com o Carlos dia 15/12",
+      now,
+      tools,
+      aiAgent,
+      conversationsRepository: repo,
+    });
+
+    expect(reply.replyText).toContain("Carlos");
+    expect(reply.replyText).toContain("Consulta médica");
+    expect(reply.replyText).toContain("09:00");
   });
 });
