@@ -242,7 +242,7 @@ export async function companySettingsRoutes(app: FastifyInstance) {
       ...(mode ?? theme ? { mode: mode ?? theme } : {}),
     };
     const hasAppearance = Object.keys(appearance).length > 0;
-    const initialAppearance = appearanceSchema.parse({ mode: "light", locale: "pt-BR", palette: "royal", ...appearance });
+    const initialAppearance = appearanceSchema.parse({ mode: "light", locale: "pt-BR", palette: "royal", sidebarPalette: "minimalLight", ...appearance });
     const combined = sql`${CompanySettingsTable.preferences} || excluded.preferences`;
     const mergedPreferences = preferences.clientFields ? sql`jsonb_set(${combined}, '{clientFields}',
       coalesce(${CompanySettingsTable.preferences}->'clientFields', '{}'::jsonb) || (excluded.preferences->'clientFields'))` : combined;
@@ -305,7 +305,7 @@ export async function companySettingsRoutes(app: FastifyInstance) {
   app.get("/companies/me/settings/appearance", owner, async (request) => {
     const [row] = await db.select({ appearance: CompanySettingsTable.appearance }).from(CompanySettingsTable)
       .where(eq(CompanySettingsTable.companyId, request.actor!.companyId));
-    return { appearance: row?.appearance ? appearanceSchema.parse(Object.assign({ mode: "light", locale: "pt-BR", palette: "royal" }, row.appearance)) : null };
+    return { appearance: row?.appearance ? appearanceSchema.parse(Object.assign({ mode: "light", locale: "pt-BR", palette: "royal", sidebarPalette: "minimalLight" }, row.appearance)) : null };
   });
 
   app.patch("/companies/me/settings/appearance", owner, async (request) => {
