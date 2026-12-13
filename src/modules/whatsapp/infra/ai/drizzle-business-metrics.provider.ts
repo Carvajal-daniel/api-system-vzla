@@ -209,7 +209,7 @@ export class DrizzleBusinessMetricsProvider
 
     return {
       companyName: companyRow[0]?.name ?? "Sua Empresa",
-      currency: "BRL",
+      currency,
       referenceDate: todayDateStr,
       revenue: {
         todayCents,

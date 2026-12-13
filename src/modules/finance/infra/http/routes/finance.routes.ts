@@ -4,6 +4,7 @@ import { readOutflowSummary } from "../../database/repositories/outflow-projecti
 import { productCashTotals } from "../../../../inventory/infra/database/inventory-projections.js";
 import { readCollectionTotals } from "../../database/repositories/collection-totals.js";
 import { readExecutiveDashboard } from "../../database/repositories/executive-dashboard.repository.js";
+import { readCanonicalPeriodRevenue } from "../../../../analytics/infra/database/canonical-revenue.repository.js";
 import { and, asc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -166,7 +167,7 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
         lte(localDay, sql`${toDate}::date`),
       );
 
-      const [appointments, collaborators, [serviceCashDays, captured], outflows, deductions, productCashDays] = await Promise.all([
+      const [appointments, collaborators, [serviceCashDays, captured], outflows, deductions, productCashDays, canonicalRevenue] = await Promise.all([
         db.select({
           id: AppointmentTable.id,
           collaboratorId: AppointmentTable.collaboratorId,
@@ -194,10 +195,16 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
         }).from(CollaboratorTable)
           .where(eq(CollaboratorTable.companyId, companyId))
           .orderBy(asc(CollaboratorTable.name)),
-        readCollectionTotals(companyId, previousFrom, toDate, appointmentRange, collaboratorId),
+        readCollectionTotals(companyId, previousFrom, toDate, appointmentRange, collaboratorId, timezone),
         readOutflowSummary(companyId, timezone, today, { from: fromDate, to: toDate }, previousFrom, collaboratorId),
         listCommissionDeductions(db, companyId, { collaboratorId, to: today }, true),
         collaboratorId ? [] : productCashTotals(companyId, timezone, previousFrom, toDate),
+        collaboratorId
+          ? Promise.resolve(null)
+          : readCanonicalPeriodRevenue(companyId, fromDate, toDate, {
+              timezone,
+              currency: company?.currency ?? "BRL",
+            }),
       ]);
       const capturedByAppointment = new Map(captured.map((row) => [row.appointmentId, row]));
       const dailyCash = new Map<string, (typeof serviceCashDays)[number]>();
@@ -348,6 +355,16 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
         period: { from: fromDate, to: toDate, timezone, collaboratorId: collaboratorId ?? null },
         summary: {
           ...currentSummary,
+          canonicalRevenueInCents: canonicalRevenue?.totalInCents ?? null,
+          canonicalBreakdown: canonicalRevenue
+            ? {
+                servicesInCents: canonicalRevenue.servicesInCents,
+                standaloneProductsInCents: canonicalRevenue.standaloneProductsInCents,
+                clubInCents: canonicalRevenue.clubInCents,
+                retainedDepositsInCents: canonicalRevenue.retainedDepositsInCents,
+                pendingPixSignalsInCents: canonicalRevenue.pendingPixSignalsInCents,
+              }
+            : null,
           realNetProfitInCents: outflows.expenses
             ? currentCollectedInCents - outflows.cashCommissionsCents - outflows.expenses.cashPaidCents : null,
         },

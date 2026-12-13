@@ -285,14 +285,19 @@ export async function readExecutiveDashboard(params: {
       svc.totalCount += 1;
       if (isCompleted) {
         svc.completedCount += 1;
-        svc.revenueInCents += appt.priceInCents;
+        // Atendimentos cobertos pelo Clube VIP já entram via assinatura; não inflam a receita avulsa do ranking.
+        if (!appt.usesClubBenefit) {
+          svc.revenueInCents += appt.priceInCents;
+        }
       }
       serviceMap.set(appt.serviceId, svc);
 
       const pro = proMap.get(appt.collaboratorId);
       if (pro && isCompleted) {
         pro.completedCount += 1;
-        pro.revenueInCents += appt.priceInCents;
+        if (!appt.usesClubBenefit) {
+          pro.revenueInCents += appt.priceInCents;
+        }
       }
     }
   }
@@ -300,7 +305,9 @@ export async function readExecutiveDashboard(params: {
   const activeSubs = subscriptions.filter((s) => s.status === "ACTIVE");
   const clubMrrInCents = activeSubs.reduce((sum, s) => sum + s.priceCents, 0);
   const clubCollectedInCents = clubCharges.reduce((sum, c) => sum + c.amountCents, 0);
-  const totalRevenueInCents = avulsaRevenueInCents + clubMrrInCents;
+  // Receita total do período soma apenas receita realizada (avulsa + Clube efetivamente recebido no período),
+  // mantendo clubMrrInCents separado como indicador de recorrência mensal.
+  const totalRevenueInCents = avulsaRevenueInCents + clubCollectedInCents;
 
   // 2. Conversão de Sinais Anti-No-Show
   let confirmedCharges = 0;
@@ -364,7 +371,7 @@ export async function readExecutiveDashboard(params: {
       clubCollectedInCents,
       totalRevenueInCents,
       activeSubscribersCount: activeSubs.length,
-      clubSharePercent: roundPercent(clubMrrInCents, totalRevenueInCents),
+      clubSharePercent: roundPercent(clubCollectedInCents, totalRevenueInCents),
     },
     depositConversion: {
       totalCharges,

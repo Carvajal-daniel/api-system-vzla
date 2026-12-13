@@ -163,8 +163,8 @@ export async function readRevenueBreakdown(
         and(
           eq(FinanceOrderPaymentTable.companyId, companyId),
           eq(FinanceOrderTable.status, "CLOSED"),
-          gte(FinanceOrderPaymentTable.paidAt, windowStart),
-          lt(FinanceOrderPaymentTable.paidAt, windowEnd),
+          gte(FinanceOrderTable.orderDate, from),
+          lte(FinanceOrderTable.orderDate, to),
           // Exclui comandas sintéticas PAY-* de SUBSCRIPTION e APPOINTMENT_DEPOSIT,
           // pois entram uma única vez via payment_charges com a origem comercial correta.
           sql`not exists (
@@ -205,6 +205,12 @@ export async function readRevenueBreakdown(
           eq(FinanceOrderTable.status, "CLOSED"),
           gte(FinanceOrderTable.orderDate, from),
           lte(FinanceOrderTable.orderDate, to),
+          sql`not exists (
+            select 1 from payment_charges pc
+            where pc.company_id = ${FinanceOrderTable.companyId}
+              and pc.reference_type in ('SUBSCRIPTION', 'APPOINTMENT_DEPOSIT')
+              and ${FinanceOrderTable.code} = 'PAY-' || upper(left(pc.id::text, 8))
+          )`,
         ),
       ),
     db.execute<{
@@ -222,14 +228,31 @@ export async function readRevenueBreakdown(
       join financial_documents d on d.company_id = r.company_id and d.id = r.document_id
       join appointments a on a.company_id = d.company_id and a.id = d.appointment_id
       where r.company_id = ${companyId}
-        and r.effective_on between ${from}::date and ${to}::date
+        and a.status = 'COMPLETED'
+        and a.uses_club_benefit = false
+        and a.starts_at >= ${windowStart}
+        and a.starts_at < ${windowEnd}
+        and to_char(timezone(${timezone}, a.starts_at)::date, 'YYYY-MM-DD') between ${from} and ${to}
         and r.reverses_receipt_id is null
         and r.amount_in_cents > 0
+        and not exists (
+          select 1 from receipts rev
+          where rev.company_id = r.company_id
+            and rev.reverses_receipt_id = r.id
+        )
         and not exists (
           select 1 from finance_orders fo
           join finance_order_payments fop
             on fop.company_id = fo.company_id and fop.order_id = fo.id
-          where fo.company_id = r.company_id and fo.appointment_id = a.id
+          where fo.company_id = r.company_id
+            and fo.appointment_id = a.id
+            and fo.status = 'CLOSED'
+            and not exists (
+              select 1 from payment_charges pc
+              where pc.company_id = fo.company_id
+                and pc.reference_type in ('SUBSCRIPTION', 'APPOINTMENT_DEPOSIT')
+                and fo.code = 'PAY-' || upper(left(pc.id::text, 8))
+            )
         )
     `),
     db
@@ -251,18 +274,23 @@ export async function readRevenueBreakdown(
       .where(
         and(
           eq(PaymentChargeTable.companyId, companyId),
-          sql`${PaymentChargeTable.status} in ('CONFIRMED', 'RETAINED')`,
-          gte(PaymentChargeTable.paidAt, windowStart),
-          lt(PaymentChargeTable.paidAt, windowEnd),
-          // Exclui cobranças de ORDER já baixadas em finance_order_payments para não dobrar Pix/Cartão.
-          sql`not (
-            ${PaymentChargeTable.referenceType} = 'ORDER'
-            and exists (
-              select 1 from finance_order_payments fop
-              where fop.company_id = ${PaymentChargeTable.companyId}
-                and fop.order_id = ${PaymentChargeTable.referenceId}
+          // Alinhado à regra canônica: entram assinaturas CONFIRMED, sinais RETAINED e cobranças de ORDER sem baixa em finance_order_payments.
+          // Sinais CONFIRMED de atendimentos já compõem o valor cheio do serviço (via comanda ou recibo) e não devem ser somados à parte.
+          sql`(
+            (${PaymentChargeTable.referenceType} = 'SUBSCRIPTION' and ${PaymentChargeTable.status} = 'CONFIRMED')
+            or (${PaymentChargeTable.referenceType} = 'APPOINTMENT_DEPOSIT' and ${PaymentChargeTable.status} = 'RETAINED')
+            or (
+              ${PaymentChargeTable.referenceType} = 'ORDER'
+              and ${PaymentChargeTable.status} = 'CONFIRMED'
+              and not exists (
+                select 1 from finance_order_payments fop
+                where fop.company_id = ${PaymentChargeTable.companyId}
+                  and fop.order_id = ${PaymentChargeTable.referenceId}
+              )
             )
           )`,
+          gte(PaymentChargeTable.paidAt, windowStart),
+          lt(PaymentChargeTable.paidAt, windowEnd),
         ),
       ),
     db.execute<{
