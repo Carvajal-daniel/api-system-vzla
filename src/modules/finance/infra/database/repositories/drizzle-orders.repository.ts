@@ -265,6 +265,8 @@ export class DrizzleOrdersRepository implements OrdersRepository {
           totalAmountCents: totalSaleCents,
           collaboratorId: item.collaboratorId,
           paymentMethod: saleMethod,
+          financeReferenceType: "ORDER",
+          financeReferenceId: newOrderId,
           notes: `Comanda ${draft.code} (${clientLabel})`,
           occurredAt,
         });

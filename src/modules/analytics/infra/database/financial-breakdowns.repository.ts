@@ -1,4 +1,4 @@
-import { and, eq, gte, lt, lte, or, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db } from "../../../../shared/database/database.js";
 import { AppointmentTable } from "../../../appointments/infra/database/schema/appointments-schema.js";
 import { CompanyTable } from "../../../Company/infra/database/schema/companies-schema.js";
@@ -152,11 +152,27 @@ export async function readRevenueBreakdown(
         amountCents: FinanceOrderPaymentTable.amountCents,
       })
       .from(FinanceOrderPaymentTable)
+      .innerJoin(
+        FinanceOrderTable,
+        and(
+          eq(FinanceOrderTable.companyId, FinanceOrderPaymentTable.companyId),
+          eq(FinanceOrderTable.id, FinanceOrderPaymentTable.orderId),
+        ),
+      )
       .where(
         and(
           eq(FinanceOrderPaymentTable.companyId, companyId),
+          eq(FinanceOrderTable.status, "CLOSED"),
           gte(FinanceOrderPaymentTable.paidAt, windowStart),
           lt(FinanceOrderPaymentTable.paidAt, windowEnd),
+          // Exclui comandas sintéticas PAY-* de SUBSCRIPTION e APPOINTMENT_DEPOSIT,
+          // pois entram uma única vez via payment_charges com a origem comercial correta.
+          sql`not exists (
+            select 1 from payment_charges pc
+            where pc.company_id = ${FinanceOrderTable.companyId}
+              and pc.reference_type in ('SUBSCRIPTION', 'APPOINTMENT_DEPOSIT')
+              and ${FinanceOrderTable.code} = 'PAY-' || upper(left(pc.id::text, 8))
+          )`,
         ),
       ),
     db
@@ -238,6 +254,15 @@ export async function readRevenueBreakdown(
           sql`${PaymentChargeTable.status} in ('CONFIRMED', 'RETAINED')`,
           gte(PaymentChargeTable.paidAt, windowStart),
           lt(PaymentChargeTable.paidAt, windowEnd),
+          // Exclui cobranças de ORDER já baixadas em finance_order_payments para não dobrar Pix/Cartão.
+          sql`not (
+            ${PaymentChargeTable.referenceType} = 'ORDER'
+            and exists (
+              select 1 from finance_order_payments fop
+              where fop.company_id = ${PaymentChargeTable.companyId}
+                and fop.order_id = ${PaymentChargeTable.referenceId}
+            )
+          )`,
         ),
       ),
     db.execute<{
@@ -251,6 +276,16 @@ export async function readRevenueBreakdown(
       where m.company_id = ${companyId}
         and m.movement_type = 'SALE_OUT'
         and m.reverses_movement_id is null
+        and (m.finance_reference_type is null or m.finance_reference_type <> 'ORDER')
+        and not exists (
+          select 1 from finance_orders fo
+          join finance_order_items foi
+            on foi.company_id = fo.company_id and foi.order_id = fo.id
+          where fo.company_id = m.company_id
+            and foi.item_type = 'PRODUCT'
+            and foi.reference_id = m.item_id
+            and m.notes like 'Comanda ' || fo.code || ' (%'
+        )
         and m.occurred_at >= ${windowStart}
         and m.occurred_at < ${windowEnd}
     `),
@@ -461,6 +496,11 @@ export async function readExpensesBreakdown(
       .where(
         and(
           eq(ExpenseTable.companyId, companyId),
+          // Liquidações de comissão entram uma única vez via CommissionSettlementTable (categoria COMMISSIONS).
+          or(
+            isNull(ExpenseTable.externalSourceType),
+            ne(ExpenseTable.externalSourceType, "COMMISSION_SETTLEMENT"),
+          ),
           or(
             and(gte(ExpenseTable.dueDate, prev.from), lte(ExpenseTable.dueDate, to)),
             and(gte(ExpenseTable.paidAt, prevWindowStart), lt(ExpenseTable.paidAt, currentWindowEnd)),

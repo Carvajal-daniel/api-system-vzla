@@ -93,6 +93,9 @@ export async function readOutflowSummary(companyId: string, timezone: string, to
   let previousCashCommissionsCents = 0;
   const items = [];
   for (const row of rows) {
+    // Liquidações de comissão já entram em cashCommissionsCents via commission_settlements;
+    // ignoramos o espelho em expenses nos totalizadores para evitar desconto em dobro no resultado.
+    if (row.externalSourceType === "COMMISSION_SETTLEMENT") continue;
     if (row.paidOn && inPeriod(row.paidOn)) {
       cashPaidCents += row.amountCents;
       categoryTotals.get(row.category)!.cashPaidCents += row.amountCents;

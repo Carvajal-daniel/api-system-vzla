@@ -53,6 +53,7 @@ function mapRowToEntity(
     startsAt: row.startsAt,
     endsAt: row.endsAt,
     status: row.status as AppointmentStatusValue,
+    cancellationKind: (row.cancellationKind as "CANCELED" | "RESCHEDULED" | "REPLACED" | null) ?? null,
     cancellationReason: row.cancellationReason,
     notes: row.notes,
     isGuest: row.isGuest,
@@ -250,6 +251,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         if (toReplace.length > 0 && !deferReplacementUntilPaid) {
           await tx.update(AppointmentTable).set({
             status: "CANCELED",
+            cancellationKind: "REPLACED",
             cancellationReason: policy.ai
               ? "Substituído automaticamente por novo agendamento via WhatsApp IA."
               : "Substituído automaticamente por novo agendamento do cliente.",
@@ -398,6 +400,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
       if (swap && policy) {
         await tx.update(AppointmentTable).set({
           status: "CANCELED",
+          cancellationKind: "RESCHEDULED",
           cancellationReason: "Remarcado via WhatsApp IA.",
           updatedAt: appointment.updatedAt,
         }).where(identity);
@@ -406,6 +409,9 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
           ...source,
           ...changes,
           id: randomUUID(),
+          replacesAppointmentId: source.id,
+          cancellationKind: null,
+          cancellationReason: null,
           createdAt: appointment.updatedAt,
           cancellationDigest: null,
           reminder24hSentAt: null,
@@ -471,6 +477,7 @@ export class DrizzleAppointmentsRepository implements AppointmentsRepository {
         .set({
           status: appointment.status,
           completedAt,
+          cancellationKind: appointment.cancellationKind,
           cancellationReason: appointment.cancellationReason,
           ...(completedAt && effectiveUsesClubBenefit
             ? {

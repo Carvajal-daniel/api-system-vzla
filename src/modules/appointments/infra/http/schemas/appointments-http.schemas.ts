@@ -242,7 +242,12 @@ export const appointmentOpenApiSchema = {
     endsAt: { type: "string", format: "date-time" },
     status: {
       type: "string",
-      enum: ["PENDING", "CONFIRMED", "COMPLETED", "CANCELED", "NO_SHOW"],
+      enum: ["PENDING", "PENDING_PAYMENT", "CONFIRMED", "COMPLETED", "CANCELED", "NO_SHOW"],
+    },
+    cancellationKind: {
+      type: "string",
+      enum: ["CANCELED", "RESCHEDULED", "REPLACED"],
+      nullable: true,
     },
     cancellationReason: { type: "string", nullable: true },
     serviceNameSnapshot: { type: "string" },

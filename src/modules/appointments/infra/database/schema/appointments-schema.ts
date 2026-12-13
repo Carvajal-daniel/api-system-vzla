@@ -49,6 +49,7 @@ export const AppointmentTable = pgTable(
     holdExpiresAt: timestamp("hold_expires_at", { withTimezone: true }),
     replacesAppointmentId: uuid("replaces_appointment_id"),
     depositPaidCents: integer("deposit_paid_cents").default(0).notNull(),
+    cancellationKind: varchar("cancellation_kind", { length: 24 }),
     cancellationReason: text("cancellation_reason"),
     notes: text("notes"),
     completedAt: timestamp("completed_at", { withTimezone: true }),
@@ -105,6 +106,10 @@ export const AppointmentTable = pgTable(
     check(
       "appointments_status_chk",
       sql`${table.status} IN ('PENDING', 'PENDING_PAYMENT', 'CONFIRMED', 'COMPLETED', 'CANCELED', 'NO_SHOW')`,
+    ),
+    check(
+      "appointments_cancellation_kind_chk",
+      sql`${table.cancellationKind} IS NULL OR ${table.cancellationKind} IN ('CANCELED', 'RESCHEDULED', 'REPLACED')`,
     ),
     index("appointments_company_client_future_idx").on(table.companyId, table.clientPhone, table.startsAt)
       .where(sql`${table.status} IN ('PENDING', 'PENDING_PAYMENT', 'CONFIRMED') AND NOT ${table.isGuest}`),

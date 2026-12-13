@@ -1336,6 +1336,7 @@ export class PaymentsRepository {
     if (appointment.replacesAppointmentId) {
       await tx.update(AppointmentTable).set({
         status: "CANCELED",
+        cancellationKind: "REPLACED",
         cancellationReason: "Substituído após confirmação do sinal Pix.",
         updatedAt: paidAt,
       }).where(and(

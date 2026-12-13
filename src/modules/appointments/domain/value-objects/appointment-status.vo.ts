@@ -18,6 +18,22 @@ export const INITIAL_APPOINTMENT_STATUSES = ["PENDING", "PENDING_PAYMENT"] as co
 
 export type InitialAppointmentStatusValue = (typeof INITIAL_APPOINTMENT_STATUSES)[number];
 
+export const APPOINTMENT_CANCELLATION_KINDS = [
+  "CANCELED",
+  "RESCHEDULED",
+  "REPLACED",
+] as const;
+
+export type AppointmentCancellationKindValue =
+  (typeof APPOINTMENT_CANCELLATION_KINDS)[number];
+
+// Remarcações e substituições encerram a linha anterior como CANCELED, mas não representam perda comercial.
+export function isNonLossCancellationKind(
+  kind: string | null | undefined,
+): boolean {
+  return kind === "RESCHEDULED" || kind === "REPLACED";
+}
+
 // Matriz explícita de transições permitidas no ciclo de vida do agendamento.
 const ALLOWED_TRANSITIONS: Record<
   AppointmentStatusValue,

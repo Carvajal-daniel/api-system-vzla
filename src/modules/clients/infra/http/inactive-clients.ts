@@ -131,7 +131,7 @@ export async function inactiveClients(
     ), recent_events AS (
       SELECT
         client_key,
-        COUNT(*) FILTER (WHERE status = 'CANCELED' AND updated_at >= ${recentCancellation}::timestamptz)::int AS recent_cancellations,
+        COUNT(*) FILTER (WHERE status = 'CANCELED' AND (cancellation_kind IS NULL OR cancellation_kind NOT IN ('RESCHEDULED', 'REPLACED')) AND updated_at >= ${recentCancellation}::timestamptz)::int AS recent_cancellations,
         COUNT(*) FILTER (WHERE status = 'NO_SHOW' AND updated_at >= ${recentCancellation}::timestamptz)::int AS recent_no_shows
       FROM history
       GROUP BY client_key
@@ -166,7 +166,9 @@ export async function inactiveClients(
     ) review ON true
     LEFT JOIN LATERAL (
       SELECT updated_at, cancellation_reason FROM history
-      WHERE client_key = visit.client_key AND status = 'CANCELED'
+      WHERE client_key = visit.client_key
+        AND status = 'CANCELED'
+        AND (cancellation_kind IS NULL OR cancellation_kind NOT IN ('RESCHEDULED', 'REPLACED'))
       ORDER BY updated_at DESC, id DESC LIMIT 1
     ) cancellation ON true
     WHERE visit.last_completed_at < ${cutoff}::timestamptz

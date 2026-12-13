@@ -587,6 +587,7 @@ export class DrizzlePaymentWebhookRepository
           .update(AppointmentTable)
           .set({
             status: "CANCELED",
+            cancellationKind: "REPLACED",
             cancellationReason: "Substituído após confirmação do sinal Pix.",
             updatedAt: paidAt,
           })

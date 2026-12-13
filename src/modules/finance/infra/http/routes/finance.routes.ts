@@ -13,7 +13,10 @@ import {
   authorizeRoles,
 } from "../../../../../shared/http/auth/authenticate.js";
 import { InvalidLocalDateError } from "../../../../appointments/domain/errors/appointment-errors.js";
-import type { AppointmentStatusValue } from "../../../../appointments/domain/value-objects/appointment-status.vo.js";
+import {
+  isNonLossCancellationKind,
+  type AppointmentStatusValue,
+} from "../../../../appointments/domain/value-objects/appointment-status.vo.js";
 import { AppointmentTable } from "../../../../appointments/infra/database/schema/appointments-schema.js";
 import { CollaboratorTable } from "../../../../Collaborators/infra/database/schema/collaborators-schema.js";
 import { CompanyTable } from "../../../../Company/infra/database/schema/companies-schema.js";
@@ -171,6 +174,7 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
           localDate: sql<string>`to_char(${localDay}, 'YYYY-MM-DD')`,
           completedAt: AppointmentTable.completedAt,
           status: AppointmentTable.status,
+          cancellationKind: AppointmentTable.cancellationKind,
           clientName: AppointmentTable.clientName,
           serviceName: AppointmentTable.serviceNameSnapshot,
           serviceId: AppointmentTable.serviceId,
@@ -242,7 +246,10 @@ export async function financeRoutes(app: FastifyInstance): Promise<void> {
         const current = date >= fromDate;
         const totals = current ? summary : previous;
 
-        totals[countByStatus[status]] += 1;
+        // Remarcações (RESCHEDULED) e substituições (REPLACED) não entram em canceledCount.
+        if (!(status === "CANCELED" && isNonLossCancellationKind(appointment.cancellationKind))) {
+          totals[countByStatus[status]] += 1;
+        }
         if (realized) {
           totals.realizedRevenueInCents += grossInCents;
           totals.realizedCommissionsInCents += commissionInCents;

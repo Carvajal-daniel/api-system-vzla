@@ -117,6 +117,7 @@ export class DrizzleIntelligenceDataRepository
           collaboratorId: AppointmentTable.collaboratorId,
           serviceName: AppointmentTable.serviceNameSnapshot,
           status: AppointmentTable.status,
+          cancellationKind: AppointmentTable.cancellationKind,
           cancellationReason: AppointmentTable.cancellationReason,
           startsAt: AppointmentTable.startsAt,
           completedAt: AppointmentTable.completedAt,
@@ -265,11 +266,15 @@ export class DrizzleIntelligenceDataRepository
         client.lastVisitAt ??
         null;
 
-      // Exige histórico prévio (visita concluída há +30 dias ou último agendamento cancelado).
+      // Exige histórico prévio (visita concluída há +30 dias ou último agendamento cancelado como perda real).
+      const latestWasLossCancellation =
+        latestAppt?.status === "CANCELED" &&
+        latestAppt.cancellationKind !== "RESCHEDULED" &&
+        latestAppt.cancellationKind !== "REPLACED";
       if (
         lastCompletedAt &&
         lastCompletedAt >= thirtyDaysAgo &&
-        latestAppt?.status !== "CANCELED"
+        !latestWasLossCancellation
       ) {
         continue;
       }

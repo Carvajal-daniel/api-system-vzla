@@ -46,7 +46,7 @@ export const InventoryMovementTable = pgTable("inventory_movements", {
   collaboratorId: uuid("collaborator_id").references(() => CollaboratorTable.id),
   paymentMethod: varchar("payment_method", { length: 16, enum: PAYMENT_METHODS }),
   notes: text("notes"),
-  financeReferenceType: varchar("finance_reference_type", { length: 24, enum: ["EXPENSE", "PRODUCT_SALE", "COMMISSION_DEDUCTION"] }),
+  financeReferenceType: varchar("finance_reference_type", { length: 24, enum: ["EXPENSE", "PRODUCT_SALE", "COMMISSION_DEDUCTION", "ORDER"] }),
   financeReferenceId: uuid("finance_reference_id"),
   requestKey: uuid("request_key"),
   fingerprint: text("fingerprint"),

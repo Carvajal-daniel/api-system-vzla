@@ -118,6 +118,12 @@ export async function listCashMovements(companyId: string, filter: {
     join companies c on c.id = o.company_id
     where p.company_id = ${companyId}
       and timezone(c.timezone, p.paid_at)::date between ${fromDate}::date and ${toDate}::date
+      and not exists (
+        select 1 from payment_charges pc
+        where pc.company_id = o.company_id
+          and pc.reference_type = 'APPOINTMENT_DEPOSIT'
+          and o.code = 'PAY-' || upper(left(pc.id::text, 8))
+      )
       ${
         filter.collaboratorId
           ? sql`and exists (
@@ -215,6 +221,16 @@ export async function listCashMovements(companyId: string, filter: {
     join companies c on c.id = m.company_id
     where m.company_id = ${companyId}
       and m.movement_type = 'SALE_OUT'
+      and (m.finance_reference_type is null or m.finance_reference_type <> 'ORDER')
+      and not exists (
+        select 1 from finance_orders fo
+        join finance_order_items foi
+          on foi.company_id = fo.company_id and foi.order_id = fo.id
+        where fo.company_id = m.company_id
+          and foi.item_type = 'PRODUCT'
+          and foi.reference_id = m.item_id
+          and m.notes like 'Comanda ' || fo.code || ' (%'
+      )
       and timezone(c.timezone, m.occurred_at)::date between ${fromDate}::date and ${toDate}::date
   `;
 

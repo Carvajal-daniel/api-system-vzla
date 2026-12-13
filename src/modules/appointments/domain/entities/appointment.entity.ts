@@ -8,6 +8,7 @@ import {
 import {
   AppointmentStatus,
   INITIAL_APPOINTMENT_STATUSES,
+  type AppointmentCancellationKindValue,
   type AppointmentStatusValue,
   type InitialAppointmentStatusValue,
 } from "../value-objects/appointment-status.vo.js";
@@ -24,6 +25,7 @@ export interface AppointmentProps {
   startsAt: Date;
   endsAt: Date;
   status: AppointmentStatusValue;
+  cancellationKind?: AppointmentCancellationKindValue | null;
   cancellationReason: string | null;
   notes?: string | null;
   isGuest?: boolean;
@@ -112,6 +114,7 @@ export class Appointment {
       startsAt: timeRange.startsAt,
       endsAt: timeRange.endsAt,
       status: initialStatus.value,
+      cancellationKind: null,
       cancellationReason: null,
       isFitIn: Boolean(input.isFitIn),
       notes: input.notes?.trim() || null,
@@ -156,6 +159,8 @@ export class Appointment {
     this.props = {
       ...this.props,
       status: transitioned.value,
+      cancellationKind:
+        nextStatus === "CANCELED" ? "CANCELED" : (this.props.cancellationKind ?? null),
       cancellationReason: normalizedReason,
       updatedAt: new Date(),
     };
@@ -286,6 +291,10 @@ export class Appointment {
 
   get status(): AppointmentStatusValue {
     return this.props.status;
+  }
+
+  get cancellationKind(): AppointmentCancellationKindValue | null {
+    return this.props.cancellationKind ?? null;
   }
 
   get cancellationReason(): string | null {

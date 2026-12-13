@@ -9,6 +9,7 @@ import type {
 } from "../../domain/repositories/appointments.repository.js";
 import type { Appointment } from "../../domain/entities/appointment.entity.js";
 import type {
+  AppointmentCancellationKindValue,
   AppointmentStatusValue,
   InitialAppointmentStatusValue,
 } from "../../domain/value-objects/appointment-status.vo.js";
@@ -38,6 +39,7 @@ export interface AppointmentOutputDTO {
   startsAt: string;
   endsAt: string;
   status: AppointmentStatusValue;
+  cancellationKind: AppointmentCancellationKindValue | null;
   cancellationReason: string | null;
   notes: string | null;
   isGuest: boolean;
@@ -173,6 +175,7 @@ export function toAppointmentOutputDTO(
     startsAt: appointment.startsAt.toISOString(),
     endsAt: appointment.endsAt.toISOString(),
     status: appointment.status,
+    cancellationKind: appointment.cancellationKind,
     cancellationReason: appointment.cancellationReason,
     notes: sanitizeCustomerNotes(appointment.notes),
     isGuest: appointment.isGuest,

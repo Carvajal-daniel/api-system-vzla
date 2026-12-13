@@ -94,9 +94,9 @@ export class DrizzleBusinessMetricsProvider
           todayTotal: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfToday} AND ${AppointmentTable.startsAt} < ${startOfTomorrow} AND ${AppointmentTable.status} != 'CANCELED')::int`,
           todayConfirmed: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfToday} AND ${AppointmentTable.startsAt} < ${startOfTomorrow} AND ${AppointmentTable.status} = 'CONFIRMED')::int`,
           todayCompleted: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfToday} AND ${AppointmentTable.startsAt} < ${startOfTomorrow} AND ${AppointmentTable.status} = 'COMPLETED')::int`,
-          monthTotal: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfMonth})::int`,
+          monthTotal: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfMonth} AND NOT (${AppointmentTable.status} = 'CANCELED' AND ${AppointmentTable.cancellationKind} IN ('RESCHEDULED', 'REPLACED')))::int`,
           monthCompleted: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfMonth} AND ${AppointmentTable.status} = 'COMPLETED')::int`,
-          monthCanceled: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfMonth} AND ${AppointmentTable.status} = 'CANCELED')::int`,
+          monthCanceled: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfMonth} AND ${AppointmentTable.status} = 'CANCELED' AND (${AppointmentTable.cancellationKind} IS NULL OR ${AppointmentTable.cancellationKind} NOT IN ('RESCHEDULED', 'REPLACED')))::int`,
           monthNoShow: sql<number>`COUNT(*) FILTER (WHERE ${AppointmentTable.startsAt} >= ${startOfMonth} AND ${AppointmentTable.status} = 'NO_SHOW')::int`,
         })
         .from(AppointmentTable)

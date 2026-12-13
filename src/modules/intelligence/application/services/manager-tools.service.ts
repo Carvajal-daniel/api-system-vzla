@@ -711,6 +711,7 @@ export class ManagerToolsService {
           priceCents: AppointmentTable.servicePriceInCentsSnapshot,
           usesClub: AppointmentTable.usesClubBenefit,
           status: AppointmentTable.status,
+          cancellationKind: AppointmentTable.cancellationKind,
           startsAt: AppointmentTable.startsAt,
           endsAt: AppointmentTable.endsAt,
         })
@@ -867,7 +868,12 @@ export class ManagerToolsService {
     const completed = todayAppointments.filter((a) => a.status === "COMPLETED");
     const confirmed = todayAppointments.filter((a) => a.status === "CONFIRMED");
     const pending = todayAppointments.filter((a) => a.status === "PENDING");
-    const canceled = todayAppointments.filter((a) => a.status === "CANCELED");
+    const canceled = todayAppointments.filter(
+      (a) =>
+        a.status === "CANCELED" &&
+        a.cancellationKind !== "RESCHEDULED" &&
+        a.cancellationKind !== "REPLACED",
+    );
     const noShows = todayAppointments.filter((a) => a.status === "NO_SHOW");
 
     const projectedRemainingRevenueCents = [...confirmed, ...pending]
@@ -1387,6 +1393,7 @@ export class ManagerToolsService {
           priceCents: AppointmentTable.servicePriceInCentsSnapshot,
           usesClub: AppointmentTable.usesClubBenefit,
           status: AppointmentTable.status,
+          cancellationKind: AppointmentTable.cancellationKind,
           startsAt: AppointmentTable.startsAt,
         })
         .from(AppointmentTable)
